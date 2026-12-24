@@ -9,8 +9,8 @@ RUN if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; else pnpm ins
 COPY web/ ./
 RUN pnpm run build
 
-# Stage 2: Build single self-contained Go 1.24 binary with embedded React SPA
-FROM golang:1.24-alpine AS go-builder
+# Stage 2: Build single self-contained Go binary with embedded React SPA
+FROM golang:1.26-alpine AS go-builder
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
