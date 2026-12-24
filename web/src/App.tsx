@@ -11,13 +11,22 @@ import { ReportModal } from './components/ReportModal';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { ToastContainer } from './components/ToastContainer';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
-import { BookmarksPage } from './pages/BookmarksPage';
-import { ExplorePage } from './pages/ExplorePage';
+import { getBasePath, withBasePath } from './lib/basePath';
 import { HomePage } from './pages/HomePage';
-import { NotificationsPage } from './pages/NotificationsPage';
-import { ThreadPage } from './pages/ThreadPage';
 import { useAppStore } from './store/useAppStore';
 
+const BookmarksPage = lazy(() =>
+  import('./pages/BookmarksPage').then((m) => ({ default: m.BookmarksPage })),
+);
+const ExplorePage = lazy(() =>
+  import('./pages/ExplorePage').then((m) => ({ default: m.ExplorePage })),
+);
+const NotificationsPage = lazy(() =>
+  import('./pages/NotificationsPage').then((m) => ({ default: m.NotificationsPage })),
+);
+const ThreadPage = lazy(() =>
+  import('./pages/ThreadPage').then((m) => ({ default: m.ThreadPage })),
+);
 const SetupPage = lazy(() => import('./pages/SetupPage').then((m) => ({ default: m.SetupPage })));
 const AdminPage = lazy(() => import('./pages/AdminPage').then((m) => ({ default: m.AdminPage })));
 const ProfilePage = lazy(() =>
@@ -166,7 +175,7 @@ function AppContent() {
 
       if (event.type === 'dm_message') {
         if (state.currentUser) {
-          if (window.location.pathname !== '/messages') {
+          if (window.location.pathname !== withBasePath('/messages')) {
             state.setUnreadDMs(state.unreadDMs + 1);
           }
           window.dispatchEvent(new CustomEvent('tersewire:dm_message', { detail: event }));
@@ -314,7 +323,7 @@ function AppContent() {
 
 export default function App() {
   return (
-    <BrowserRouter>
+    <BrowserRouter basename={getBasePath() || undefined}>
       <AppContent />
     </BrowserRouter>
   );

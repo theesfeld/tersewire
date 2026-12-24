@@ -239,6 +239,41 @@ func (s *Service) SearchBookmarkPostIDs(ctx context.Context, userID int64, folde
 	return ids, nextCursor, hasMore, nil
 }
 
+// GetBookmarkFolderMap returns a map of post_id -> folder_id (nil if unfiled) for the given
+// userID and postIDs in a single ANY($2) query.
+func (s *Service) GetBookmarkFolderMap(ctx context.Context, userID int64, postIDs []int64) (map[int64]*int64, error) {
+	res := make(map[int64]*int64, len(postIDs))
+	if len(postIDs) == 0 {
+		return res, nil
+	}
+
+	rows, err := s.db.Query(ctx, `
+		SELECT post_id, folder_id
+		FROM bookmarks
+		WHERE user_id = $1
+		  AND post_id = ANY($2::bigint[])
+	`, userID, postIDs)
+	if err != nil {
+		return nil, fmt.Errorf("get bookmark folder map: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			postID   int64
+			folderID *int64
+		)
+		if err := rows.Scan(&postID, &folderID); err != nil {
+			return nil, fmt.Errorf("scan bookmark folder map row: %w", err)
+		}
+		res[postID] = folderID
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate bookmark folder map: %w", err)
+	}
+	return res, nil
+}
+
 func (s *Service) verifyBookmarkFolderOwnership(ctx context.Context, userID, folderID int64) error {
 	var ownerID int64
 	err := s.db.QueryRow(ctx, `

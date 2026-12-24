@@ -450,3 +450,23 @@ func TestNotifyConcurrent(t *testing.T) {
 		t.Fatalf("UnreadCount = %d, want %d", unread, n)
 	}
 }
+
+func TestNotifyFollowRequestType(t *testing.T) {
+	svc, pool, _, sf := setupNotifTest(t)
+	ctx := context.Background()
+
+	recipient := insertNotifTestUser(t, ctx, pool, sf)
+	requester := insertNotifTestUser(t, ctx, pool, sf)
+
+	if err := svc.Notify(ctx, recipient.ID, requester.ID, string(model.NotificationFollowRequest), nil); err != nil {
+		t.Fatalf("Notify FOLLOW_REQUEST failed: %v", err)
+	}
+
+	page, err := svc.List(ctx, recipient.ID, "all", 0, 10)
+	if err != nil {
+		t.Fatalf("List notifications: %v", err)
+	}
+	if len(page.Items) != 1 || page.Items[0].Type != model.NotificationFollowRequest {
+		t.Fatalf("expected 1 FOLLOW_REQUEST notification, got %+v", page.Items)
+	}
+}

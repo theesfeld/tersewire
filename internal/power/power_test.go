@@ -419,6 +419,28 @@ func TestBookmarkFoldersAndSearch(t *testing.T) {
 		t.Fatalf("expected 403 searching bob's folder, got %v", err)
 	}
 
+	// Verify GetBookmarkFolderMap returns folder IDs for filed posts, nil for unfiled, omits non-bookmarked.
+	folderMap, err := env.svc.GetBookmarkFolderMap(env.ctx, alice, []int64{p1, p2, p3, 999999})
+	if err != nil {
+		t.Fatalf("GetBookmarkFolderMap: %v", err)
+	}
+	if folderMap[p1] == nil || *folderMap[p1] != fTech.ID {
+		t.Fatalf("expected p1 mapped to fTech (%d), got %v", fTech.ID, folderMap[p1])
+	}
+	if folderMap[p3] == nil || *folderMap[p3] != fTech.ID {
+		t.Fatalf("expected p3 mapped to fTech (%d), got %v", fTech.ID, folderMap[p3])
+	}
+	if v, ok := folderMap[p2]; !ok || v != nil {
+		t.Fatalf("expected unfiled p2 present with nil folder_id, got ok=%v val=%v", ok, v)
+	}
+	if _, ok := folderMap[999999]; ok {
+		t.Fatalf("expected non-bookmarked post omitted from folderMap")
+	}
+	emptyMap, err := env.svc.GetBookmarkFolderMap(env.ctx, alice, nil)
+	if err != nil || len(emptyMap) != 0 {
+		t.Fatalf("expected empty map for nil postIDs, got %v err=%v", emptyMap, err)
+	}
+
 	// Delete folder unassigns bookmarks without deleting them.
 	if err := env.svc.DeleteBookmarkFolder(env.ctx, alice, fTech.ID); err != nil {
 		t.Fatalf("DeleteBookmarkFolder: %v", err)
@@ -434,24 +456,52 @@ func TestDraftsAndScheduledPublishing(t *testing.T) {
 	alice := env.createUser(t, "alice_draft")
 	bob := env.createUser(t, "bob_draft")
 
+	backdateDraft := func(draftID int64) {
+		t.Helper()
+		if _, err := env.pool.Exec(env.ctx, `UPDATE post_drafts SET scheduled_at = NOW() - INTERVAL '2 minutes' WHERE id = $1`, draftID); err != nil {
+			t.Fatalf("backdate draft %d: %v", draftID, err)
+		}
+	}
+
 	// Empty draft rejected.
 	if _, err := env.svc.CreateDraft(env.ctx, alice, power.DraftInput{}); !isAppErr(err, http.StatusUnprocessableEntity, model.ErrCodeValidationError) {
 		t.Fatalf("expected validation error for empty draft, got %v", err)
 	}
-	// 1 poll option rejected.
+	// Body > 4096 graphemes rejected.
+	if _, err := env.svc.CreateDraft(env.ctx, alice, power.DraftInput{Body: strings.Repeat("a", 4097)}); !isAppErr(err, http.StatusUnprocessableEntity, model.ErrCodeValidationError) {
+		t.Fatalf("expected validation error for >4096 grapheme draft body, got %v", err)
+	}
+	// Invalid media_ids rejected.
+	for _, badMedia := range [][]string{{"not-a-number"}, {"0"}, {"-42"}, {"1", "2", "3", "4", "5"}} {
+		if _, err := env.svc.CreateDraft(env.ctx, alice, power.DraftInput{Body: "hi", MediaIDs: badMedia}); !isAppErr(err, http.StatusUnprocessableEntity, model.ErrCodeValidationError) {
+			t.Fatalf("expected validation error for media_ids=%v, got %v", badMedia, err)
+		}
+	}
+	// 1 poll option or >50 grapheme poll option rejected.
 	if _, err := env.svc.CreateDraft(env.ctx, alice, power.DraftInput{Body: "poll", PollOptions: []string{"Only one"}}); !isAppErr(err, http.StatusUnprocessableEntity, model.ErrCodeValidationError) {
 		t.Fatalf("expected validation error for 1 poll option, got %v", err)
+	}
+	if _, err := env.svc.CreateDraft(env.ctx, alice, power.DraftInput{Body: "poll", PollOptions: []string{"ok", strings.Repeat("x", 51)}}); !isAppErr(err, http.StatusUnprocessableEntity, model.ErrCodeValidationError) {
+		t.Fatalf("expected validation error for >50 char poll option, got %v", err)
+	}
+	// Past scheduled_at (> 1 minute in the past) rejected on create and update.
+	tooFarPast := time.Now().UTC().Add(-2 * time.Minute)
+	if _, err := env.svc.CreateDraft(env.ctx, alice, power.DraftInput{Body: "stale", ScheduledAt: &tooFarPast}); !isAppErr(err, http.StatusUnprocessableEntity, model.ErrCodeValidationError) {
+		t.Fatalf("expected validation error for past scheduled_at on create, got %v", err)
 	}
 
 	// Plain draft + update.
 	dPlain, err := env.svc.CreateDraft(env.ctx, alice, power.DraftInput{
-		Body:        "Work in progress",
-		MediaIDs:    []string{"12345"},
-		PollOptions: []string{"Yes", "No"},
+		Body:            "Work in progress",
+		MediaIDs:        []string{"12345"},
+		PollOptions:     []string{"Yes", "No"},
 		PollDurationMin: 60,
 	})
 	if err != nil {
 		t.Fatalf("CreateDraft plain: %v", err)
+	}
+	if _, err := env.svc.UpdateDraft(env.ctx, alice, dPlain.ID, power.DraftInput{Body: "stale update", ScheduledAt: &tooFarPast}); !isAppErr(err, http.StatusUnprocessableEntity, model.ErrCodeValidationError) {
+		t.Fatalf("expected validation error for past scheduled_at on update, got %v", err)
 	}
 	dPlain, err = env.svc.UpdateDraft(env.ctx, alice, dPlain.ID, power.DraftInput{
 		Body: "Updated draft body",
@@ -477,17 +527,18 @@ func TestDraftsAndScheduledPublishing(t *testing.T) {
 		t.Fatalf("CreateDraft future: %v", err)
 	}
 
-	// Due scheduled drafts: create 5 due drafts and publish concurrently from 4 workers to verify SKIP LOCKED!
-	past := time.Now().UTC().Add(-1 * time.Minute)
+	// Due scheduled drafts: create 5 scheduled drafts, backdate them due, and publish concurrently
+	// from 4 workers to verify SKIP LOCKED!
 	dueIDs := make(map[int64]bool)
 	for i := 0; i < 5; i++ {
 		d, err := env.svc.CreateDraft(env.ctx, alice, power.DraftInput{
 			Body:        fmt.Sprintf("Scheduled post #%d", i),
-			ScheduledAt: &past,
+			ScheduledAt: &future,
 		})
 		if err != nil {
 			t.Fatalf("CreateDraft due #%d: %v", i, err)
 		}
+		backdateDraft(d.ID)
 		dueIDs[d.ID] = true
 	}
 
@@ -539,38 +590,114 @@ func TestDraftsAndScheduledPublishing(t *testing.T) {
 		t.Fatalf("expected future draft %d in remaining drafts", dFuture.ID)
 	}
 
-	// Failing publishFn on one draft must not block another due draft.
-	dFail, err := env.svc.CreateDraft(env.ctx, alice, power.DraftInput{Body: "FAIL_ME", ScheduledAt: &past})
+	// Permanent client/validation error quarantines the bad draft immediately on attempt 1 (no starvation).
+	dPermFail, err := env.svc.CreateDraft(env.ctx, alice, power.DraftInput{Body: "PERM_FAIL", ScheduledAt: &future})
 	if err != nil {
-		t.Fatalf("CreateDraft fail: %v", err)
+		t.Fatalf("CreateDraft perm fail: %v", err)
 	}
-	dOK, err := env.svc.CreateDraft(env.ctx, alice, power.DraftInput{Body: "SUCCEED_ME", ScheduledAt: &past})
+	backdateDraft(dPermFail.ID)
+	dOK, err := env.svc.CreateDraft(env.ctx, alice, power.DraftInput{Body: "SUCCEED_ME", ScheduledAt: &future})
 	if err != nil {
 		t.Fatalf("CreateDraft ok: %v", err)
 	}
+	backdateDraft(dOK.ID)
+
+	var permCalls int
 	nPub, pubErr := env.svc.PublishDueScheduled(env.ctx, func(_ context.Context, d model.PostDraft) (int64, error) {
-		if d.Body == "FAIL_ME" {
-			return 0, errors.New("simulated error")
+		if d.ID == dPermFail.ID {
+			permCalls++
+			return 0, model.ErrValidation("post contains blocked domain")
 		}
 		return env.sf.MustNextID(), nil
 	})
 	if pubErr == nil {
-		t.Fatalf("expected error from failing draft")
+		t.Fatalf("expected error from permanently failing draft")
 	}
 	if nPub != 1 {
-		t.Fatalf("expected 1 succeeding draft published despite 1 failure, got %d", nPub)
+		t.Fatalf("expected 1 succeeding draft published despite 1 permanent failure, got %d", nPub)
 	}
-	// Clean up dFail so scheduler test starts clean.
-	if err := env.svc.DeleteDraft(env.ctx, alice, dFail.ID); err != nil {
-		t.Fatalf("DeleteDraft dFail: %v", err)
+	// Verify DB recorded publish_attempts=1, last_error, and non-null failed_at.
+	var (
+		attempts  int
+		lastError string
+		failedAt  *time.Time
+	)
+	if err := env.pool.QueryRow(env.ctx, `SELECT publish_attempts, last_error, failed_at FROM post_drafts WHERE id = $1`, dPermFail.ID).Scan(&attempts, &lastError, &failedAt); err != nil {
+		t.Fatalf("query failed draft state: %v", err)
 	}
-	_ = dOK
+	if attempts != 1 || !strings.Contains(lastError, "blocked domain") || failedAt == nil {
+		t.Fatalf("expected quarantined permanent failure (attempts=1, failed_at!=nil), got attempts=%d lastError=%q failedAt=%v", attempts, lastError, failedAt)
+	}
+	// Subsequent tick must NOT re-claim the quarantined draft!
+	nPub2, pubErr2 := env.svc.PublishDueScheduled(env.ctx, func(_ context.Context, d model.PostDraft) (int64, error) {
+		if d.ID == dPermFail.ID {
+			permCalls++
+		}
+		return env.sf.MustNextID(), nil
+	})
+	if pubErr2 != nil || nPub2 != 0 || permCalls != 1 {
+		t.Fatalf("quarantined draft was re-claimed! nPub2=%d err=%v permCalls=%d", nPub2, pubErr2, permCalls)
+	}
+
+	// Transient errors retry up to 3 attempts, then quarantine on attempt 3.
+	dTransFail, err := env.svc.CreateDraft(env.ctx, alice, power.DraftInput{Body: "TRANS_FAIL", ScheduledAt: &future})
+	if err != nil {
+		t.Fatalf("CreateDraft transient fail: %v", err)
+	}
+	backdateDraft(dTransFail.ID)
+	var transCalls int
+	for tick := 1; tick <= 4; tick++ {
+		_, _ = env.svc.PublishDueScheduled(env.ctx, func(_ context.Context, d model.PostDraft) (int64, error) {
+			if d.ID == dTransFail.ID {
+				transCalls++
+				return 0, errors.New("temporary downstream timeout")
+			}
+			return env.sf.MustNextID(), nil
+		})
+	}
+	if transCalls != 3 {
+		t.Fatalf("expected exactly 3 attempts before quarantine on transient error, got %d", transCalls)
+	}
+	if err := env.pool.QueryRow(env.ctx, `SELECT publish_attempts, failed_at FROM post_drafts WHERE id = $1`, dTransFail.ID).Scan(&attempts, &failedAt); err != nil {
+		t.Fatalf("query transient failed draft: %v", err)
+	}
+	if attempts != 3 || failedAt == nil {
+		t.Fatalf("expected attempts=3 and failed_at!=nil after 3 transient failures, got attempts=%d failedAt=%v", attempts, failedAt)
+	}
+
+	// Graceful shutdown cancellation right after publishFn succeeds must STILL commit published_post_id!
+	dShutdown, err := env.svc.CreateDraft(env.ctx, alice, power.DraftInput{Body: "SHUTDOWN_RACE", ScheduledAt: &future})
+	if err != nil {
+		t.Fatalf("CreateDraft shutdown race: %v", err)
+	}
+	backdateDraft(dShutdown.ID)
+	shutdownCtx, shutdownCancel := context.WithCancel(env.ctx)
+	wantPostID := env.sf.MustNextID()
+	nShutdown, shutdownErr := env.svc.PublishDueScheduled(shutdownCtx, func(_ context.Context, d model.PostDraft) (int64, error) {
+		shutdownCancel() // Simulate SIGTERM cancelling ctx immediately after CreatePost succeeds!
+		return wantPostID, nil
+	})
+	if nShutdown != 1 {
+		t.Fatalf("expected shutdown-raced draft to commit published_post_id (n=1), got n=%d err=%v", nShutdown, shutdownErr)
+	}
+	var gotPubPostID *int64
+	if err := env.pool.QueryRow(env.ctx, `SELECT published_post_id FROM post_drafts WHERE id = $1`, dShutdown.ID).Scan(&gotPubPostID); err != nil {
+		t.Fatalf("query shutdown draft published_post_id: %v", err)
+	}
+	if gotPubPostID == nil || *gotPubPostID != wantPostID {
+		t.Fatalf("expected published_post_id=%d committed despite ctx cancel, got %v", wantPostID, gotPubPostID)
+	}
+
+	// Clean up failed drafts before testing background scheduler.
+	_ = env.svc.DeleteDraft(env.ctx, alice, dPermFail.ID)
+	_ = env.svc.DeleteDraft(env.ctx, alice, dTransFail.ID)
 
 	// Test StartScheduler background worker and clean cancellation.
-	dSched, err := env.svc.CreateDraft(env.ctx, alice, power.DraftInput{Body: "Background scheduled", ScheduledAt: &past})
+	dSched, err := env.svc.CreateDraft(env.ctx, alice, power.DraftInput{Body: "Background scheduled", ScheduledAt: &future})
 	if err != nil {
 		t.Fatalf("CreateDraft bg: %v", err)
 	}
+	backdateDraft(dSched.ID)
 	schedCtx, schedCancel := context.WithCancel(env.ctx)
 	var bgDone atomic.Bool
 	doneCh := env.svc.StartScheduler(schedCtx, 25*time.Millisecond, func(_ context.Context, d model.PostDraft) (int64, error) {
@@ -831,6 +958,35 @@ func TestStarterPacks(t *testing.T) {
 		t.Fatalf("after add+remove expected member_count=2, got pack=%+v members=%v (err=%v)", gotPack, memberIDs, err)
 	}
 
+	// Enforcing MaxStarterPackMembers (150) on CreateStarterPack.
+	tooMany := make([]int64, power.MaxStarterPackMembers+1)
+	for i := range tooMany {
+		tooMany[i] = int64(i + 1)
+	}
+	if _, err := env.svc.CreateStarterPack(env.ctx, alice, "Too Large Pack", "Over cap", tooMany); !isAppErr(err, http.StatusUnprocessableEntity, model.ErrCodeValidationError) {
+		t.Fatalf("expected 422 exceeding MaxStarterPackMembers, got %v", err)
+	}
+
+	// Suspended members must be excluded by GetStarterPack.
+	suspAt := time.Now().UTC()
+	suspUser := env.createUser(t, "susp_sp", func(o *userOpts) { o.suspendedAt = &suspAt })
+	pWithSusp, err := env.svc.CreateStarterPack(env.ctx, alice, "Active Only Pack", "Filters suspended", []int64{bob, suspUser, carol})
+	if err != nil {
+		t.Fatalf("CreateStarterPack pWithSusp: %v", err)
+	}
+	gotSuspPack, activeMembers, err := env.svc.GetStarterPack(env.ctx, pWithSusp.Slug)
+	if err != nil {
+		t.Fatalf("GetStarterPack pWithSusp: %v", err)
+	}
+	if len(activeMembers) != 2 || gotSuspPack.MemberCount != 2 {
+		t.Fatalf("expected 2 non-suspended members, got pack=%+v members=%v", gotSuspPack, activeMembers)
+	}
+	for _, uid := range activeMembers {
+		if uid == suspUser {
+			t.Fatalf("suspended user %d must be excluded from GetStarterPack", suspUser)
+		}
+	}
+
 	if err := env.svc.DeleteStarterPack(env.ctx, bob, p1.ID); !isAppErr(err, http.StatusForbidden, model.ErrCodeForbidden) {
 		t.Fatalf("expected 403 for non-owner DeleteStarterPack, got %v", err)
 	}
@@ -896,6 +1052,13 @@ func TestAccountExportAndAutoDelete(t *testing.T) {
 	bob := env.createUser(t, "bob_exp", func(o *userOpts) {
 		o.autoDeleteDays = 0
 	})
+	// Privacy test users for bookmarked posts export filtering.
+	blockedByUser := env.createUser(t, "blocker_exp")
+	aliceBlockedUser := env.createUser(t, "blocked_by_alice_exp")
+	suspTime := time.Now().UTC()
+	suspendedUser := env.createUser(t, "suspended_exp", func(o *userOpts) { o.suspendedAt = &suspTime })
+	unfollowedProtected := env.createUser(t, "prot_unfollowed_exp", func(o *userOpts) { o.isProtected = true })
+	followedProtected := env.createUser(t, "prot_followed_exp", func(o *userOpts) { o.isProtected = true })
 
 	// Set custom instance name.
 	if _, err := env.pool.Exec(env.ctx, `UPDATE instance_settings SET instance_name = 'Tersewire HQ' WHERE id = 1`); err != nil {
@@ -908,6 +1071,11 @@ func TestAccountExportAndAutoDelete(t *testing.T) {
 	pOld2 := env.createPost(t, alice, "Old post 2 (90d)", now.Add(-90*24*time.Hour))
 	pRecent := env.createPost(t, alice, "Recent post (2d)", now.Add(-2*24*time.Hour))
 	pBobOld := env.createPost(t, bob, "Bob 400d old post", now.Add(-400*24*time.Hour))
+	pBlockedBy := env.createPost(t, blockedByUser, "Secret post from user who blocked Alice")
+	pAliceBlocked := env.createPost(t, aliceBlockedUser, "Post from user Alice blocked")
+	pSuspended := env.createPost(t, suspendedUser, "Post from suspended user")
+	pUnfollowedProt := env.createPost(t, unfollowedProtected, "Private post from unfollowed protected user")
+	pFollowedProt := env.createPost(t, followedProtected, "Visible post from followed protected user")
 
 	// Pin pOldPinned on Alice.
 	if _, err := env.pool.Exec(env.ctx, `UPDATE users SET pinned_post_id = $1 WHERE id = $2`, pOldPinned, alice); err != nil {
@@ -928,13 +1096,19 @@ func TestAccountExportAndAutoDelete(t *testing.T) {
 		t.Fatalf("insert post_media: %v", err)
 	}
 
-	// Social graph, likes, bookmarks, folder, list, muted word.
+	// Social graph, blocks, likes, bookmarks, folder, list, muted word.
 	env.addFlockEdge(t, alice, bob, model.EdgeFollow, model.EdgeStateNormal)
 	env.addFlockEdge(t, bob, alice, model.EdgeFollow, model.EdgeStateNormal)
+	env.addFlockEdge(t, alice, followedProtected, model.EdgeFollow, model.EdgeStateNormal)
+	env.addFlockEdge(t, blockedByUser, alice, model.EdgeBlock, model.EdgeStateNormal)
+	env.addFlockEdge(t, alice, aliceBlockedUser, model.EdgeBlock, model.EdgeStateNormal)
 	if _, err := env.pool.Exec(env.ctx, `INSERT INTO likes (user_id, post_id) VALUES ($1, $2)`, alice, pRecent); err != nil {
 		t.Fatalf("insert like: %v", err)
 	}
-	env.addBookmark(t, alice, pBobOld)
+	// Bookmark all posts, including ones that MUST be filtered out on export.
+	for _, pid := range []int64{pBobOld, pRecent, pFollowedProt, pBlockedBy, pAliceBlocked, pSuspended, pUnfollowedProt} {
+		env.addBookmark(t, alice, pid)
+	}
 	folder, err := env.svc.CreateBookmarkFolder(env.ctx, alice, "Saved")
 	if err != nil {
 		t.Fatalf("CreateBookmarkFolder: %v", err)
@@ -949,7 +1123,7 @@ func TestAccountExportAndAutoDelete(t *testing.T) {
 		t.Fatalf("AddMutedWord: %v", err)
 	}
 
-	// Export account data and verify full fidelity & JSON serialization.
+	// Export account data and verify full fidelity, privacy filtering & JSON serialization.
 	exp, err := env.svc.ExportAccountData(env.ctx, alice)
 	if err != nil {
 		t.Fatalf("ExportAccountData: %v", err)
@@ -976,14 +1150,28 @@ func TestAccountExportAndAutoDelete(t *testing.T) {
 	if !foundPinned || !foundMediaLiked {
 		t.Fatalf("expected pinned=%v and media+liked=%v on exported posts", foundPinned, foundMediaLiked)
 	}
-	if len(exp.Following) != 1 || exp.Following[0] != "bob_exp" {
+	if len(exp.Following) != 2 {
 		t.Fatalf("unexpected following export: %v", exp.Following)
 	}
 	if len(exp.Followers) != 1 || exp.Followers[0] != "bob_exp" {
 		t.Fatalf("unexpected followers export: %v", exp.Followers)
 	}
-	if len(exp.Bookmarks) != 1 || exp.Bookmarks[0].ID != pBobOld || !exp.Bookmarks[0].Bookmarked {
-		t.Fatalf("unexpected bookmarks export: %+v", exp.Bookmarks)
+	// Bookmarks export MUST contain ONLY pBobOld (public), pRecent (own protected), and pFollowedProt (followed protected).
+	// Blocked (either direction), suspended, and unfollowed protected posts MUST NOT leak!
+	bmSet := make(map[int64]bool, len(exp.Bookmarks))
+	for _, bm := range exp.Bookmarks {
+		bmSet[bm.ID] = true
+		if !bm.Bookmarked {
+			t.Fatalf("expected Bookmarked=true on exported bookmark %d", bm.ID)
+		}
+	}
+	if len(bmSet) != 3 || !bmSet[pBobOld] || !bmSet[pRecent] || !bmSet[pFollowedProt] {
+		t.Fatalf("expected bookmarks export to contain only [pBobOld, pRecent, pFollowedProt], got %v", bmSet)
+	}
+	for _, forbiddenID := range []int64{pBlockedBy, pAliceBlocked, pSuspended, pUnfollowedProt} {
+		if bmSet[forbiddenID] {
+			t.Fatalf("privacy leak: forbidden bookmarked post %d was exported!", forbiddenID)
+		}
 	}
 	if len(exp.BookmarkFolders) != 1 || exp.BookmarkFolders[0].ItemCount != 1 {
 		t.Fatalf("unexpected bookmark folders export: %+v", exp.BookmarkFolders)
@@ -1001,6 +1189,17 @@ func TestAccountExportAndAutoDelete(t *testing.T) {
 		t.Fatalf("expected 404 for unknown user export, got %v", err)
 	}
 
+	// Register AutoDeleteHook to verify cache/timeline invalidation callback receives each deleted (postID, authorID).
+	var (
+		hookMu      sync.Mutex
+		hookDeleted = map[int64]int64{}
+	)
+	env.svc.SetAutoDeleteHook(func(_ context.Context, postID, authorID int64) {
+		hookMu.Lock()
+		hookDeleted[postID] = authorID
+		hookMu.Unlock()
+	})
+
 	// RunAutoDelete: should soft-delete pOld1 and pOld2 ONLY (preserving pOldPinned, pRecent, and pBobOld).
 	deleted, err := env.svc.RunAutoDelete(env.ctx)
 	if err != nil {
@@ -1009,6 +1208,12 @@ func TestAccountExportAndAutoDelete(t *testing.T) {
 	if deleted != 2 {
 		t.Fatalf("expected 2 auto-deleted posts, got %d", deleted)
 	}
+	hookMu.Lock()
+	if len(hookDeleted) != 2 || hookDeleted[pOld1] != alice || hookDeleted[pOld2] != alice {
+		hookMu.Unlock()
+		t.Fatalf("AutoDeleteHook mismatch: got %v, want {%d:%d, %d:%d}", hookDeleted, pOld1, alice, pOld2, alice)
+	}
+	hookMu.Unlock()
 
 	// Verify DB state: pOld1 & pOld2 deleted; pOldPinned, pRecent, pBobOld live.
 	var liveCount int
@@ -1066,6 +1271,12 @@ func TestAccountExportAndAutoDelete(t *testing.T) {
 	if old3DeletedAt == nil {
 		t.Fatalf("StartAutoDeleteWorker did not soft-delete eligible post %d", pOld3)
 	}
+	hookMu.Lock()
+	if hookDeleted[pOld3] != alice {
+		hookMu.Unlock()
+		t.Fatalf("AutoDeleteHook was not invoked by background worker for pOld3=%d", pOld3)
+	}
+	hookMu.Unlock()
 }
 
 func equalInt64Slice(a, b []int64) bool {

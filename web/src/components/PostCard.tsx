@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { Link, useNavigate } from 'react-router-dom';
 import { api, isAPIError } from '../api/client';
 import { useTrackPostView } from '../hooks/useViewTracker';
+import { withBasePath } from '../lib/basePath';
 import {
   countGraphemes,
   formatCount,
@@ -374,7 +375,7 @@ export function PostCard({
   async function handleCopyLink(event?: MouseEvent) {
     event?.stopPropagation();
     setMenuOpen(false);
-    const canonicalUrl = `${window.location.origin}/${liveAuthor.handle}/status/${displayPost.id}`;
+    const canonicalUrl = `${window.location.origin}${withBasePath(`/${liveAuthor.handle}/status/${displayPost.id}`)}`;
     const copied = await copyTextToClipboard(canonicalUrl);
     if (copied) {
       addToast('Copied link to post');

@@ -183,25 +183,27 @@ export function BookmarksPage() {
     [upsertPosts],
   );
 
+  const currentUserId = currentUser?.id ?? null;
+
   // Load folders when user signs in
   useEffect(() => {
     if (!authChecked) return;
-    if (!currentUser) {
+    if (!currentUserId) {
       setFolders([]);
       return;
     }
     void fetchFolders();
-  }, [authChecked, currentUser, fetchFolders]);
+  }, [authChecked, currentUserId, fetchFolders]);
 
   // Reload bookmarks whenever auth, selected folder, or debounced search query changes
   useEffect(() => {
     if (!authChecked) return;
-    if (!currentUser) {
+    if (!currentUserId) {
       setLoading(false);
       return;
     }
     void fetchBookmarks('initial', selectedFolder, debouncedQuery);
-  }, [authChecked, currentUser, selectedFolder, debouncedQuery, fetchBookmarks]);
+  }, [authChecked, currentUserId, selectedFolder, debouncedQuery, fetchBookmarks]);
 
   // Escape handler for inline confirm dialog
   useEffect(() => {
@@ -295,6 +297,23 @@ export function BookmarksPage() {
     try {
       await api.deleteBookmarkFolder(folder.id);
       setFolders((prev) => prev.filter((f) => f.id !== folder.id));
+      const clearedFromDeletedFolder = visiblePosts
+        .filter((p) => {
+          const t = p.repost_of ?? p;
+          return p.bookmark_folder_id === folder.id || t.bookmark_folder_id === folder.id;
+        })
+        .map((p) =>
+          p.repost_of
+            ? {
+                ...p,
+                bookmark_folder_id: null,
+                repost_of: { ...p.repost_of, bookmark_folder_id: null },
+              }
+            : { ...p, bookmark_folder_id: null },
+        );
+      if (clearedFromDeletedFolder.length > 0) {
+        upsertPosts(clearedFromDeletedFolder);
+      }
       if (selectedFolder === folder.id) {
         setSelectedFolder('all');
       }
@@ -307,16 +326,36 @@ export function BookmarksPage() {
     }
   }
 
-  async function handleAssignFolder(postId: string, rawFolderId: string) {
+  async function handleAssignFolder(post: Post, rawFolderId: string) {
+    const target = post.repost_of ?? post;
+    const targetId = target.id;
     if (movingPostId) return;
     const targetFolderId = rawFolderId === '' ? null : rawFolderId;
-    setMovingPostId(postId);
+    setMovingPostId(targetId);
     try {
-      await api.assignBookmarkFolder(postId, targetFolderId);
+      await api.assignBookmarkFolder(targetId, targetFolderId);
       const targetName = targetFolderId
         ? (folders.find((f) => f.id === targetFolderId)?.name ?? 'folder')
         : 'Unfiled';
       addToast(`Moved bookmark to ${targetName}`);
+
+      // Immediately update bookmark_folder_id in normalized post store
+      const updatedPost: Post =
+        post.repost_of && post.id !== target.id
+          ? {
+              ...post,
+              bookmark_folder_id: targetFolderId,
+              repost_of: {
+                ...post.repost_of,
+                bookmark_folder_id: targetFolderId,
+              },
+            }
+          : {
+              ...post,
+              bookmark_folder_id: targetFolderId,
+            };
+      upsertPosts([updatedPost]);
+
       // Drop from current filtered view if it no longer belongs here
       if (
         (selectedFolder === 'unfiled' && targetFolderId !== null) ||
@@ -324,7 +363,7 @@ export function BookmarksPage() {
           selectedFolder !== 'unfiled' &&
           selectedFolder !== targetFolderId)
       ) {
-        setPostIds((prev) => prev.filter((id) => id !== postId));
+        setPostIds((prev) => prev.filter((id) => id !== post.id && id !== targetId));
       }
       void fetchFolders();
     } catch (err) {
@@ -654,7 +693,16 @@ export function BookmarksPage() {
       ) : (
         <section aria-label="Bookmarked posts">
           {visiblePosts.map((post) => {
-            const targetId = (post.repost_of ?? post).id;
+            const target = post.repost_of ?? post;
+            const targetId = target.id;
+            const currentFolderId =
+              post.bookmark_folder_id !== undefined
+                ? (post.bookmark_folder_id ?? '')
+                : target.bookmark_folder_id !== undefined
+                  ? (target.bookmark_folder_id ?? '')
+                  : selectedFolder !== 'all' && selectedFolder !== 'unfiled'
+                    ? selectedFolder
+                    : '';
             return (
               <div key={post.id} className="border-b border-[var(--border-primary)]">
                 <PostCard
@@ -673,12 +721,8 @@ export function BookmarksPage() {
                     <select
                       id={`tw-move-bm-${targetId}`}
                       disabled={movingPostId === targetId}
-                      value={
-                        selectedFolder !== 'all' && selectedFolder !== 'unfiled'
-                          ? selectedFolder
-                          : ''
-                      }
-                      onChange={(event) => void handleAssignFolder(targetId, event.target.value)}
+                      value={currentFolderId}
+                      onChange={(event) => void handleAssignFolder(post, event.target.value)}
                       className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-primary)] px-2.5 py-0.5 text-[12px] font-medium text-[var(--text-primary)] outline-none focus:border-[var(--accent)] disabled:opacity-50"
                     >
                       <option value="">Unfiled</option>

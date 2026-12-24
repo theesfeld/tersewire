@@ -201,6 +201,25 @@ func TestReportsAuditRolesForceLogoutDeleteAndOverview(t *testing.T) {
 
 	// 2. Reports CRUD + Overview open_reports_count + pgxpool stats.
 	postID := int64(5001)
+	innocentBobID := int64(102)
+	// Reject spoofing an innocent user via target_user_id or target_user_handle when reporting another user's post.
+	if _, err := svc.CreateReport(ctx, 102, model.CreateReportRequest{
+		TargetPostID: &postID,
+		TargetUserID: &innocentBobID,
+		Reason:       "spam",
+		Details:      "Attempt to frame bob with alice's post",
+	}); !isAppErr(err, http.StatusUnprocessableEntity, model.ErrCodeValidationError) {
+		t.Fatalf("expected 422 rejecting mismatched target_user_id for post report, got %v", err)
+	}
+	if _, err := svc.CreateReport(ctx, 102, model.CreateReportRequest{
+		TargetPostID:     &postID,
+		TargetUserHandle: "bob",
+		Reason:           "harassment",
+		Details:          "Attempt to frame bob by handle with alice's post",
+	}); !isAppErr(err, http.StatusUnprocessableEntity, model.ErrCodeValidationError) {
+		t.Fatalf("expected 422 rejecting mismatched target_user_handle for post report, got %v", err)
+	}
+
 	rep, err := svc.CreateReport(ctx, 102, model.CreateReportRequest{
 		TargetPostID: &postID,
 		Reason:       "spam",

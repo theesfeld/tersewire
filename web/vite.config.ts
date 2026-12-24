@@ -36,8 +36,14 @@ export default defineConfig({
     cssMinify: true,
     rollupOptions: {
       output: {
-        manualChunks: {
-          vendor: ['react', 'react-dom', 'react-router-dom', 'zustand', '@tanstack/react-virtual'],
+        manualChunks(id) {
+          if (
+            /[\\/]node_modules[\\/](react|react-dom|scheduler|react-router|react-router-dom|zustand)[\\/]/.test(
+              id,
+            )
+          ) {
+            return 'vendor';
+          }
         },
       },
     },

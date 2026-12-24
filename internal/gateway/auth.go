@@ -240,7 +240,7 @@ func (g *gateway) handleRegister(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	setSessionCookie(w, r, g.svc.Config, g.isTrustProxy(), token)
+	setSessionCookie(w, r, g.svc.Config, g.livePolicies(), g.isTrustProxy(), token)
 	writeJSON(w, http.StatusCreated, authResponse{
 		User:  user,
 		Token: token,
@@ -248,6 +248,10 @@ func (g *gateway) handleRegister(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *gateway) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if !g.allowAuthAttempt(w, r) {
+		return
+	}
+
 	var req loginRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
@@ -270,7 +274,7 @@ func (g *gateway) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	g.recordUserOriginCountry(r.Context(), r, user)
 
-	setSessionCookie(w, r, g.svc.Config, g.isTrustProxy(), token)
+	setSessionCookie(w, r, g.svc.Config, g.livePolicies(), g.isTrustProxy(), token)
 	writeJSON(w, http.StatusOK, authResponse{
 		User:  user,
 		Token: token,
@@ -278,6 +282,10 @@ func (g *gateway) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *gateway) handleVerify2FA(w http.ResponseWriter, r *http.Request) {
+	if !g.allowAuthAttempt(w, r) {
+		return
+	}
+
 	var req verify2FARequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
@@ -292,7 +300,7 @@ func (g *gateway) handleVerify2FA(w http.ResponseWriter, r *http.Request) {
 
 	g.recordUserOriginCountry(r.Context(), r, user)
 
-	setSessionCookie(w, r, g.svc.Config, g.isTrustProxy(), token)
+	setSessionCookie(w, r, g.svc.Config, g.livePolicies(), g.isTrustProxy(), token)
 	writeJSON(w, http.StatusOK, authResponse{
 		User:  user,
 		Token: token,
@@ -380,7 +388,7 @@ func (g *gateway) handleLogout(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	clearSessionCookie(w, r, g.svc.Config, g.isTrustProxy())
+	clearSessionCookie(w, r, g.svc.Config, g.livePolicies(), g.isTrustProxy())
 	w.WriteHeader(http.StatusNoContent)
 }
 

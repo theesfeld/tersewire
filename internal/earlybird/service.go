@@ -195,7 +195,13 @@ func buildSearchPostsSQL(pq ParsedQuery, excluded []int64, cursor int64, limit i
 
 	pLimit := addArg(limit)
 	// Strictly reverse-chronological by Snowflake ID DESC — ZERO relevance ranking.
-	b.WriteString(" ORDER BY p.id DESC LIMIT ")
+	// When full-text or phrase predicates are present, ordering by (p.id + 0) DESC prevents
+	// PostgreSQL from choosing a backward posts_pkey index scan over the GIN search indexes.
+	if len(pq.Terms) > 0 || len(pq.Phrases) > 0 {
+		b.WriteString(" ORDER BY (p.id + 0) DESC LIMIT ")
+	} else {
+		b.WriteString(" ORDER BY p.id DESC LIMIT ")
+	}
 	b.WriteString(pLimit)
 
 	return b.String(), args
@@ -237,7 +243,7 @@ func (s *Service) SearchPeople(ctx context.Context, rawQuery string, viewerID *i
 				SELECT
 					u.id, u.handle, u.display_name, u.bio, u.location,
 					u.avatar_url, u.banner_url, u.follower_count,
-					u.following_count, u.post_count, u.created_at,
+					u.following_count, u.post_count, u.created_at, u.is_protected,
 					CASE
 						WHEN u.handle_lower = $1 THEN 0
 						WHEN u.handle_lower LIKE $2 ESCAPE '\' OR LOWER(u.display_name) LIKE $2 ESCAPE '\' THEN 1
@@ -260,7 +266,7 @@ func (s *Service) SearchPeople(ctx context.Context, rawQuery string, viewerID *i
 			SELECT
 				id, handle, display_name, bio, location,
 				avatar_url, banner_url, follower_count,
-				following_count, post_count, created_at
+				following_count, post_count, created_at, is_protected
 			FROM matched
 			ORDER BY match_tier ASC, id DESC
 			LIMIT $5
@@ -283,7 +289,7 @@ func (s *Service) SearchPeople(ctx context.Context, rawQuery string, viewerID *i
 				SELECT
 					u.id, u.handle, u.display_name, u.bio, u.location,
 					u.avatar_url, u.banner_url, u.follower_count,
-					u.following_count, u.post_count, u.created_at,
+					u.following_count, u.post_count, u.created_at, u.is_protected,
 					CASE
 						WHEN u.handle_lower = $1 THEN 0
 						WHEN u.handle_lower LIKE $2 ESCAPE '\' OR LOWER(u.display_name) LIKE $2 ESCAPE '\' THEN 1
@@ -306,7 +312,7 @@ func (s *Service) SearchPeople(ctx context.Context, rawQuery string, viewerID *i
 			SELECT
 				m.id, m.handle, m.display_name, m.bio, m.location,
 				m.avatar_url, m.banner_url, m.follower_count,
-				m.following_count, m.post_count, m.created_at
+				m.following_count, m.post_count, m.created_at, m.is_protected
 			FROM matched m
 			LEFT JOIN cur ON TRUE
 			WHERE (
@@ -340,6 +346,7 @@ func (s *Service) SearchPeople(ctx context.Context, rawQuery string, viewerID *i
 			&u.FollowingCount,
 			&u.PostCount,
 			&u.CreatedAt,
+			&u.IsProtected,
 		); err != nil {
 			return nil, fmt.Errorf("earlybird search people scan: %w", err)
 		}
@@ -432,7 +439,10 @@ func (s *Service) queryActiveTagsWindow(ctx context.Context, window time.Duratio
 		SELECT ph.tag, COUNT(*)::int AS post_count
 		FROM post_hashtags ph
 		JOIN posts p ON p.id = ph.post_id
+		JOIN users u ON u.id = p.author_id
 		WHERE p.deleted_at IS NULL
+		  AND u.is_protected = FALSE
+		  AND u.suspended_at IS NULL
 		  AND ph.created_at >= $1
 		GROUP BY ph.tag
 		ORDER BY post_count DESC, ph.tag ASC

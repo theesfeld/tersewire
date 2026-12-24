@@ -84,6 +84,11 @@ export function useKeyboardShortcuts(): void {
           store.setDisplayModalOpen(false);
           return;
         }
+        if (store.reportModal.open) {
+          event.preventDefault();
+          store.closeReportModal();
+          return;
+        }
         if (store.composeModal.open) {
           event.preventDefault();
           store.closeCompose();
@@ -115,11 +120,17 @@ export function useKeyboardShortcuts(): void {
       }
 
       // `?` toggles the shortcuts modal unless another modal/lightbox is blocking
+      const hasOtherDomModal = Array.from(
+        document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]'),
+      ).some((el) => el.getAttribute('aria-labelledby') !== 'tw-shortcuts-modal-title');
+
       const hasBlockingModal =
         Boolean(store.lightbox) ||
         store.displayModalOpen ||
         store.composeModal.open ||
-        store.authModal.open;
+        store.authModal.open ||
+        store.reportModal.open ||
+        hasOtherDomModal;
 
       if (key === '?') {
         if (!hasBlockingModal) {

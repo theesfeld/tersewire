@@ -69,9 +69,7 @@ func NewBootstrapHandler(opts BootstrapOptions) http.Handler {
 	}
 
 	r := chi.NewRouter()
-	if cfg.TrustProxy {
-		r.Use(middleware.RealIP)
-	}
+	r.Use(newTrustedRealIPMiddleware(func() bool { return cfg.TrustProxy }))
 	r.Use(middleware.RequestID)
 	if cfg.AccessLog {
 		r.Use(accessLogMiddleware)
@@ -122,7 +120,7 @@ func NewBootstrapHandler(opts BootstrapOptions) http.Handler {
 	if strings.TrimSpace(cfg.StaticDir) != "" {
 		staticDir = cfg.StaticDir
 	}
-	spa := newSPAHandler(staticDir)
+	spa := newSPAHandler(staticDir, cfg.BasePath)
 	r.NotFound(spa.ServeHTTP)
 
 	if cfg.BasePath != "" {
@@ -348,7 +346,7 @@ func (b *bootstrapGateway) handleSetupComplete(w http.ResponseWriter, r *http.Re
 
 	b.completed = true
 	trustProxy := b.cfg.TrustProxy || req.TrustProxy
-	setSessionCookie(w, r, b.cfg, trustProxy, result.Token)
+	setSessionCookie(w, r, b.cfg, nil, trustProxy, result.Token)
 	writeJSON(w, http.StatusCreated, setupCompleteResponse{
 		User:   result.User,
 		Token:  result.Token,

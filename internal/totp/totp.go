@@ -104,27 +104,28 @@ func GenerateCode(secret string, t time.Time) (string, error) {
 	return generateHOTP(key, counter, DefaultDigits, sha1.New), nil
 }
 
-// VerifyCode validates a user-supplied 6-digit TOTP code against secret at time now
-// across the [-1, 0, +1] 30-second time-step window using constant-time comparison.
+// VerifyCodeStep validates a user-supplied 6-digit TOTP code against secret at time now
+// across the [-1, 0, +1] 30-second time-step window using constant-time comparison,
+// returning the matched 30-second Unix time-step counter when valid.
 // Spaces and hyphens in code are stripped cleanly before validation.
-func VerifyCode(secret, code string, now time.Time) bool {
+func VerifyCodeStep(secret, code string, now time.Time) (int64, bool) {
 	if now.Unix() < 0 {
-		return false
+		return 0, false
 	}
 
 	clean := codeSanitizer.Replace(code)
 	if len(clean) != DefaultDigits {
-		return false
+		return 0, false
 	}
 	for i := 0; i < len(clean); i++ {
 		if clean[i] < '0' || clean[i] > '9' {
-			return false
+			return 0, false
 		}
 	}
 
 	key, err := decodeSecret(secret)
 	if err != nil {
-		return false
+		return 0, false
 	}
 
 	baseCounter := uint64(now.Unix() / DefaultPeriodSeconds)
@@ -133,16 +134,31 @@ func VerifyCode(secret, code string, now time.Time) bool {
 	// Always evaluate every step in [-1, 0, +1] without short-circuiting so timing
 	// does not leak which step matched.
 	matched := 0
+	var matchedStep int64
 	for delta := -int64(DefaultSkewSteps); delta <= int64(DefaultSkewSteps); delta++ {
 		if delta < 0 && baseCounter < uint64(-delta) {
 			continue
 		}
 		stepCounter := uint64(int64(baseCounter) + delta)
 		expected := generateHOTP(key, stepCounter, DefaultDigits, sha1.New)
-		matched |= subtle.ConstantTimeCompare([]byte(expected), cleanBytes)
+		eq := subtle.ConstantTimeCompare([]byte(expected), cleanBytes)
+		mask := -int64(eq)
+		matchedStep = (int64(stepCounter) & mask) | (matchedStep & ^mask)
+		matched |= eq
 	}
 
-	return matched == 1
+	if matched != 1 {
+		return 0, false
+	}
+	return matchedStep, true
+}
+
+// VerifyCode validates a user-supplied 6-digit TOTP code against secret at time now
+// across the [-1, 0, +1] 30-second time-step window using constant-time comparison.
+// Spaces and hyphens in code are stripped cleanly before validation.
+func VerifyCode(secret, code string, now time.Time) bool {
+	_, ok := VerifyCodeStep(secret, code, now)
+	return ok
 }
 
 // GenerateRecoveryCodes generates n (defaults to 8 when n <= 0) one-time recovery

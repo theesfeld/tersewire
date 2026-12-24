@@ -921,3 +921,235 @@ func assertStrictlyDesc(t *testing.T, posts []model.Post) {
 		}
 	}
 }
+
+func TestProtectedAuthorExcludedFromGlobalTimelineAndSSE(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+
+	protUser := env.createUser(t, "prot_global", 0)
+	pubUser := env.createUser(t, "pub_global", 0)
+	otherViewer := env.createUser(t, "view_global", 0)
+
+	if _, err := env.pool.Exec(ctx, `UPDATE users SET is_protected = TRUE WHERE id = $1`, protUser); err != nil {
+		t.Fatalf("mark protUser protected: %v", err)
+	}
+
+	graph := newMockGraphStore()
+	hydrator := &pgTestHydrator{db: env.pool, graph: graph}
+	svc := New(env.pool, env.rdb, graph, hydrator, &config.Config{FanoutCelebrityThreshold: 10})
+	defer svc.Close()
+
+	// Subscribe to global SSE and user SSE before publishing.
+	globalSub := env.rdb.Subscribe(ctx, globalSSEChannel)
+	defer globalSub.Close()
+	if _, err := globalSub.ReceiveTimeout(ctx, 2*time.Second); err != nil {
+		t.Fatalf("subscribe global SSE: %v", err)
+	}
+	userSub := env.rdb.Subscribe(ctx, userSSEChannel(protUser))
+	defer userSub.Close()
+	if _, err := userSub.ReceiveTimeout(ctx, 2*time.Second); err != nil {
+		t.Fatalf("subscribe user SSE: %v", err)
+	}
+
+	protPost := env.createPost(t, protUser, "secret protected post", nil)
+	svc.EnqueuePostCreated(protPost, protUser, false)
+
+	// Protected post MUST arrive on author's own SSE channel, home ZSET, and user ZSET.
+	if _, err := userSub.ReceiveTimeout(ctx, 2*time.Second); err != nil {
+		t.Fatalf("expected protected post event on author's own SSE channel: %v", err)
+	}
+	if _, err := env.rdb.ZScore(ctx, userTimelineKey(protUser), strconv.FormatInt(protPost, 10)).Result(); err != nil {
+		t.Fatalf("expected protected post in author's user ZSET: %v", err)
+	}
+	// Protected post MUST NOT be in timeline:global ZSET.
+	if _, err := env.rdb.ZScore(ctx, globalTimelineKey, strconv.FormatInt(protPost, 10)).Result(); !errors.Is(err, redis.Nil) {
+		t.Fatalf("protected post %d leaked into timeline:global ZSET (err=%v)", protPost, err)
+	}
+
+	// Publish a public post so we can confirm global SSE delivers public post without protected post.
+	time.Sleep(2 * time.Millisecond)
+	pubPost := env.createPost(t, pubUser, "public visible post", nil)
+	svc.EnqueuePostCreated(pubPost, pubUser, false)
+
+	msg, err := globalSub.ReceiveTimeout(ctx, 2*time.Second)
+	if err != nil {
+		t.Fatalf("expected public post on global SSE: %v", err)
+	}
+	var ev model.TimelineEvent
+	if err := json.Unmarshal([]byte(msg.(*redis.Message).Payload), &ev); err != nil {
+		t.Fatalf("unmarshal global SSE event: %v", err)
+	}
+	if ev.PostID == nil || *ev.PostID != pubPost {
+		t.Fatalf("expected first global SSE event to be pubPost=%d, got %+v", pubPost, ev)
+	}
+
+	// Deleting protected post must NOT emit on sse:global.
+	svc.EnqueuePostDeleted(protPost, protUser)
+	if leaked, err := globalSub.ReceiveTimeout(ctx, 150*time.Millisecond); err == nil {
+		t.Fatalf("protected post delete leaked to sse:global: %+v", leaked)
+	}
+
+	// Create a second live protected post to verify RebuildGlobalTimeline, warmGlobalTimeline,
+	// queryLatestIDs, and queryLatestIDsExcluding all filter out protected authors.
+	protPost2 := env.createPost(t, protUser, "second protected post", nil)
+
+	if _, err := svc.RebuildGlobalTimeline(ctx); err != nil {
+		t.Fatalf("RebuildGlobalTimeline: %v", err)
+	}
+	if _, err := env.rdb.ZScore(ctx, globalTimelineKey, strconv.FormatInt(protPost2, 10)).Result(); !errors.Is(err, redis.Nil) {
+		t.Fatalf("RebuildGlobalTimeline leaked protected post %d into timeline:global", protPost2)
+	}
+	if _, err := env.rdb.ZScore(ctx, globalTimelineKey, strconv.FormatInt(pubPost, 10)).Result(); err != nil {
+		t.Fatalf("RebuildGlobalTimeline missing public post %d: %v", pubPost, err)
+	}
+
+	// Cold warm path (warmGlobalTimeline).
+	_ = env.rdb.Del(ctx, globalTimelineKey, globalTimelineWarm).Err()
+	warmPage, err := svc.GetLatestTimeline(ctx, nil, 0, 50)
+	if err != nil {
+		t.Fatalf("GetLatestTimeline warm: %v", err)
+	}
+	for _, p := range warmPage.Items {
+		if p.ID == protPost2 {
+			t.Fatalf("warmGlobalTimeline leaked protected post %d", protPost2)
+		}
+	}
+
+	// PG-only paths: queryLatestIDs (no exclusions) and queryLatestIDsExcluding (with exclusion).
+	pgOnlySvc := New(env.pool, nil, graph, hydrator, &config.Config{FanoutCelebrityThreshold: 10})
+	defer pgOnlySvc.Close()
+
+	pgPageNoExcl, err := pgOnlySvc.GetLatestTimeline(ctx, nil, 0, 50)
+	if err != nil {
+		t.Fatalf("pgOnly GetLatestTimeline(nil): %v", err)
+	}
+	foundPub := false
+	for _, p := range pgPageNoExcl.Items {
+		if p.ID == protPost2 {
+			t.Fatalf("queryLatestIDs leaked protected post %d", protPost2)
+		}
+		if p.ID == pubPost {
+			foundPub = true
+		}
+	}
+	if !foundPub {
+		t.Fatalf("queryLatestIDs missing public post %d", pubPost)
+	}
+
+	mutedUser := env.createUser(t, "muted_global", 0)
+	graph.addExcluded(otherViewer, mutedUser)
+	pgPageExcl, err := pgOnlySvc.GetLatestTimeline(ctx, &otherViewer, 0, 50)
+	if err != nil {
+		t.Fatalf("pgOnly GetLatestTimeline(with excl): %v", err)
+	}
+	foundPub = false
+	for _, p := range pgPageExcl.Items {
+		if p.ID == protPost2 {
+			t.Fatalf("queryLatestIDsExcluding leaked protected post %d", protPost2)
+		}
+		if p.ID == pubPost {
+			foundPub = true
+		}
+	}
+	if !foundPub {
+		t.Fatalf("queryLatestIDsExcluding missing public post %d", pubPost)
+	}
+}
+
+func TestFollowingTimelineHybridCapBoundaryPagination(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+
+	viewer := env.createUser(t, "cap_viewer", 0)
+	regAuthor := env.createUser(t, "cap_reg", 0)
+	celebAuthor := env.createUser(t, "cap_celeb", 100) // >= threshold 10
+
+	graph := newMockGraphStore()
+	graph.addFollow(viewer, regAuthor)
+	graph.addFollow(viewer, celebAuthor)
+	hydrator := &pgTestHydrator{db: env.pool, graph: graph}
+	svc := New(env.pool, env.rdb, graph, hydrator, &config.Config{FanoutCelebrityThreshold: 10})
+	defer svc.Close()
+
+	// Create chronologically ordered posts across regular and celebrity authors:
+	//   regOld1 < celebOld1 < regOld2 < boundaryPost < celebNew1 < regNew1
+	// where timeline:home:{viewer} is at its 800-item retention cap with oldest member = boundaryPost
+	// (so regOld2 and regOld1 were evicted from Redis), while timeline:user:{celeb} is uncapped
+	// and still holds both celebNew1 and celebOld1 in Redis.
+	regOld1 := env.createPost(t, regAuthor, "reg old 1 (evicted)", nil)
+	time.Sleep(2 * time.Millisecond)
+	celebOld1 := env.createPost(t, celebAuthor, "celeb old 1 (in redis)", nil)
+	time.Sleep(2 * time.Millisecond)
+	regOld2 := env.createPost(t, regAuthor, "reg old 2 (evicted)", nil)
+	time.Sleep(2 * time.Millisecond)
+	boundaryPost := env.createPost(t, regAuthor, "reg boundary (oldest in home zset)", nil)
+	time.Sleep(2 * time.Millisecond)
+	celebNew1 := env.createPost(t, celebAuthor, "celeb new 1 (in redis)", nil)
+	time.Sleep(2 * time.Millisecond)
+	regNew1 := env.createPost(t, regAuthor, "reg new 1 (in home zset)", nil)
+
+	homeKey := homeTimelineKey(viewer)
+	homeWarm := homeTimelineWarmKey(viewer)
+	celebKey := userTimelineKey(celebAuthor)
+	celebWarm := userTimelineWarmKey(celebAuthor)
+	env.keys = append(env.keys, homeKey, homeWarm, celebKey, celebWarm)
+
+	// Populate timeline:home:{viewer} with exactly HomeTimelineLimit (800) entries:
+	// boundaryPost (rank 0 = oldest), regNew1, plus 798 newer filler IDs above cursor.
+	homeMembers := make([]redis.Z, 0, HomeTimelineLimit)
+	homeMembers = append(homeMembers,
+		redis.Z{Score: float64(boundaryPost), Member: strconv.FormatInt(boundaryPost, 10)},
+		redis.Z{Score: float64(regNew1), Member: strconv.FormatInt(regNew1, 10)},
+	)
+	for i := int64(1); i <= HomeTimelineLimit-2; i++ {
+		fillerID := regNew1 + 1000 + i
+		homeMembers = append(homeMembers, redis.Z{
+			Score:  float64(fillerID),
+			Member: strconv.FormatInt(fillerID, 10),
+		})
+	}
+	pipe := env.rdb.Pipeline()
+	pipe.Del(ctx, homeKey, celebKey)
+	pipe.ZAdd(ctx, homeKey, homeMembers...)
+	pipe.Set(ctx, homeWarm, "1", timelineWarmTTL)
+	pipe.ZAdd(ctx, celebKey,
+		redis.Z{Score: float64(celebOld1), Member: strconv.FormatInt(celebOld1, 10)},
+		redis.Z{Score: float64(celebNew1), Member: strconv.FormatInt(celebNew1, 10)},
+	)
+	pipe.Set(ctx, celebWarm, "1", timelineWarmTTL)
+	if _, err := pipe.Exec(ctx); err != nil {
+		t.Fatalf("seed capped home + uncapped celeb ZSETs: %v", err)
+	}
+
+	// Paginate starting just above regNew1 with small page size (limit=2) across the capBoundary.
+	wantOrder := []int64{regNew1, celebNew1, boundaryPost, regOld2, celebOld1, regOld1}
+	var gotOrder []int64
+	cursor := regNew1 + 1
+	for guard := 0; guard < 10; guard++ {
+		page, err := svc.GetFollowingTimeline(ctx, viewer, cursor, 2)
+		if err != nil {
+			t.Fatalf("GetFollowingTimeline(cursor=%d): %v", cursor, err)
+		}
+		assertStrictlyDesc(t, page.Items)
+		for _, p := range page.Items {
+			gotOrder = append(gotOrder, p.ID)
+		}
+		if !page.HasMore {
+			break
+		}
+		nextCur, err := strconv.ParseInt(page.NextCursor, 10, 64)
+		if err != nil {
+			t.Fatalf("parse NextCursor %q: %v", page.NextCursor, err)
+		}
+		cursor = nextCur
+	}
+
+	if len(gotOrder) != len(wantOrder) {
+		t.Fatalf("paginated IDs len = %d (%v), want %d (%v)", len(gotOrder), gotOrder, len(wantOrder), wantOrder)
+	}
+	for i := range wantOrder {
+		if gotOrder[i] != wantOrder[i] {
+			t.Fatalf("paginated ID[%d] = %d, want %d (full got=%v want=%v)", i, gotOrder[i], wantOrder[i], gotOrder, wantOrder)
+		}
+	}
+}

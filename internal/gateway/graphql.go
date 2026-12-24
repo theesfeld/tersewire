@@ -308,10 +308,28 @@ func (g *gateway) execGQLRootField(ctx context.Context, opType, name string, arg
 				if err != nil {
 					return nil, "", err
 				}
+				_ = g.svc.Flock.CancelFollowRequest(ctx, viewer.ID, target.ID)
 				if removed && g.svc.Timeline != nil {
 					_ = g.svc.Timeline.OnUnfollow(ctx, viewer.ID, target.ID)
 				}
-				return map[string]any{"following": false}, "ToggleFollowResult", nil
+				return map[string]any{"following": false, "requested": false}, "ToggleFollowResult", nil
+			}
+			if target.IsProtected && g.isProtectedAccountsEnabled() && target.ID != viewer.ID {
+				already, fErr := g.svc.Flock.IsFollowing(ctx, viewer.ID, target.ID)
+				if fErr != nil {
+					return nil, "", fErr
+				}
+				if already {
+					return map[string]any{"following": true, "requested": false}, "ToggleFollowResult", nil
+				}
+				created, reqErr := g.svc.Flock.RequestFollow(ctx, viewer.ID, target.ID)
+				if reqErr != nil {
+					return nil, "", reqErr
+				}
+				if created && g.svc.Notifications != nil {
+					_ = g.svc.Notifications.Notify(ctx, target.ID, viewer.ID, string(model.NotificationFollowRequest), nil)
+				}
+				return map[string]any{"following": false, "requested": true}, "ToggleFollowResult", nil
 			}
 			created, err := g.svc.Flock.Follow(ctx, viewer.ID, target.ID)
 			if err != nil {
@@ -325,7 +343,7 @@ func (g *gateway) execGQLRootField(ctx context.Context, opType, name string, arg
 					_ = g.svc.Notifications.Notify(ctx, target.ID, viewer.ID, string(model.NotificationFollow), nil)
 				}
 			}
-			return map[string]any{"following": true}, "ToggleFollowResult", nil
+			return map[string]any{"following": true, "requested": false}, "ToggleFollowResult", nil
 
 		default:
 			return nil, "", model.ErrValidation(fmt.Sprintf("Unknown mutation field %q", name))
@@ -350,9 +368,17 @@ func (g *gateway) execGQLRootField(ctx context.Context, opType, name string, arg
 			return nil, "", err
 		}
 		page, err := g.svc.Timeline.GetFollowingTimeline(ctx, viewer.ID, cursor, limit)
+		if err == nil && page != nil && g.svc.Power != nil && len(page.Items) > 0 {
+			if filtered, fErr := g.svc.Power.FilterPosts(ctx, viewer.ID, page.Items, model.MutedWordScopeTimelines); fErr == nil {
+				page.Items = filtered
+			}
+		}
 		return page, "PostPage", err
 
 	case "latestTimeline":
+		if g.svc.Instance != nil && !g.svc.Instance.Policies().EnableGlobalLatestTab {
+			return nil, "", model.ErrForbidden("Global latest timeline is disabled on this instance")
+		}
 		cursor, err := gqlCursorArg(args)
 		if err != nil {
 			return nil, "", err
@@ -362,6 +388,11 @@ func (g *gateway) execGQLRootField(ctx context.Context, opType, name string, arg
 			return nil, "", err
 		}
 		page, err := g.svc.Timeline.GetLatestTimeline(ctx, viewerID, cursor, limit)
+		if err == nil && page != nil && viewer != nil && g.svc.Power != nil && len(page.Items) > 0 {
+			if filtered, fErr := g.svc.Power.FilterPosts(ctx, viewer.ID, page.Items, model.MutedWordScopeTimelines); fErr == nil {
+				page.Items = filtered
+			}
+		}
 		return page, "PostPage", err
 
 	case "postDetail":

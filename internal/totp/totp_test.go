@@ -326,3 +326,54 @@ func TestOfflineQRCodeGeneration(t *testing.T) {
 		t.Fatalf("QRCodeSVG empty err = %v, want ErrEmptyQRContent", err)
 	}
 }
+
+func TestVerifyCodeStep(t *testing.T) {
+	secret, err := GenerateSecret()
+	if err != nil {
+		t.Fatalf("GenerateSecret: %v", err)
+	}
+
+	now := time.Unix(1_700_000_010, 0).UTC()
+	baseStep := now.Unix() / DefaultPeriodSeconds
+
+	codePrev, err := GenerateCode(secret, now.Add(-30*time.Second))
+	if err != nil {
+		t.Fatalf("GenerateCode -30s: %v", err)
+	}
+	codeCurr, err := GenerateCode(secret, now)
+	if err != nil {
+		t.Fatalf("GenerateCode now: %v", err)
+	}
+	codeNext, err := GenerateCode(secret, now.Add(30*time.Second))
+	if err != nil {
+		t.Fatalf("GenerateCode +30s: %v", err)
+	}
+	codeTooOld, err := GenerateCode(secret, now.Add(-60*time.Second))
+	if err != nil {
+		t.Fatalf("GenerateCode -60s: %v", err)
+	}
+
+	if step, ok := VerifyCodeStep(secret, codePrev, now); !ok || step != baseStep-1 {
+		t.Fatalf("VerifyCodeStep(prev) = (%d, %v), want (%d, true)", step, ok, baseStep-1)
+	}
+	if step, ok := VerifyCodeStep(secret, codeCurr, now); !ok || step != baseStep {
+		t.Fatalf("VerifyCodeStep(curr) = (%d, %v), want (%d, true)", step, ok, baseStep)
+	}
+	if step, ok := VerifyCodeStep(secret, codeNext, now); !ok || step != baseStep+1 {
+		t.Fatalf("VerifyCodeStep(next) = (%d, %v), want (%d, true)", step, ok, baseStep+1)
+	}
+	if codeTooOld != codePrev && codeTooOld != codeCurr && codeTooOld != codeNext {
+		if step, ok := VerifyCodeStep(secret, codeTooOld, now); ok || step != 0 {
+			t.Fatalf("VerifyCodeStep(-60s) = (%d, %v), want (0, false)", step, ok)
+		}
+	}
+	if step, ok := VerifyCodeStep(secret, "abcdef", now); ok || step != 0 {
+		t.Fatalf("VerifyCodeStep(non-digit) = (%d, %v), want (0, false)", step, ok)
+	}
+	if step, ok := VerifyCodeStep(secret, codeCurr, time.Unix(-1, 0)); ok || step != 0 {
+		t.Fatalf("VerifyCodeStep(negative time) = (%d, %v), want (0, false)", step, ok)
+	}
+	if !VerifyCode(secret, codeCurr, now) {
+		t.Fatalf("VerifyCode should delegate to VerifyCodeStep and return true")
+	}
+}

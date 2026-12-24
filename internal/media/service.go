@@ -499,6 +499,7 @@ func validateGIFPreDecode(raw []byte) error {
 	}
 
 	frames := 0
+	var totalPixels int64
 	for pos < len(raw) {
 		introducer := raw[pos]
 		pos++
@@ -539,8 +540,15 @@ func validateGIFPreDecode(raw []byte) error {
 					fmt.Sprintf("GIF frame dimensions %dx%d exceed maximum %dx%d", frameW, frameH, MaxGIFDimension, MaxGIFDimension),
 				)
 			}
-			if int64(frameW)*int64(frameH) > MaxTotalPixels {
+			framePixels := int64(frameW) * int64(frameH)
+			if framePixels > MaxTotalPixels {
 				return model.ErrValidation("GIF frame pixel count exceeds maximum allowed size")
+			}
+			totalPixels += framePixels
+			if totalPixels > MaxTotalPixels {
+				return model.ErrValidation(
+					fmt.Sprintf("GIF cumulative pixel count %d exceeds maximum %d pixels", totalPixels, MaxTotalPixels),
+				)
 			}
 
 			// Optional Local Color Table.

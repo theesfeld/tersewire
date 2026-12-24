@@ -275,7 +275,7 @@ func TestRenderUserFeed_PublicProtectedSuspendedAndMedia(t *testing.T) {
 	if doc.Channel.Link != "https://wire.example.com/"+pubHandle {
 		t.Fatalf("unexpected channel link: %q", doc.Channel.Link)
 	}
-	if doc.Channel.AtomLink.Href != "https://wire.example.com/rss/u/"+pubHandle+".xml" {
+	if doc.Channel.AtomLink.Href != "https://wire.example.com/rss/users/"+pubHandle+".xml" {
 		t.Fatalf("unexpected atom:link href: %q", doc.Channel.AtomLink.Href)
 	}
 	if doc.Channel.Description != "Analytical engine notes & code" {
@@ -332,7 +332,7 @@ func TestRenderTagFeed_ExcludesProtectedSuspendedAndDeleted(t *testing.T) {
 	if doc.Channel.Title != "#"+uniqueTag+" — Tersewire" {
 		t.Fatalf("unexpected tag title: %q", doc.Channel.Title)
 	}
-	if doc.Channel.AtomLink.Href != "https://wire.example.com/rss/tag/"+uniqueTag+".xml" {
+	if doc.Channel.AtomLink.Href != "https://wire.example.com/rss/tags/"+uniqueTag+".xml" {
 		t.Fatalf("unexpected tag atom:link href: %q", doc.Channel.AtomLink.Href)
 	}
 	if len(doc.Channel.Items) != 1 {
@@ -394,7 +394,7 @@ func TestRenderListFeed_PublicVsPrivateAndProtectedMembers(t *testing.T) {
 	if doc.Channel.Description != "Low-level systems talk" {
 		t.Fatalf("unexpected list description: %q", doc.Channel.Description)
 	}
-	if doc.Channel.AtomLink.Href != fmt.Sprintf("https://wire.example.com/rss/list/%d.xml", pubListID) {
+	if doc.Channel.AtomLink.Href != fmt.Sprintf("https://wire.example.com/rss/lists/%d.xml", pubListID) {
 		t.Fatalf("unexpected list atom:link href: %q", doc.Channel.AtomLink.Href)
 	}
 	if len(doc.Channel.Items) != 1 {

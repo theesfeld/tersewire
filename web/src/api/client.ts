@@ -1,3 +1,4 @@
+import { withBasePath } from '../lib/basePath';
 import type {
   APIError,
   APIErrorCode,
@@ -139,7 +140,7 @@ export function isAPIError(err: unknown): err is TersewireAPIError {
   return err instanceof TersewireAPIError;
 }
 
-const API_BASE = '/api/v1';
+const API_BASE_PATH = '/api/v1';
 
 function defaultErrorCode(status: number): APIErrorCode {
   switch (status) {
@@ -198,7 +199,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
 
   let response: Response;
   try {
-    response = await fetch(`${API_BASE}${path}`, {
+    response = await fetch(`${withBasePath(API_BASE_PATH)}${path}`, {
       method,
       credentials: 'include',
       headers,
@@ -796,7 +797,7 @@ export function updateAccountSettings(patch: AccountSettingsPatch): Promise<{ us
 export async function downloadAccountExport(): Promise<Blob> {
   let response: Response;
   try {
-    response = await fetch(`${API_BASE}/me/export`, {
+    response = await fetch(`${withBasePath(API_BASE_PATH)}/me/export`, {
       method: 'GET',
       credentials: 'include',
       headers: { Accept: 'application/json' },

@@ -401,7 +401,8 @@ func isValidNotificationType(t string) bool {
 		model.NotificationQuote,
 		model.NotificationLike,
 		model.NotificationMention,
-		model.NotificationFollow:
+		model.NotificationFollow,
+		model.NotificationFollowRequest:
 		return true
 	default:
 		return false

@@ -120,6 +120,7 @@ export interface Post {
   liked: boolean;
   reposted: boolean;
   bookmarked: boolean;
+  bookmark_folder_id?: string | null;
   edited_at?: string | null;
   edit_count?: number;
   poll?: Poll | null;

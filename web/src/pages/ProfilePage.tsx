@@ -18,6 +18,7 @@ import { PostCard } from '../components/PostCard';
 import { BioRichText } from '../components/RichText';
 import { PostSkeletonList, ProfileSkeleton, UserRowSkeletonList } from '../components/Skeleton';
 import { UserRow } from '../components/UserRow';
+import { withBasePath } from '../lib/basePath';
 import { formatFullCount, formatJoinedDate, generateBannerStyle } from '../lib/text';
 import { useAppStore } from '../store/useAppStore';
 import type { Media, Post, User } from '../types/api';
@@ -241,7 +242,10 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
   const relationReqIdRef = useRef(0);
 
   const profileUser = storeUser ?? fetchedUser;
-  const isOwnProfile = Boolean(currentUser && profileUser && currentUser.id === profileUser.id);
+  const currentUserId = currentUser?.id ?? null;
+  const profileUserId = profileUser?.id ?? null;
+  const profileUserHandle = profileUser?.handle ?? null;
+  const isOwnProfile = Boolean(currentUserId && profileUserId && currentUserId === profileUserId);
   const isBlocking = Boolean(profileUser?.is_blocking && !isOwnProfile);
   const isSubView = initialView === 'followers' || initialView === 'following';
 
@@ -293,7 +297,7 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
       try {
         const { user } = await api.getUser(targetHandle, signal);
         if (signal?.aborted) return;
-        upsertUsers([user]);
+        upsertUsers([user], true);
         setFetchedUser(user);
       } catch (err) {
         if (signal?.aborted) return;
@@ -316,7 +320,7 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
     const controller = new AbortController();
     void loadProfile(handle, controller.signal);
     return () => controller.abort();
-  }, [handle, currentUser?.id, loadProfile]);
+  }, [handle, currentUserId, loadProfile]);
 
   // Fetch profile tab posts
   const fetchUserPosts = useCallback(
@@ -411,19 +415,20 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
 
   // Trigger posts or followers/following load
   useEffect(() => {
-    if (!profileUser || userNotFound) return;
+    if (!profileUserId || !profileUserHandle || userNotFound) return;
 
     if (isSubView) {
-      void fetchRelations(profileUser.handle, initialView, 'initial');
+      void fetchRelations(profileUserHandle, initialView, 'initial');
     } else if (!isBlocking) {
-      void fetchUserPosts(profileUser.handle, activeTab, 'initial');
+      void fetchUserPosts(profileUserHandle, activeTab, 'initial');
     } else {
       setPostIds([]);
       setPostHasMore(false);
       setPostCursor(undefined);
     }
   }, [
-    profileUser?.handle,
+    profileUserId,
+    profileUserHandle,
     isSubView,
     initialView,
     isBlocking,
@@ -431,7 +436,6 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
     userNotFound,
     fetchRelations,
     fetchUserPosts,
-    profileUser,
   ]);
 
   // Prepend newly authored posts when viewing own profile Posts tab
@@ -453,14 +457,14 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
   // Infinite scroll sentinel
   useEffect(() => {
     const sentinel = sentinelRef.current;
-    if (!sentinel || !profileUser) return;
+    if (!sentinel || !profileUserHandle) return;
 
     if (isSubView) {
       if (!relationHasMore || loadingRelations || loadingMoreRelations || !relationCursor) return;
       const observer = new IntersectionObserver(
         (entries) => {
           if (entries.some((e) => e.isIntersecting)) {
-            void fetchRelations(profileUser.handle, initialView, 'more', relationCursor);
+            void fetchRelations(profileUserHandle, initialView, 'more', relationCursor);
           }
         },
         { rootMargin: '320px 0px' },
@@ -473,7 +477,7 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
     const observer = new IntersectionObserver(
       (entries) => {
         if (entries.some((e) => e.isIntersecting)) {
-          void fetchUserPosts(profileUser.handle, activeTab, 'more', postCursor);
+          void fetchUserPosts(profileUserHandle, activeTab, 'more', postCursor);
         }
       },
       { rootMargin: '320px 0px' },
@@ -481,7 +485,7 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
     observer.observe(sentinel);
     return () => observer.disconnect();
   }, [
-    profileUser,
+    profileUserHandle,
     isSubView,
     initialView,
     isBlocking,
@@ -535,7 +539,7 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
   async function handleCopyProfileLink() {
     if (!profileUser) return;
     setMenuOpen(false);
-    const url = `${window.location.origin}/${profileUser.handle}`;
+    const url = `${window.location.origin}${withBasePath(`/${profileUser.handle}`)}`;
     const ok = await copyProfileUrl(url);
     addToast(ok ? 'Copied link to profile' : 'Could not copy profile link', ok ? 'default' : 'error');
   }
@@ -858,11 +862,11 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
             {/* Subtle RSS Feed Link (public accounts only, when enable_rss is on) */}
             {showRSSLink && (
               <a
-                href={`/${encodeURIComponent(profileUser.handle)}.rss`}
+                href={withBasePath(`/${encodeURIComponent(profileUser.handle)}.rss`)}
                 target="_blank"
                 rel="noopener noreferrer"
                 aria-label={`RSS feed for @${profileUser.handle}`}
-                title={`RSS feed (/${profileUser.handle}.rss)`}
+                title={`RSS feed (${withBasePath(`/${profileUser.handle}.rss`)})`}
                 className="flex h-[36px] w-[36px] items-center justify-center rounded-full border border-[var(--border-subtle)] bg-transparent text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 <RSSInlineIcon size={17} />

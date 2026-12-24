@@ -115,13 +115,19 @@ func (s *Service) Like(ctx context.Context, userID, postID int64) (liked bool, c
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var authorID int64
-	var currentCount int
+	var (
+		authorID     int64
+		currentCount int
+		isProtected  bool
+	)
 	err = tx.QueryRow(ctx, `
-		SELECT author_id, like_count
-		FROM posts
-		WHERE id = $1 AND deleted_at IS NULL
-	`, postID).Scan(&authorID, &currentCount)
+		SELECT p.author_id, p.like_count, u.is_protected
+		FROM posts p
+		JOIN users u ON u.id = p.author_id
+		WHERE p.id = $1
+		  AND p.deleted_at IS NULL
+		  AND u.suspended_at IS NULL
+	`, postID).Scan(&authorID, &currentCount, &isProtected)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, 0, model.ErrNotFound("Post not found")
@@ -136,6 +142,25 @@ func (s *Service) Like(ctx context.Context, userID, postID int64) (liked bool, c
 		}
 		if blocked {
 			return false, 0, model.ErrBlocked("Cannot like this post due to a block")
+		}
+	}
+
+	if isProtected && authorID != userID {
+		var following bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1
+				FROM flock_edges
+				WHERE source_id = $1
+				  AND edge_type = $2
+				  AND destination_id = $3
+				  AND state = $4
+			)
+		`, userID, string(model.EdgeFollow), authorID, model.EdgeStateNormal).Scan(&following); err != nil {
+			return false, 0, fmt.Errorf("check like protected follow: %w", err)
+		}
+		if !following {
+			return false, 0, model.ErrForbidden("Cannot like posts from a protected account")
 		}
 	}
 
@@ -241,13 +266,19 @@ func (s *Service) Bookmark(ctx context.Context, userID, postID int64) (bookmarke
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var authorID int64
-	var currentCount int
+	var (
+		authorID     int64
+		currentCount int
+		isProtected  bool
+	)
 	err = tx.QueryRow(ctx, `
-		SELECT author_id, bookmark_count
-		FROM posts
-		WHERE id = $1 AND deleted_at IS NULL
-	`, postID).Scan(&authorID, &currentCount)
+		SELECT p.author_id, p.bookmark_count, u.is_protected
+		FROM posts p
+		JOIN users u ON u.id = p.author_id
+		WHERE p.id = $1
+		  AND p.deleted_at IS NULL
+		  AND u.suspended_at IS NULL
+	`, postID).Scan(&authorID, &currentCount, &isProtected)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, 0, model.ErrNotFound("Post not found")
@@ -262,6 +293,25 @@ func (s *Service) Bookmark(ctx context.Context, userID, postID int64) (bookmarke
 		}
 		if blocked {
 			return false, 0, model.ErrBlocked("Cannot bookmark this post due to a block")
+		}
+	}
+
+	if isProtected && authorID != userID {
+		var following bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1
+				FROM flock_edges
+				WHERE source_id = $1
+				  AND edge_type = $2
+				  AND destination_id = $3
+				  AND state = $4
+			)
+		`, userID, string(model.EdgeFollow), authorID, model.EdgeStateNormal).Scan(&following); err != nil {
+			return false, 0, fmt.Errorf("check bookmark protected follow: %w", err)
+		}
+		if !following {
+			return false, 0, model.ErrForbidden("Cannot bookmark posts from a protected account")
 		}
 	}
 

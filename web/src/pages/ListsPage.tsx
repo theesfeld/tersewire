@@ -20,6 +20,7 @@ import {
 } from '../components/Icons';
 import { PostCard } from '../components/PostCard';
 import { PostSkeletonList } from '../components/Skeleton';
+import { withBasePath } from '../lib/basePath';
 import { useAppStore } from '../store/useAppStore';
 import type { Post, User, UserList } from '../types/api';
 
@@ -112,14 +113,16 @@ function ListsIndexView() {
     }
   }, [fetchPinnedLists]);
 
+  const currentUserId = currentUser?.id ?? null;
+
   useEffect(() => {
     if (!authChecked) return;
-    if (!currentUser) {
+    if (!currentUserId) {
       setLoadingMyLists(false);
       return;
     }
     void loadMyLists();
-  }, [authChecked, currentUser, loadMyLists]);
+  }, [authChecked, currentUserId, loadMyLists]);
 
   // Escape handler for New List modal
   useEffect(() => {
@@ -1118,7 +1121,7 @@ function ListDetailView({ listId }: { listId: string }) {
 
               {showRss && (
                 <a
-                  href={`/rss/lists/${encodeURIComponent(list.id)}.xml`}
+                  href={withBasePath(`/rss/lists/${encodeURIComponent(list.id)}.xml`)}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex h-[34px] items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-transparent px-3.5 text-[13px] font-bold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"

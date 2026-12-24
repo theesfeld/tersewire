@@ -7,7 +7,9 @@ import (
 	"io"
 	"log"
 	"math"
+	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,14 +61,24 @@ type Services struct {
 }
 
 type gateway struct {
-	svc     Services
-	limiter *rateLimiter
-	setupMu sync.Mutex
+	svc         Services
+	limiter     *rateLimiter
+	authLimiter *authRateLimiter
+	sseHub      *globalSSEHub
+	setupMu     sync.Mutex
 }
 
 func (g *gateway) isTrustProxy() bool {
 	return (g.svc.Config != nil && g.svc.Config.TrustProxy) ||
 		(g.svc.Instance != nil && g.svc.Instance.TrustProxy())
+}
+
+func (g *gateway) livePolicies() *model.InstancePolicies {
+	if g.svc.Instance == nil {
+		return nil
+	}
+	p := g.svc.Instance.Policies()
+	return &p
 }
 
 // New constructs the full Tersewire HTTP handler (REST /api/v1/*, GraphQL /graphql,
@@ -80,8 +92,12 @@ func New(svc Services) http.Handler {
 	}
 
 	g := &gateway{
-		svc:     svc,
-		limiter: newRateLimiter(rps),
+		svc:         svc,
+		limiter:     newRateLimiter(rps),
+		authLimiter: newAuthRateLimiter(),
+	}
+	if svc.Redis != nil {
+		g.sseHub = newGlobalSSEHub(svc.Redis)
 	}
 
 	r := chi.NewRouter()
@@ -93,9 +109,11 @@ func New(svc Services) http.Handler {
 	}
 	r.Use(g.recoverMiddleware)
 	r.Use(securityHeadersMiddleware)
+	r.Use(g.dynamicCORSMiddleware)
 	r.Use(gzipMiddleware)
 	r.Use(g.optionalAuthMiddleware)
 	r.Use(g.geoBlockMiddleware)
+	r.Use(g.guestBrowsingMiddleware)
 	r.Use(g.rateLimitMiddleware)
 
 	// REST API v1
@@ -296,14 +314,18 @@ func New(svc Services) http.Handler {
 
 	// Built SPA static assets (disk override or embedded web/dist) + client-side fallback
 	staticDir := "./web/dist"
-	if svc.Config != nil && strings.TrimSpace(svc.Config.StaticDir) != "" {
-		staticDir = svc.Config.StaticDir
+	basePath := ""
+	if svc.Config != nil {
+		if strings.TrimSpace(svc.Config.StaticDir) != "" {
+			staticDir = svc.Config.StaticDir
+		}
+		basePath = svc.Config.BasePath
 	}
-	spaHandler := newSPAHandler(staticDir)
+	spaHandler := newSPAHandler(staticDir, basePath)
 	r.NotFound(spaHandler.ServeHTTP)
 
-	if svc.Config != nil && svc.Config.BasePath != "" {
-		return basePathHandler(svc.Config.BasePath, r)
+	if basePath != "" {
+		return basePathHandler(basePath, r)
 	}
 
 	return r
@@ -334,25 +356,277 @@ func basePathHandler(basePath string, next http.Handler) http.Handler {
 	})
 }
 
+func parseIPAddr(raw string) (netip.Addr, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return netip.Addr{}, false
+	}
+	if host, _, err := net.SplitHostPort(s); err == nil && host != "" {
+		s = host
+	}
+	s = strings.Trim(s, "[]")
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
+func isPrivateOrLoopback(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	return addr.IsLoopback() || addr.IsPrivate()
+}
+
+// extractTrustedClientIP resolves the client IP without trusting spoofing-prone
+// headers such as True-Client-IP. Proxy headers (X-Forwarded-For, X-Real-IP) are
+// inspected ONLY when trustProxy is true AND the direct TCP peer is loopback or
+// private/RFC1918/ULA. For X-Forwarded-For, hops are walked right-to-left and
+// the rightmost non-private/non-loopback IP is selected (falling back to the
+// leftmost valid IP only if all hops are private/LAN).
+func extractTrustedClientIP(r *http.Request, trustProxy bool) string {
+	if r == nil {
+		return ""
+	}
+	peerAddr, peerOK := parseIPAddr(r.RemoteAddr)
+	if !trustProxy || !peerOK || !isPrivateOrLoopback(peerAddr) {
+		if peerOK {
+			return peerAddr.String()
+		}
+		return ""
+	}
+
+	var xffHops []string
+	for _, hdr := range r.Header.Values("X-Forwarded-For") {
+		for _, part := range strings.Split(hdr, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				xffHops = append(xffHops, p)
+			}
+		}
+	}
+
+	if len(xffHops) > 0 {
+		var leftmostValid string
+		for i := len(xffHops) - 1; i >= 0; i-- {
+			addr, ok := parseIPAddr(xffHops[i])
+			if !ok {
+				continue
+			}
+			leftmostValid = addr.String()
+			if !isPrivateOrLoopback(addr) {
+				return addr.String()
+			}
+		}
+		if leftmostValid != "" {
+			return leftmostValid
+		}
+		return peerAddr.String()
+	}
+
+	if xRealIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); xRealIP != "" {
+		if addr, ok := parseIPAddr(xRealIP); ok {
+			return addr.String()
+		}
+	}
+
+	return peerAddr.String()
+}
+
+func newTrustedRealIPMiddleware(trustProxyFn func() bool) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if trustProxyFn != nil && trustProxyFn() {
+				if ip := extractTrustedClientIP(r, true); ip != "" {
+					r.RemoteAddr = net.JoinHostPort(ip, "0")
+				}
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
 func (g *gateway) dynamicRealIPMiddleware(next http.Handler) http.Handler {
-	realIPNext := middleware.RealIP(next)
+	return newTrustedRealIPMiddleware(g.isTrustProxy)(next)
+}
+
+func (g *gateway) ipBlockMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if g.isTrustProxy() {
-			realIPNext.ServeHTTP(w, r)
+		// Never block local health checks or loopback peers so allowed_ips never breaks Docker HEALTHCHECK.
+		if r.URL.Path == "/api/v1/health" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		ipStr := clientIP(r)
+		if addr, ok := parseIPAddr(ipStr); ok && addr.IsLoopback() {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if g.svc.Instance != nil && g.svc.Instance.IsIPBlocked(ipStr) {
+			writeError(w, model.ErrForbidden("Access denied by instance IP policy"))
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
 }
 
-func (g *gateway) ipBlockMiddleware(next http.Handler) http.Handler {
+func (g *gateway) dynamicCORSMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if g.svc.Instance != nil && g.svc.Instance.IsIPBlocked(clientIP(r)) {
-			writeError(w, model.ErrForbidden("Access denied by instance IP policy"))
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		if origin != "" && g.svc.Instance != nil {
+			normOrigin := strings.TrimRight(origin, "/")
+			allowed := g.svc.Instance.Policies().AllowedCORSOrigins
+			matched := false
+			for _, candidate := range allowed {
+				if strings.EqualFold(strings.TrimRight(strings.TrimSpace(candidate), "/"), normOrigin) {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				h := w.Header()
+				h.Set("Access-Control-Allow-Origin", origin)
+				h.Set("Access-Control-Allow-Credentials", "true")
+				h.Add("Vary", "Origin")
+				if r.Method == http.MethodOptions {
+					h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD")
+					h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Setup-Token, Accept, X-Requested-With")
+					h.Set("Access-Control-Max-Age", "600")
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (g *gateway) guestBrowsingMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if g.svc.Instance == nil || g.svc.Instance.Policies().AllowGuestBrowsing {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if viewerFromContext(r.Context()) != nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		path := r.URL.Path
+		if isGuestRestrictedPath(path) && !isGuestExemptPath(path) {
+			writeError(w, model.ErrUnauthorized("Sign in required to browse this instance"))
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func isGuestRestrictedPath(p string) bool {
+	return p == "/api" || strings.HasPrefix(p, "/api/") ||
+		p == "/graphql" || strings.HasPrefix(p, "/graphql/") ||
+		p == "/rss" || strings.HasPrefix(p, "/rss/") ||
+		strings.HasSuffix(p, ".rss") ||
+		p == "/media" || strings.HasPrefix(p, "/media/")
+}
+
+func isGuestExemptPath(p string) bool {
+	return p == "/api/v1/health" ||
+		p == "/api/v1/config" ||
+		p == "/api/v1/rules" ||
+		p == "/api/v1/instance/rules" ||
+		p == "/api/v1/auth/login" ||
+		p == "/api/v1/auth/register" ||
+		p == "/api/v1/auth/2fa/verify" ||
+		p == "/api/v1/auth/logout" ||
+		p == "/api/v1/auth/me" ||
+		p == "/api/v1/setup" ||
+		strings.HasPrefix(p, "/api/v1/setup/")
+}
+
+const (
+	authRateLimitWindow   = 15 * time.Minute
+	authRateLimitMaxKeys  = 4096
+	defaultLoginAttempts  = 15
+)
+
+type authRateLimiter struct {
+	mu       sync.Mutex
+	attempts map[string][]time.Time
+	ops      uint64
+}
+
+func newAuthRateLimiter() *authRateLimiter {
+	return &authRateLimiter{
+		attempts: make(map[string][]time.Time, 64),
+	}
+}
+
+func (a *authRateLimiter) allow(ip string, limit int, now time.Time) bool {
+	if limit <= 0 {
+		limit = defaultLoginAttempts
+	}
+	cutoff := now.Add(-authRateLimitWindow)
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	a.ops++
+	if a.ops%256 == 0 || len(a.attempts) > authRateLimitMaxKeys {
+		for k, ts := range a.attempts {
+			kept := ts[:0]
+			for _, t := range ts {
+				if t.After(cutoff) {
+					kept = append(kept, t)
+				}
+			}
+			if len(kept) == 0 {
+				delete(a.attempts, k)
+			} else {
+				a.attempts[k] = kept
+			}
+		}
+		if len(a.attempts) > authRateLimitMaxKeys {
+			for k := range a.attempts {
+				delete(a.attempts, k)
+				if len(a.attempts) <= authRateLimitMaxKeys/2 {
+					break
+				}
+			}
+		}
+	}
+
+	ts := a.attempts[ip]
+	kept := ts[:0]
+	for _, t := range ts {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= limit {
+		a.attempts[ip] = kept
+		return false
+	}
+	kept = append(kept, now)
+	a.attempts[ip] = kept
+	return true
+}
+
+func (g *gateway) loginAttemptsPer15m() int {
+	if g.svc.Instance != nil {
+		if v := g.svc.Instance.Policies().LoginAttemptsPer15m; v > 0 {
+			return v
+		}
+	}
+	return defaultLoginAttempts
+}
+
+func (g *gateway) allowAuthAttempt(w http.ResponseWriter, r *http.Request) bool {
+	if g.authLimiter == nil {
+		return true
+	}
+	if !g.authLimiter.allow(clientIP(r), g.loginAttemptsPer15m(), time.Now()) {
+		w.Header().Set("Retry-After", "900")
+		writeError(w, model.ErrRateLimited())
+		return false
+	}
+	return true
 }
 
 func accessLogMiddleware(next http.Handler) http.Handler {

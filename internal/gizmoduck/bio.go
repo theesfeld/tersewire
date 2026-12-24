@@ -18,10 +18,10 @@ const MaxBioGraphemes = 160
 
 var (
 	// Explicit URL schemes, protocol-relative URLs, and mailto/tg links.
-	reScheme = regexp.MustCompile(`(?i)(?:https?|ftps?)\s*:\s*/\s*/|mailto\s*:|tg\s*://|//(?:www\.|[a-z0-9-]+\.[a-z]{2,})`)
+	reScheme = regexp.MustCompile(`(?i)(?:https?|ftps?)\s*:\s*/\s*/|mailto\s*:|tg\s*://|//(?:www\.|[\p{L}\p{N}-]+\.[a-z]{2,})`)
 
 	// Leading www. hostname prefix.
-	reWWW = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])www\.[a-z0-9]`)
+	reWWW = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}])www\.[\p{L}\p{N}]`)
 
 	// Punycode internationalized domain labels.
 	rePunycode = regexp.MustCompile(`(?i)(?:^|[^a-z0-9-])xn--[a-z0-9-]+`)
@@ -30,13 +30,13 @@ var (
 	reObfuscatedDot = regexp.MustCompile(`(?i)\s*[\[\(\{]\s*(?:dot|\.)\s*[\]\)\}]\s*`)
 
 	// Spoken "example dot com" obfuscation.
-	reSpokenDot = regexp.MustCompile(`(?i)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\s+dot\s+([a-z]{2,24})`)
+	reSpokenDot = regexp.MustCompile(`(?i)([\p{L}\p{N}](?:[\p{L}\p{N}-]{0,61}[\p{L}\p{N}])?)\s+dot\s+([a-z]{2,24})`)
 
 	// IPv4 addresses (optionally with port/path).
 	reIPv4 = regexp.MustCompile(`(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})`)
 
-	// Bare domain candidates: one or more domain labels, a TLD, and an optional /path.
-	reDomainCandidate = regexp.MustCompile(`((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+)([a-z]{2,24})(/[^\s]*)?`)
+	// Bare domain candidates: one or more domain labels (including Unicode IDN labels), a TLD, and an optional /path.
+	reDomainCandidate = regexp.MustCompile(`((?:[\p{L}\p{N}](?:[\p{L}\p{N}-]{0,61}[\p{L}\p{N}])?\.)+)([a-z]{2,24})(/[^\s]*)?`)
 )
 
 // blockedTLDs enumerates real TLDs and link-shortener suffixes rejected in bios.
@@ -121,19 +121,18 @@ func containsBioLink(bio string) bool {
 	return hasBareDomain(lower)
 }
 
-// normalizeForLinkDetection strips invisible characters, applies NFKC compatibility
-// folding (catching fullwidth Latin/punctuation and U+2024 one-dot leader), folds
-// additional dot homoglyphs, and collapses bracketed "[dot]" / "(dot)" obfuscations.
+// normalizeForLinkDetection strips invisible Unicode Format (Cf), CGJ (U+034F), and
+// Mongolian Vowel Separator (U+180E) characters, applies NFKC compatibility folding
+// (catching fullwidth Latin/punctuation and U+2024 one-dot leader), folds additional
+// dot homoglyphs, and collapses bracketed "[dot]" / "(dot)" obfuscations.
 func normalizeForLinkDetection(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	for _, r := range s {
-		switch r {
-		case '\u200B', '\u200C', '\u200D', '\u200E', '\u200F', '\u2060', '\uFEFF', '\u00AD':
+		if unicode.Is(unicode.Cf, r) || r == '\u034F' || r == '\u180E' {
 			continue
-		default:
-			b.WriteRune(r)
 		}
+		b.WriteRune(r)
 	}
 
 	nfkc := norm.NFKC.String(b.String())
@@ -198,11 +197,17 @@ func hasSpokenDomain(lower string) bool {
 	matches := reSpokenDot.FindAllStringSubmatchIndex(lower, -1)
 	for _, m := range matches {
 		start, end := m[0], m[1]
-		if start > 0 && (isASCIIAlphaNum(lower[start-1]) || lower[start-1] == '-') {
-			continue
+		if start > 0 {
+			prev, _ := utf8.DecodeLastRuneInString(lower[:start])
+			if isAlphaNumRune(prev) || prev == '-' {
+				continue
+			}
 		}
-		if end < len(lower) && isASCIIAlphaNum(lower[end]) {
-			continue
+		if end < len(lower) {
+			next, _ := utf8.DecodeRuneInString(lower[end:])
+			if isAlphaNumRune(next) {
+				continue
+			}
 		}
 		tld := lower[m[4]:m[5]]
 		if _, blocked := blockedTLDs[tld]; blocked {
@@ -216,15 +221,21 @@ func hasBareDomain(lower string) bool {
 	matches := reDomainCandidate.FindAllStringSubmatchIndex(lower, -1)
 	for _, m := range matches {
 		start, end := m[0], m[1]
-		if start > 0 && (isASCIIAlphaNum(lower[start-1]) || lower[start-1] == '-') {
-			continue
+		if start > 0 {
+			prev, _ := utf8.DecodeLastRuneInString(lower[:start])
+			if isAlphaNumRune(prev) || prev == '-' {
+				continue
+			}
 		}
 
 		tld := lower[m[4]:m[5]]
 		hasSlash := m[6] != -1 && m[7] > m[6]
 
-		if !hasSlash && end < len(lower) && isASCIIAlphaNum(lower[end]) {
-			continue
+		if !hasSlash && end < len(lower) {
+			next, _ := utf8.DecodeRuneInString(lower[end:])
+			if isAlphaNumRune(next) {
+				continue
+			}
 		}
 
 		if _, blocked := blockedTLDs[tld]; blocked {

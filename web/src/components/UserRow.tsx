@@ -49,6 +49,7 @@ export function UserRow({
 
   const isSelf = currentUser?.id === liveUser.id;
   const isFollowing = Boolean(liveUser.is_following);
+  const isRequested = Boolean(liveUser.follow_request_pending);
   const isFollowedBy = Boolean(liveUser.is_followed_by);
   const isBlocking = Boolean(liveUser.is_blocking);
   const profilePath = `/${encodeURIComponent(liveUser.handle)}`;
@@ -168,6 +169,19 @@ export function UserRow({
                   className="tw-following-btn inline-flex !h-[34px] items-center justify-center px-4 leading-4"
                 >
                   {hoveringAction ? 'Unfollow' : 'Following'}
+                </button>
+              ) : isRequested ? (
+                <button
+                  type="button"
+                  onClick={handleFollowClick}
+                  onMouseEnter={() => setHoveringAction(true)}
+                  onMouseLeave={() => setHoveringAction(false)}
+                  onFocus={() => setHoveringAction(true)}
+                  onBlur={() => setHoveringAction(false)}
+                  aria-label={`Cancel follow request to @${liveUser.handle}`}
+                  className="inline-flex h-[34px] min-w-[96px] items-center justify-center rounded-full border border-[var(--border-subtle)] bg-transparent px-4 text-[14px] font-bold leading-4 text-[var(--text-primary)] transition-colors hover:border-[var(--danger-border)] hover:bg-[var(--danger-tint)] hover:text-[var(--danger)]"
+                >
+                  {hoveringAction ? 'Cancel' : 'Requested'}
                 </button>
               ) : (
                 <button

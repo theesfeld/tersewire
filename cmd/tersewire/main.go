@@ -222,12 +222,21 @@ func run() error {
 		(*hPtr).ServeHTTP(w, r)
 	})
 
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	baseCtx, cancelBase := context.WithCancel(sigCtx)
+	defer cancelBase()
+
+	baseContextFn := func(net.Listener) context.Context {
+		return baseCtx
+	}
+
 	var (
 		servers []*http.Server
 		errCh   = make(chan error, 2)
 	)
 
-	if !bootstrapMode && autoTLS && publicDomain != "" {
+	if autoTLS && publicDomain != "" {
 		mgr, tlsCfg, tlsErr := selfhost.AutoTLSConfig(publicDomain, cfg.CertsDir())
 		if tlsErr != nil {
 			_ = closeApp()
@@ -249,6 +258,7 @@ func run() error {
 		httpSrv := &http.Server{
 			Addr:              ":80",
 			Handler:           mgr.HTTPHandler(nil),
+			BaseContext:       baseContextFn,
 			ReadHeaderTimeout: 10 * time.Second,
 			IdleTimeout:       60 * time.Second,
 		}
@@ -256,25 +266,35 @@ func run() error {
 			Addr:              ":443",
 			Handler:           rootHandler,
 			TLSConfig:         tlsCfg,
+			BaseContext:       baseContextFn,
 			ReadHeaderTimeout: 10 * time.Second,
 			IdleTimeout:       120 * time.Second,
 			WriteTimeout:      0, // Disabled so long-lived SSE streams (/api/v1/stream) never time out.
 		}
 		servers = append(servers, httpsSrv, httpSrv)
 
-		maxChars := cfg.PostMaxChars
-		if liveApp != nil && liveApp.Instance != nil {
-			maxChars = liveApp.Instance.MaxPostChars()
-		}
-		log.Printf(
-			"Tersewire listening on https://%s (:443 + :80 ACME) | db=%s | cache=%s | max_post_chars=%d | feed_order=reverse_chronological",
-			publicDomain,
-			liveApp.DBMode,
-			liveApp.CacheMode,
-			maxChars,
-		)
-		if liveApp != nil && liveApp.Instance != nil && !liveApp.Instance.IsSetupCompleted() {
-			logSetupBanner(liveApp.Instance.SetupToken(), liveApp.Instance.SetupTokenPath(), cfg, true, publicDomain, false)
+		if bootstrapMode {
+			log.Printf(
+				"Tersewire listening on https://%s (:443 + :80 ACME) | mode=pre_boot_bootstrap | local_postgres=%v",
+				publicDomain,
+				selfhost.LocalPostgresAvailable(cfg.DataDir),
+			)
+			logSetupBanner(bootstrapToken, bootstrapPath, cfg, true, publicDomain, true)
+		} else {
+			maxChars := cfg.PostMaxChars
+			if liveApp != nil && liveApp.Instance != nil {
+				maxChars = liveApp.Instance.MaxPostChars()
+			}
+			log.Printf(
+				"Tersewire listening on https://%s (:443 + :80 ACME) | db=%s | cache=%s | max_post_chars=%d | feed_order=reverse_chronological",
+				publicDomain,
+				liveApp.DBMode,
+				liveApp.CacheMode,
+				maxChars,
+			)
+			if liveApp != nil && liveApp.Instance != nil && !liveApp.Instance.IsSetupCompleted() {
+				logSetupBanner(liveApp.Instance.SetupToken(), liveApp.Instance.SetupTokenPath(), cfg, true, publicDomain, false)
+			}
 		}
 
 		go func() {
@@ -289,13 +309,14 @@ func run() error {
 			}
 		}()
 	} else {
-		if !bootstrapMode && autoTLS && publicDomain == "" {
+		if autoTLS && publicDomain == "" {
 			log.Printf("AUTO_TLS is enabled without PUBLIC_DOMAIN; falling back to plain HTTP on %s", cfg.Addr())
 		}
 
 		srv := &http.Server{
 			Addr:              cfg.Addr(),
 			Handler:           rootHandler,
+			BaseContext:       baseContextFn,
 			ReadHeaderTimeout: 10 * time.Second,
 			IdleTimeout:       120 * time.Second,
 			WriteTimeout:      0, // Disabled so long-lived SSE streams (/api/v1/stream) never time out.
@@ -339,9 +360,6 @@ func run() error {
 		}()
 	}
 
-	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
 	var runErr error
 	select {
 	case <-sigCtx.Done():
@@ -351,6 +369,9 @@ func run() error {
 			runErr = serveErr
 		}
 	}
+
+	// Immediately cancel all active request contexts (including open SSE streams) before Shutdown.
+	cancelBase()
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	for _, srv := range servers {

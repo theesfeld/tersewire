@@ -23,11 +23,12 @@ type geoIPTestRequest struct {
 // geoBlockMiddleware enforces optional offline GeoIP country blocking.
 // When GeoBlockEnabled is false (the default), it performs a single atomic
 // policy check and immediately passes through with zero lookup overhead.
-// Health checks, public config, setup routes, authenticated superadmin routes,
-// and loopback/private LAN IPs are never blocked so operators cannot lock themselves out.
+// Health checks, public config, setup/auth routes, static assets, admin/setup SPA
+// pages, authenticated superadmins on all routes, and loopback/private LAN IPs
+// are never blocked so operators cannot lock themselves out.
 func (g *gateway) geoBlockMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if g.svc.Instance == nil {
+		if g.svc.Instance == nil || g.svc.GeoIP == nil {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -40,18 +41,24 @@ func (g *gateway) geoBlockMiddleware(next http.Handler) http.Handler {
 
 		path := r.URL.Path
 
-		// Never block health checks, public config, or initial setup endpoints.
-		if path == "/api/v1/health" || path == "/api/v1/config" || strings.HasPrefix(path, "/api/v1/setup/") {
+		// Never block health checks, public config, setup, auth recovery, static SPA assets, or admin/setup pages.
+		if isGeoBlockExemptPath(r.Method, path) {
 			next.ServeHTTP(w, r)
 			return
 		}
 
-		// Never block authenticated superadmin control plane requests.
-		if path == "/api/v1/admin" || strings.HasPrefix(path, "/api/v1/admin/") {
-			if viewer := viewerFromContext(r.Context()); viewer != nil && viewer.IsSuperadmin() {
-				next.ServeHTTP(w, r)
-				return
+		// Never block authenticated superadmins on ANY route so remote operators can never lock themselves out.
+		viewer := viewerFromContext(r.Context())
+		if viewer == nil && g.svc.Gizmoduck != nil {
+			if tok := extractAuthToken(r); tok != "" {
+				if u, err := g.svc.Gizmoduck.AuthenticateToken(r.Context(), tok); err == nil && u != nil {
+					viewer = u
+				}
 			}
+		}
+		if viewer != nil && viewer.IsSuperadmin() {
+			next.ServeHTTP(w, r)
+			return
 		}
 
 		// Apply configured scope filter.
@@ -87,6 +94,36 @@ func (g *gateway) geoBlockMiddleware(next http.Handler) http.Handler {
 
 		next.ServeHTTP(w, r)
 	})
+}
+
+func isGeoBlockExemptPath(method, path string) bool {
+	if path == "/api/v1/health" ||
+		path == "/api/v1/config" ||
+		path == "/api/v1/setup" ||
+		strings.HasPrefix(path, "/api/v1/setup/") ||
+		path == "/api/v1/auth/login" ||
+		path == "/api/v1/auth/2fa/verify" ||
+		path == "/api/v1/auth/me" ||
+		path == "/api/v1/auth/logout" {
+		return true
+	}
+
+	if strings.HasPrefix(path, "/assets/") ||
+		strings.HasPrefix(path, "/brand/") ||
+		strings.HasPrefix(path, "/favicon") ||
+		strings.HasPrefix(path, "/manifest") {
+		return true
+	}
+
+	if method == http.MethodGet || method == http.MethodHead {
+		if path == "/admin" || strings.HasPrefix(path, "/admin/") ||
+			path == "/setup" || strings.HasPrefix(path, "/setup/") ||
+			path == "/login" {
+			return true
+		}
+	}
+
+	return false
 }
 
 func (g *gateway) buildGeoIPStatus() model.GeoIPStatus {

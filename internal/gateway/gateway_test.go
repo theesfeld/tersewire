@@ -1864,18 +1864,21 @@ func TestBasePathAccessLogAndCookieSecureAutoDetection(t *testing.T) {
 
 	// Verify cookieSecure auto-detection matrix.
 	plainReq := httptest.NewRequest(http.MethodPost, "http://example.com/api/v1/auth/login", nil)
-	if cookieSecure(plainReq, &config.Config{CookieSecure: false}, false) {
+	if cookieSecure(plainReq, &config.Config{CookieSecure: false}, nil, false) {
 		t.Fatal("expected Secure=false for plain HTTP without proxy")
 	}
-	if !cookieSecure(plainReq, &config.Config{CookieSecure: true}, false) {
+	if !cookieSecure(plainReq, &config.Config{CookieSecure: true}, nil, false) {
 		t.Fatal("expected Secure=true when CookieSecure=true")
+	}
+	if !cookieSecure(plainReq, &config.Config{CookieSecure: false}, &model.InstancePolicies{ForceHTTPSCookies: true}, false) {
+		t.Fatal("expected Secure=true when ForceHTTPSCookies=true")
 	}
 	xfReq := httptest.NewRequest(http.MethodPost, "http://example.com/api/v1/auth/login", nil)
 	xfReq.Header.Set("X-Forwarded-Proto", "https")
-	if cookieSecure(xfReq, &config.Config{CookieSecure: false}, false) {
+	if cookieSecure(xfReq, &config.Config{CookieSecure: false}, nil, false) {
 		t.Fatal("expected Secure=false for X-Forwarded-Proto: https when TrustProxy=false")
 	}
-	if !cookieSecure(xfReq, &config.Config{CookieSecure: false}, true) {
+	if !cookieSecure(xfReq, &config.Config{CookieSecure: false}, nil, true) {
 		t.Fatal("expected Secure=true for X-Forwarded-Proto: https when TrustProxy=true")
 	}
 }

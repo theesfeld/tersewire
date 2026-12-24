@@ -90,6 +90,15 @@ func TestValidateBioRejectsLinks(t *testing.T) {
 		{"ipv4 with path", "DNS 8.8.8.8/query"},
 		{"ipv4 with port", "Local 127.0.0.1:8080"},
 		{"custom tld with path", "Read foo.museum/archive"},
+		{"unicode Cf function application in scheme and domain", "ht\u2061tps://ex\u2061ample.c\u2061om"},
+		{"unicode Cf invisible times in domain", "ex\u2062ample.com"},
+		{"unicode CGJ U+034F before dot", "example\u034f.com"},
+		{"unicode Mongolian vowel separator U+180E", "example\u180e.com"},
+		{"unicode IDN domain cafe.com", "caf\u00e9.com"},
+		{"unicode IDN domain buecher.de", "b\u00fccher.de"},
+		{"unicode IDN after www", "www.caf\u00e9.com"},
+		{"unicode IDN spoken dot", "Find me at caf\u00e9 dot com"},
+		{"unicode IDN protocol relative", "Look at //b\u00fccher.de/catalog"},
 	}
 
 	for _, tc := range forbiddenBios {

@@ -169,13 +169,25 @@ func (s *Service) CancelFollowRequest(ctx context.Context, requesterID, targetID
 }
 
 // ApproveFollowRequest approves a pending follow request from requesterID to targetID
-// by removing the follow_requests row and establishing the FOLLOW edge via Follow().
+// atomically inside a single transaction (locking both users, deleting the follow_requests
+// row, and establishing the FOLLOW edge via followLockedTx so the request is never lost
+// if establishing the follow fails).
 func (s *Service) ApproveFollowRequest(ctx context.Context, targetID, requesterID int64) (bool, error) {
 	if targetID == requesterID {
 		return false, model.ErrValidation("Invalid follow request")
 	}
 
-	tag, err := s.db.Exec(ctx, `
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return false, fmt.Errorf("begin approve follow request tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := lockUserPair(ctx, tx, requesterID, targetID); err != nil {
+		return false, err
+	}
+
+	tag, err := tx.Exec(ctx, `
 		DELETE FROM follow_requests
 		WHERE requester_id = $1 AND target_id = $2
 	`, requesterID, targetID)
@@ -186,9 +198,24 @@ func (s *Service) ApproveFollowRequest(ctx context.Context, targetID, requesterI
 		return false, nil
 	}
 
-	if _, err := s.Follow(ctx, requesterID, targetID); err != nil {
+	created, err := s.followLockedTx(ctx, tx, requesterID, targetID)
+	if err != nil {
 		return false, err
 	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("commit approve follow request tx: %w", err)
+	}
+
+	if created {
+		s.invalidateKeys(ctx,
+			followingSetKey(requesterID),
+			followersSetKey(targetID),
+			userCacheKey(requesterID),
+			userCacheKey(targetID),
+		)
+	}
+
 	return true, nil
 }
 

@@ -57,6 +57,34 @@ func (g *gateway) handleListNotifications(w http.ResponseWriter, r *http.Request
 		items = []model.Notification{}
 	}
 
+	if g.svc.Power != nil && len(items) > 0 {
+		posts := make([]model.Post, 0, len(items))
+		for _, n := range items {
+			if n.Post != nil {
+				posts = append(posts, *n.Post)
+			}
+		}
+		if len(posts) > 0 {
+			if kept, fErr := g.svc.Power.FilterPosts(r.Context(), viewer.ID, posts, model.MutedWordScopeNotifications); fErr == nil {
+				keptIDs := make(map[int64]struct{}, len(kept))
+				for _, p := range kept {
+					keptIDs[p.ID] = struct{}{}
+				}
+				filtered := make([]model.Notification, 0, len(items))
+				for _, n := range items {
+					if n.Post == nil {
+						filtered = append(filtered, n)
+						continue
+					}
+					if _, ok := keptIDs[n.Post.ID]; ok {
+						filtered = append(filtered, n)
+					}
+				}
+				items = filtered
+			}
+		}
+	}
+
 	writeJSON(w, http.StatusOK, notificationPageResponse{
 		Items:       items,
 		NextCursor:  page.NextCursor,

@@ -252,20 +252,22 @@ export function MessagesPage() {
     [addToast, markConversationRead],
   );
 
+  const currentUserId = currentUser?.id ?? null;
+
   // Initial conversations load
   useEffect(() => {
     if (!authChecked) return;
-    if (!currentUser || !dmsEnabled) {
+    if (!currentUserId || !dmsEnabled) {
       setLoadingConvs(false);
       return;
     }
     void loadConversations(false);
-  }, [authChecked, currentUser, dmsEnabled, loadConversations]);
+  }, [authChecked, currentUserId, dmsEnabled, loadConversations]);
 
   // Handle `?with=<handle>` query parameter to open or start a conversation
   const withHandleParam = searchParams.get('with')?.trim() ?? '';
   useEffect(() => {
-    if (!authChecked || !currentUser || !dmsEnabled || !withHandleParam) {
+    if (!authChecked || !currentUserId || !dmsEnabled || !withHandleParam) {
       return;
     }
     const cleanHandle = withHandleParam.replace(/^@+/, '').trim();
@@ -297,11 +299,11 @@ export function MessagesPage() {
     return () => {
       cancelled = true;
     };
-  }, [authChecked, currentUser, dmsEnabled, withHandleParam, setSearchParams, upsertUsers, addToast]);
+  }, [authChecked, currentUserId, dmsEnabled, withHandleParam, setSearchParams, upsertUsers, addToast]);
 
   // Load active thread whenever activeConvId changes
   useEffect(() => {
-    if (!activeConvId || !currentUser || !dmsEnabled) {
+    if (!activeConvId || !currentUserId || !dmsEnabled) {
       setMessages([]);
       setOlderCursor(undefined);
       setHasOlder(false);
@@ -309,7 +311,7 @@ export function MessagesPage() {
       return;
     }
     void loadMessages(activeConvId, 'initial');
-  }, [activeConvId, currentUser, dmsEnabled, loadMessages]);
+  }, [activeConvId, currentUserId, dmsEnabled, loadMessages]);
 
   // Auto-scroll to bottom on initial load / new message, or preserve scroll position when loading older
   useLayoutEffect(() => {
@@ -332,7 +334,7 @@ export function MessagesPage() {
 
   // Live SSE listener for incoming `dm_message` events (zero polling)
   useEffect(() => {
-    if (!currentUser || !dmsEnabled) return;
+    if (!currentUserId || !dmsEnabled) return;
 
     function handleIncomingDM(event: Event) {
       const custom = event as CustomEvent<TimelineEvent | undefined>;
@@ -355,7 +357,7 @@ export function MessagesPage() {
 
     window.addEventListener(DM_MESSAGE_EVENT, handleIncomingDM);
     return () => window.removeEventListener(DM_MESSAGE_EVENT, handleIncomingDM);
-  }, [currentUser, dmsEnabled, conversations, loadConversations, loadMessages]);
+  }, [currentUserId, dmsEnabled, conversations, loadConversations, loadMessages]);
 
   // Debounced people search inside the New Message modal
   useEffect(() => {
@@ -380,7 +382,7 @@ export function MessagesPage() {
         .searchPeople(clean, undefined, 6, controller.signal)
         .then((page) => {
           if (!controller.signal.aborted) {
-            const filtered = (page.items ?? []).filter((u) => u.id !== currentUser?.id);
+            const filtered = (page.items ?? []).filter((u) => u.id !== currentUserId);
             setPeopleSuggestions(filtered);
             setSearchingPeople(false);
           }
@@ -397,7 +399,7 @@ export function MessagesPage() {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [newMsgOpen, handleInput, currentUser?.id]);
+  }, [newMsgOpen, handleInput, currentUserId]);
 
   // Escape handler for New Message modal
   useEffect(() => {

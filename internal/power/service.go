@@ -1,8 +1,10 @@
 package power
 
 import (
+	"context"
 	"errors"
 	"strings"
+	"sync"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -20,11 +22,17 @@ const (
 	maxPinnedLists = 5
 )
 
+// AutoDeleteHook is invoked after RunAutoDelete commits for each soft-deleted post
+// so callers can invalidate caches and fanout timelines.
+type AutoDeleteHook func(ctx context.Context, postID, authorID int64)
+
 // Service provides Tersewire v2 power-user features backed strictly by local PostgreSQL 16
 // with zero external services, zero algorithmic ranking, and strict reverse-chronological ordering.
 type Service struct {
-	db *pgxpool.Pool
-	sf *snowflake.Generator
+	db             *pgxpool.Pool
+	sf             *snowflake.Generator
+	hookMu         sync.RWMutex
+	autoDeleteHook AutoDeleteHook
 }
 
 // New constructs a power-features Service.
@@ -33,6 +41,13 @@ func New(db *pgxpool.Pool, sf *snowflake.Generator) *Service {
 		db: db,
 		sf: sf,
 	}
+}
+
+// SetAutoDeleteHook registers a callback invoked for each post soft-deleted by RunAutoDelete.
+func (s *Service) SetAutoDeleteHook(fn AutoDeleteHook) {
+	s.hookMu.Lock()
+	s.autoDeleteHook = fn
+	s.hookMu.Unlock()
 }
 
 func (s *Service) nextID() (int64, error) {

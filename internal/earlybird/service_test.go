@@ -6,6 +6,7 @@ import (
 	"os"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -553,4 +554,91 @@ func postIDs(posts []model.Post) []int64 {
 		out[i] = p.ID
 	}
 	return out
+}
+
+func TestEarlybirdProtectedHashtagsSearchPeopleIsProtectedAndPlannerHint(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+
+	// 1. Verify buildSearchPostsSQL uses ORDER BY (p.id + 0) DESC for text/phrase searches
+	//    and ORDER BY p.id DESC for operator-only searches.
+	sqlTerms, _ := buildSearchPostsSQL(ParseQuery("chronological"), nil, 0, 20)
+	if !strings.Contains(sqlTerms, "ORDER BY (p.id + 0) DESC") {
+		t.Fatalf("expected ORDER BY (p.id + 0) DESC for term search, got: %s", sqlTerms)
+	}
+	sqlPhrase, _ := buildSearchPostsSQL(ParseQuery(`"exact phrase"`), nil, 0, 20)
+	if !strings.Contains(sqlPhrase, "ORDER BY (p.id + 0) DESC") {
+		t.Fatalf("expected ORDER BY (p.id + 0) DESC for phrase search, got: %s", sqlPhrase)
+	}
+	sqlOpOnly, _ := buildSearchPostsSQL(ParseQuery("#golang"), nil, 0, 20)
+	if !strings.Contains(sqlOpOnly, "ORDER BY p.id DESC") {
+		t.Fatalf("expected ORDER BY p.id DESC for operator-only search, got: %s", sqlOpOnly)
+	}
+
+	// 2. Active tags MUST exclude hashtags from protected and suspended authors.
+	_ = env.rdb.Del(ctx, activeTagsCacheKey).Err()
+	tok := fmt.Sprintf("aud%d", time.Now().UnixNano()%1_000_000)
+
+	pubUser := env.createUser(t, "pub_"+tok, "Public "+tok)
+	protUser := env.createUser(t, "prot_"+tok, "Protected "+tok)
+	suspUser := env.createUser(t, "susp_"+tok, "Suspended "+tok)
+
+	if _, err := env.pool.Exec(ctx, `UPDATE users SET is_protected = TRUE WHERE id = $1`, protUser); err != nil {
+		t.Fatalf("set protected: %v", err)
+	}
+	if _, err := env.pool.Exec(ctx, `UPDATE users SET suspended_at = NOW() WHERE id = $1`, suspUser); err != nil {
+		t.Fatalf("set suspended: %v", err)
+	}
+
+	tagPub := "pubtag_" + tok
+	tagProt := "prottag_" + tok
+	tagSusp := "susptag_" + tok
+	env.createPost(t, pubUser, "public #"+tagPub, []string{tagPub}, nil, false, nil)
+	env.createPost(t, protUser, "secret #"+tagProt, []string{tagProt}, nil, false, nil)
+	env.createPost(t, suspUser, "banned #"+tagSusp, []string{tagSusp}, nil, false, nil)
+
+	svc := New(env.pool, env.rdb, newMockGraphStore(), &pgTestHydrator{db: env.pool})
+	tags, err := svc.GetActiveTags(ctx, 50)
+	if err != nil {
+		t.Fatalf("GetActiveTags: %v", err)
+	}
+	tagCounts := make(map[string]int, len(tags))
+	for _, tg := range tags {
+		tagCounts[tg.Tag] = tg.PostCount
+	}
+	if tagCounts[tagPub] != 1 {
+		t.Fatalf("expected public tag %s count=1, got %d", tagPub, tagCounts[tagPub])
+	}
+	if tagCounts[tagProt] != 0 {
+		t.Fatalf("protected author's hashtag %s leaked into active tags (count=%d)", tagProt, tagCounts[tagProt])
+	}
+	if tagCounts[tagSusp] != 0 {
+		t.Fatalf("suspended author's hashtag %s leaked into active tags (count=%d)", tagSusp, tagCounts[tagSusp])
+	}
+
+	// 3. SearchPeople MUST populate IsProtected in both cursor == 0 and cursor > 0 branches.
+	foundProtected := map[int64]bool{}
+	var cursor int64
+	for guard := 0; guard < 10; guard++ {
+		page, err := svc.SearchPeople(ctx, tok, nil, cursor, 1)
+		if err != nil {
+			t.Fatalf("SearchPeople(cursor=%d): %v", cursor, err)
+		}
+		for _, u := range page.Items {
+			foundProtected[u.ID] = u.IsProtected
+		}
+		if !page.HasMore {
+			break
+		}
+		cursor, err = strconv.ParseInt(page.NextCursor, 10, 64)
+		if err != nil {
+			t.Fatalf("parse NextCursor: %v", err)
+		}
+	}
+	if protFlag, ok := foundProtected[protUser]; !ok || !protFlag {
+		t.Fatalf("expected SearchPeople to return IsProtected=true for protUser (%d), got ok=%v isProtected=%v", protUser, ok, protFlag)
+	}
+	if protFlag, ok := foundProtected[pubUser]; !ok || protFlag {
+		t.Fatalf("expected SearchPeople to return IsProtected=false for pubUser (%d), got ok=%v isProtected=%v", pubUser, ok, protFlag)
+	}
 }

@@ -3,6 +3,7 @@ package gizmoduck
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,18 +20,25 @@ import (
 )
 
 const (
-	totpChallengeBytes = 32
-	totpChallengeTTL   = 5 * time.Minute
-	defaultTOTPIssuer  = "Tersewire"
+	totpChallengeBytes       = 32
+	totpChallengeTTL         = 5 * time.Minute
+	totpChallengeMaxAttempts = 5
+	defaultTOTPIssuer        = "Tersewire"
 )
 
 type totpChallengeEntry struct {
 	userID    int64
 	expiresAt time.Time
+	attempts  int
 }
 
 func totpChallengeKey(token string) string {
 	return "2fa:challenge:" + token
+}
+
+func totpChallengeAttemptsKey(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return "2fa:attempts:" + hex.EncodeToString(sum[:])
 }
 
 func generateChallengeToken() (string, error) {
@@ -72,7 +80,7 @@ func (s *Service) BeginTOTPSetup(ctx context.Context, userID int64, issuer strin
 
 	tag, err := s.db.Exec(ctx, `
 		UPDATE users
-		SET totp_secret = $1, totp_enabled = FALSE
+		SET totp_secret = $1, totp_enabled = FALSE, totp_last_used_step = 0
 		WHERE id = $2
 	`, secret, userID)
 	if err != nil {
@@ -117,14 +125,17 @@ func (s *Service) ConfirmTOTPSetup(ctx context.Context, userID int64, code strin
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var secret *string
-	var totpEnabled bool
+	var (
+		secret       *string
+		totpEnabled  bool
+		lastUsedStep int64
+	)
 	err = tx.QueryRow(ctx, `
-		SELECT totp_secret, totp_enabled
+		SELECT totp_secret, totp_enabled, totp_last_used_step
 		FROM users
 		WHERE id = $1
 		FOR UPDATE
-	`, userID).Scan(&secret, &totpEnabled)
+	`, userID).Scan(&secret, &totpEnabled, &lastUsedStep)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, model.ErrNotFound("User not found")
@@ -138,7 +149,8 @@ func (s *Service) ConfirmTOTPSetup(ctx context.Context, userID int64, code strin
 		return nil, model.ErrValidation("Two-factor authentication setup has not been started")
 	}
 
-	if !totp.VerifyCode(*secret, code, time.Now().UTC()) {
+	step, ok := totp.VerifyCodeStep(*secret, code, time.Now().UTC())
+	if !ok || step <= lastUsedStep {
 		return nil, model.ErrInvalidTOTP("Invalid two-factor authentication code")
 	}
 
@@ -153,9 +165,9 @@ func (s *Service) ConfirmTOTPSetup(ctx context.Context, userID int64, code strin
 
 	if _, err := tx.Exec(ctx, `
 		UPDATE users
-		SET totp_enabled = TRUE, totp_recovery_hashes = $1
-		WHERE id = $2
-	`, hashesJSON, userID); err != nil {
+		SET totp_enabled = TRUE, totp_recovery_hashes = $1, totp_last_used_step = $2
+		WHERE id = $3
+	`, hashesJSON, step, userID); err != nil {
 		return nil, fmt.Errorf("enable totp: %w", err)
 	}
 
@@ -191,13 +203,14 @@ func (s *Service) DisableTOTP(ctx context.Context, userID int64, password, code 
 		secret       *string
 		totpEnabled  bool
 		hashesRaw    []byte
+		lastUsedStep int64
 	)
 	err = tx.QueryRow(ctx, `
-		SELECT password_hash, totp_secret, totp_enabled, totp_recovery_hashes
+		SELECT password_hash, totp_secret, totp_enabled, totp_recovery_hashes, totp_last_used_step
 		FROM users
 		WHERE id = $1
 		FOR UPDATE
-	`, userID).Scan(&passwordHash, &secret, &totpEnabled, &hashesRaw)
+	`, userID).Scan(&passwordHash, &secret, &totpEnabled, &hashesRaw, &lastUsedStep)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return model.ErrNotFound("User not found")
@@ -214,9 +227,17 @@ func (s *Service) DisableTOTP(ctx context.Context, userID int64, password, code 
 	}
 
 	valid := false
-	if secret != nil && *secret != "" && totp.VerifyCode(*secret, code, time.Now().UTC()) {
-		valid = true
-	} else {
+	newLastUsedStep := lastUsedStep
+	if secret != nil && *secret != "" {
+		if step, ok := totp.VerifyCodeStep(*secret, code, time.Now().UTC()); ok {
+			if step <= lastUsedStep {
+				return model.ErrInvalidTOTP("Invalid two-factor authentication code")
+			}
+			valid = true
+			newLastUsedStep = step
+		}
+	}
+	if !valid {
 		var hashes []string
 		if len(hashesRaw) > 0 {
 			_ = json.Unmarshal(hashesRaw, &hashes)
@@ -231,9 +252,9 @@ func (s *Service) DisableTOTP(ctx context.Context, userID int64, password, code 
 
 	if _, err := tx.Exec(ctx, `
 		UPDATE users
-		SET totp_enabled = FALSE, totp_secret = NULL, totp_recovery_hashes = '[]'::jsonb
-		WHERE id = $1
-	`, userID); err != nil {
+		SET totp_enabled = FALSE, totp_secret = NULL, totp_recovery_hashes = '[]'::jsonb, totp_last_used_step = $1
+		WHERE id = $2
+	`, newLastUsedStep, userID); err != nil {
 		return fmt.Errorf("disable totp: %w", err)
 	}
 
@@ -302,9 +323,10 @@ func (s *Service) Verify2FAChallenge(ctx context.Context, challengeToken, code s
 		originCountry *string
 		secret        *string
 		hashesRaw     []byte
+		lastUsedStep  int64
 	)
 	err = tx.QueryRow(ctx, `
-		SELECT `+userSelectColumns+`, totp_secret, totp_recovery_hashes
+		SELECT `+userSelectColumns+`, totp_secret, totp_recovery_hashes, totp_last_used_step
 		FROM users
 		WHERE id = $1
 		FOR UPDATE
@@ -313,7 +335,7 @@ func (s *Service) Verify2FAChallenge(ctx context.Context, challengeToken, code s
 		&u.AvatarURL, &u.BannerURL, &u.FollowerCount, &u.FollowingCount,
 		&u.PostCount, &u.CreatedAt, &dbRole, &u.SuspendedAt,
 		&originCountry, &u.IsProtected, &u.PinnedPostID, &u.DMPolicy, &u.AutoDeleteDays, &u.TOTPEnabled,
-		&secret, &hashesRaw,
+		&secret, &hashesRaw, &lastUsedStep,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -336,17 +358,24 @@ func (s *Service) Verify2FAChallenge(ctx context.Context, challengeToken, code s
 	}
 
 	usedRecovery := false
+	totpMatched := false
+	var usedTOTPStep int64
 	var remainingHashes []string
 
-	if secret != nil && *secret != "" && totp.VerifyCode(*secret, code, time.Now().UTC()) {
-		// Matched active TOTP code.
-	} else {
+	if secret != nil && *secret != "" {
+		if step, verified := totp.VerifyCodeStep(*secret, code, time.Now().UTC()); verified && step > lastUsedStep {
+			totpMatched = true
+			usedTOTPStep = step
+		}
+	}
+	if !totpMatched {
 		var hashes []string
 		if len(hashesRaw) > 0 {
 			_ = json.Unmarshal(hashesRaw, &hashes)
 		}
 		rem, matched := totp.ConsumeRecoveryCode(hashes, code)
 		if !matched {
+			s.recordChallengeFailure(ctx, challengeToken)
 			return nil, "", model.ErrInvalidTOTP("Invalid two-factor authentication code")
 		}
 		usedRecovery = true
@@ -362,6 +391,12 @@ func (s *Service) Verify2FAChallenge(ctx context.Context, challengeToken, code s
 			UPDATE users SET totp_recovery_hashes = $1 WHERE id = $2
 		`, updatedJSON, u.ID); err != nil {
 			return nil, "", fmt.Errorf("update recovery hashes: %w", err)
+		}
+	} else {
+		if _, err := tx.Exec(ctx, `
+			UPDATE users SET totp_last_used_step = $1 WHERE id = $2
+		`, usedTOTPStep, u.ID); err != nil {
+			return nil, "", fmt.Errorf("update totp_last_used_step: %w", err)
 		}
 	}
 
@@ -432,9 +467,36 @@ func (s *Service) peekChallenge(ctx context.Context, token string) (int64, bool)
 	return entry.userID, true
 }
 
+func (s *Service) recordChallengeFailure(ctx context.Context, token string) {
+	if s.rdb != nil {
+		attKey := totpChallengeAttemptsKey(token)
+		pipe := s.rdb.Pipeline()
+		incrCmd := pipe.Incr(ctx, attKey)
+		pipe.Expire(ctx, attKey, totpChallengeTTL)
+		if _, err := pipe.Exec(ctx); err == nil {
+			if incrCmd.Val() >= totpChallengeMaxAttempts {
+				_ = s.rdb.Del(ctx, totpChallengeKey(token), attKey).Err()
+			}
+			return
+		}
+	}
+
+	s.challengeMu.Lock()
+	if entry, exists := s.challenges[token]; exists {
+		entry.attempts++
+		if entry.attempts >= totpChallengeMaxAttempts {
+			delete(s.challenges, token)
+		} else {
+			s.challenges[token] = entry
+		}
+	}
+	s.challengeMu.Unlock()
+}
+
 func (s *Service) consumeChallenge(ctx context.Context, token string) bool {
 	if s.rdb != nil {
 		n, err := s.rdb.Del(ctx, totpChallengeKey(token)).Result()
+		_ = s.rdb.Del(ctx, totpChallengeAttemptsKey(token)).Err()
 		if err == nil && n > 0 {
 			return true
 		}

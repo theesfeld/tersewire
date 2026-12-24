@@ -528,7 +528,7 @@ function StarterPackDetailView({ slug }: { slug: string }) {
         usersToSync.push(...starter_pack.members);
       }
       if (usersToSync.length > 0) {
-        upsertUsers(usersToSync);
+        upsertUsers(usersToSync, true);
       }
     } catch (err) {
       setError(isAPIError(err) ? err.message : 'Starter Pack not found.');
@@ -590,7 +590,7 @@ function StarterPackDetailView({ slug }: { slug: string }) {
       const { starter_pack: refreshed } = await api.getStarterPack(pack.slug);
       setPack(refreshed);
       if (Array.isArray(refreshed.members) && refreshed.members.length > 0) {
-        upsertUsers(refreshed.members);
+        upsertUsers(refreshed.members, true);
       }
     } catch (err) {
       addToast(
@@ -744,13 +744,6 @@ function StarterPackDetailView({ slug }: { slug: string }) {
                   key={member.id}
                   user={member}
                   className="border-b border-[var(--border-primary)]"
-                  actionSlot={
-                    member.follow_request_pending && !member.is_following ? (
-                      <span className="inline-flex h-[34px] items-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-secondary)] px-4 text-[13px] font-bold text-[var(--text-secondary)]">
-                        Requested
-                      </span>
-                    ) : undefined
-                  }
                 />
               ))
             )}

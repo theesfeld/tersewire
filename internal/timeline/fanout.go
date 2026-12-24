@@ -245,6 +245,22 @@ func (f *Fanout) worker() {
 	}
 }
 
+func (f *Fanout) isAuthorProtected(ctx context.Context, authorID int64) bool {
+	if f.db == nil || authorID <= 0 {
+		return false
+	}
+	var isProtected bool
+	err := f.db.QueryRow(ctx, `SELECT is_protected FROM users WHERE id = $1`, authorID).Scan(&isProtected)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false
+		}
+		// Fail closed so transient DB errors never leak protected posts publicly.
+		return true
+	}
+	return isProtected
+}
+
 func (f *Fanout) applyImmediatePostCreated(ctx context.Context, postID, authorID int64) {
 	member := strconv.FormatInt(postID, 10)
 	z := redis.Z{Score: float64(postID), Member: member}
@@ -255,6 +271,8 @@ func (f *Fanout) applyImmediatePostCreated(ctx context.Context, postID, authorID
 		AuthorID: model.Int64Ptr(authorID),
 	})
 
+	protected := f.isAuthorProtected(ctx, authorID)
+
 	userKey := userTimelineKey(authorID)
 	homeKey := homeTimelineKey(authorID)
 
@@ -262,14 +280,18 @@ func (f *Fanout) applyImmediatePostCreated(ctx context.Context, postID, authorID
 	pipe.ZAdd(ctx, userKey, z)
 	pipe.ZRemRangeByRank(ctx, userKey, 0, -(UserTimelineLimit + 1))
 
-	pipe.ZAdd(ctx, globalTimelineKey, z)
-	pipe.ZRemRangeByRank(ctx, globalTimelineKey, 0, -(GlobalTimelineLimit + 1))
+	if !protected {
+		pipe.ZAdd(ctx, globalTimelineKey, z)
+		pipe.ZRemRangeByRank(ctx, globalTimelineKey, 0, -(GlobalTimelineLimit + 1))
+	}
 
 	// Always include the author's own non-reply posts in their Following timeline.
 	pipe.ZAdd(ctx, homeKey, z)
 	pipe.ZRemRangeByRank(ctx, homeKey, 0, -(HomeTimelineLimit + 1))
 
-	pipe.Publish(ctx, globalSSEChannel, payload)
+	if !protected {
+		pipe.Publish(ctx, globalSSEChannel, payload)
+	}
 	pipe.Publish(ctx, userSSEChannel(authorID), payload)
 	_, _ = pipe.Exec(ctx)
 }
@@ -282,11 +304,15 @@ func (f *Fanout) applyImmediatePostDeleted(ctx context.Context, postID, authorID
 		AuthorID: model.Int64Ptr(authorID),
 	})
 
+	protected := f.isAuthorProtected(ctx, authorID)
+
 	pipe := f.rdb.Pipeline()
 	pipe.ZRem(ctx, globalTimelineKey, member)
 	pipe.ZRem(ctx, userTimelineKey(authorID), member)
 	pipe.ZRem(ctx, homeTimelineKey(authorID), member)
-	pipe.Publish(ctx, globalSSEChannel, payload)
+	if !protected {
+		pipe.Publish(ctx, globalSSEChannel, payload)
+	}
 	pipe.Publish(ctx, userSSEChannel(authorID), payload)
 	_, _ = pipe.Exec(ctx)
 }

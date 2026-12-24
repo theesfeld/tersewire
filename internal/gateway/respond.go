@@ -210,7 +210,10 @@ func extractAuthToken(r *http.Request) string {
 	return ""
 }
 
-func sessionMaxAge(cfg *config.Config) int {
+func sessionMaxAge(cfg *config.Config, policies *model.InstancePolicies) int {
+	if policies != nil && policies.SessionTTLHours > 0 {
+		return policies.SessionTTLHours * 3600
+	}
 	ttl := 720 * time.Hour
 	if cfg != nil && cfg.SessionTTL > 0 {
 		ttl = cfg.SessionTTL
@@ -218,10 +221,7 @@ func sessionMaxAge(cfg *config.Config) int {
 	return int(ttl.Seconds())
 }
 
-func cookieSecure(r *http.Request, cfg *config.Config, trustProxy bool) bool {
-	if cfg != nil && cfg.CookieSecure {
-		return true
-	}
+func isHTTPSRequest(r *http.Request, trustProxy bool) bool {
 	if r == nil {
 		return false
 	}
@@ -240,8 +240,25 @@ func cookieSecure(r *http.Request, cfg *config.Config, trustProxy bool) bool {
 	return false
 }
 
-func setSessionCookie(w http.ResponseWriter, r *http.Request, cfg *config.Config, trustProxy bool, token string) {
-	maxAge := sessionMaxAge(cfg)
+func cookieSecure(r *http.Request, cfg *config.Config, policies *model.InstancePolicies, trustProxy bool) bool {
+	if cfg != nil && cfg.CookieSecure {
+		return true
+	}
+	if policies != nil && policies.ForceHTTPSCookies {
+		return true
+	}
+	return isHTTPSRequest(r, trustProxy)
+}
+
+func cookieSameSite(policies *model.InstancePolicies) http.SameSite {
+	if policies != nil && strings.EqualFold(strings.TrimSpace(policies.CookieSameSite), "strict") {
+		return http.SameSiteStrictMode
+	}
+	return http.SameSiteLaxMode
+}
+
+func setSessionCookie(w http.ResponseWriter, r *http.Request, cfg *config.Config, policies *model.InstancePolicies, trustProxy bool, token string) {
+	maxAge := sessionMaxAge(cfg, policies)
 	http.SetCookie(w, &http.Cookie{
 		Name:     SessionCookieName,
 		Value:    token,
@@ -249,13 +266,14 @@ func setSessionCookie(w http.ResponseWriter, r *http.Request, cfg *config.Config
 		MaxAge:   maxAge,
 		Expires:  time.Now().UTC().Add(time.Duration(maxAge) * time.Second),
 		HttpOnly: true,
-		Secure:   cookieSecure(r, cfg, trustProxy),
-		SameSite: http.SameSiteLaxMode,
+		Secure:   cookieSecure(r, cfg, policies, trustProxy),
+		SameSite: cookieSameSite(policies),
 	})
 }
 
-func clearSessionCookie(w http.ResponseWriter, r *http.Request, cfg *config.Config, trustProxy bool) {
-	sec := cookieSecure(r, cfg, trustProxy)
+func clearSessionCookie(w http.ResponseWriter, r *http.Request, cfg *config.Config, policies *model.InstancePolicies, trustProxy bool) {
+	sec := cookieSecure(r, cfg, policies, trustProxy)
+	sameSite := cookieSameSite(policies)
 	http.SetCookie(w, &http.Cookie{
 		Name:     SessionCookieName,
 		Value:    "",
@@ -264,7 +282,7 @@ func clearSessionCookie(w http.ResponseWriter, r *http.Request, cfg *config.Conf
 		Expires:  time.Unix(0, 0).UTC(),
 		HttpOnly: true,
 		Secure:   sec,
-		SameSite: http.SameSiteLaxMode,
+		SameSite: sameSite,
 	})
 	if _, err := r.Cookie(AltSessionCookieName); err == nil {
 		http.SetCookie(w, &http.Cookie{
@@ -275,7 +293,7 @@ func clearSessionCookie(w http.ResponseWriter, r *http.Request, cfg *config.Conf
 			Expires:  time.Unix(0, 0).UTC(),
 			HttpOnly: true,
 			Secure:   sec,
-			SameSite: http.SameSiteLaxMode,
+			SameSite: sameSite,
 		})
 	}
 }

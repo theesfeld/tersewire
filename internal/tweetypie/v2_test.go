@@ -1,6 +1,7 @@
 package tweetypie_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -373,5 +374,120 @@ func TestTweetypieV2ProtectedVisibilityAndCountryTag(t *testing.T) {
 	}
 	if pubStripped.Author.OriginCountry != "" {
 		t.Fatalf("expected OriginCountry stripped when tweetypie ShowCountryTag=false, got %q", pubStripped.Author.OriginCountry)
+	}
+}
+
+type failingUserStore struct {
+	err error
+}
+
+func (f *failingUserStore) GetByID(_ context.Context, _ int64) (*model.User, error) {
+	return nil, f.err
+}
+
+func (f *failingUserStore) BatchGetByIDs(_ context.Context, _ []int64) (map[int64]*model.User, error) {
+	return nil, f.err
+}
+
+func (f *failingUserStore) BatchGetByHandles(_ context.Context, _ []string) (map[string]*model.User, error) {
+	return nil, f.err
+}
+
+func TestTweetypieProtectedRepliesQuotesRepostsAndFailClosed(t *testing.T) {
+	env := setupTweetypieEnv(t)
+	ctx := env.ctx
+
+	userSvc := gizmoduck.New(env.db, env.rdb, env.sf, &config.Config{SessionTTL: time.Hour})
+	flockSvc := flock.New(env.db, env.rdb)
+	postSvc := tweetypie.New(env.db, env.rdb, env.sf, &config.Config{PostMaxChars: 256, MaxMediaPerPost: 4}, userSvc, flockSvc, nil, nil, nil)
+
+	suf := time.Now().UnixNano() % 1_000_000_000
+	var seq atomic.Int64
+	reg := func(prefix string) *model.User {
+		n := seq.Add(1)
+		h := fmt.Sprintf("prq_%s_%d_%d", prefix, suf, n)
+		u, _, err := userSvc.Register(ctx, h, h+"@tersewire.local", "password1234", prefix)
+		if err != nil {
+			t.Fatalf("Register %s: %v", prefix, err)
+		}
+		env.mu.Lock()
+		env.userIDs = append(env.userIDs, u.ID)
+		env.mu.Unlock()
+		return u
+	}
+
+	protAuthor := reg("prot")
+	follower := reg("foll")
+	stranger := reg("strg")
+
+	protTrue := true
+	if _, err := userSvc.UpdateAccountSettings(ctx, protAuthor.ID, gizmoduck.AccountSettingsPatch{IsProtected: &protTrue}); err != nil {
+		t.Fatalf("UpdateAccountSettings: %v", err)
+	}
+	if _, err := flockSvc.RequestFollow(ctx, follower.ID, protAuthor.ID); err != nil {
+		t.Fatalf("RequestFollow: %v", err)
+	}
+	if approved, err := flockSvc.ApproveFollowRequest(ctx, protAuthor.ID, follower.ID); err != nil || !approved {
+		t.Fatalf("ApproveFollowRequest: approved=%v err=%v", approved, err)
+	}
+
+	protPost, err := postSvc.CreatePost(ctx, protAuthor.ID, tweetypie.CreatePostInput{
+		Body: "Protected post for reply/quote/repost checks",
+	})
+	if err != nil {
+		t.Fatalf("CreatePost protPost: %v", err)
+	}
+
+	// Stranger cannot reply to or quote protected author's post.
+	if _, err := postSvc.CreatePost(ctx, stranger.ID, tweetypie.CreatePostInput{
+		Body:            "Unauthorized reply",
+		InReplyToPostID: &protPost.ID,
+	}); !isTweetypieAppErr(err, model.ErrCodeForbidden) {
+		t.Fatalf("expected FORBIDDEN for stranger reply to protected post, got %v", err)
+	}
+	if _, err := postSvc.CreatePost(ctx, stranger.ID, tweetypie.CreatePostInput{
+		Body:      "Unauthorized quote",
+		QuoteOfID: &protPost.ID,
+	}); !isTweetypieAppErr(err, model.ErrCodeForbidden) {
+		t.Fatalf("expected FORBIDDEN for stranger quote of protected post, got %v", err)
+	}
+
+	// Approved follower CAN reply to and quote protected author's post.
+	if _, err := postSvc.CreatePost(ctx, follower.ID, tweetypie.CreatePostInput{
+		Body:            "Authorized follower reply",
+		InReplyToPostID: &protPost.ID,
+	}); err != nil {
+		t.Fatalf("expected follower reply to succeed, got %v", err)
+	}
+	if _, err := postSvc.CreatePost(ctx, follower.ID, tweetypie.CreatePostInput{
+		Body:      "Authorized follower quote",
+		QuoteOfID: &protPost.ID,
+	}); err != nil {
+		t.Fatalf("expected follower quote to succeed, got %v", err)
+	}
+
+	// Neither stranger NOR approved follower may repost a protected account's post.
+	if _, err := postSvc.Repost(ctx, stranger.ID, protPost.ID); !isTweetypieAppErr(err, model.ErrCodeForbidden) {
+		t.Fatalf("expected FORBIDDEN for stranger repost of protected post, got %v", err)
+	}
+	if _, err := postSvc.Repost(ctx, follower.ID, protPost.ID); !isTweetypieAppErr(err, model.ErrCodeForbidden) {
+		t.Fatalf("expected FORBIDDEN for follower repost of protected post, got %v", err)
+	}
+	// Protected author CAN repost their own post.
+	if _, err := postSvc.Repost(ctx, protAuthor.ID, protPost.ID); err != nil {
+		t.Fatalf("expected self-repost by protected author to succeed, got %v", err)
+	}
+
+	// Fail-closed check: if UserStore fails during checkAuthorVisibility, access MUST fail with error.
+	dbErr := errors.New("simulated user store outage")
+	failSvc := tweetypie.New(env.db, env.rdb, env.sf, &config.Config{PostMaxChars: 256, MaxMediaPerPost: 4}, &failingUserStore{err: dbErr}, flockSvc, nil, nil, nil)
+	if _, err := failSvc.GetEditHistory(ctx, protPost.ID, &stranger.ID); !errors.Is(err, dbErr) {
+		t.Fatalf("expected fail-closed error wrapping dbErr on GetEditHistory, got %v", err)
+	}
+	if _, err := failSvc.CreatePost(ctx, stranger.ID, tweetypie.CreatePostInput{
+		Body:            "Should fail closed",
+		InReplyToPostID: &protPost.ID,
+	}); !errors.Is(err, dbErr) {
+		t.Fatalf("expected fail-closed error wrapping dbErr on CreatePost reply, got %v", err)
 	}
 }

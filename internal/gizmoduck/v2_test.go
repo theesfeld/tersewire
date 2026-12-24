@@ -271,12 +271,13 @@ func TestGizmoduckV2TOTPLifecycleAndLoginChallenge(t *testing.T) {
 		t.Fatalf("expected INVALID_TOTP for bad code, got %v", err)
 	}
 
-	// ConfirmTOTPSetup succeeds with valid code and returns 8 recovery codes once.
-	validCode, err := totp.GenerateCode(setupResp.Secret, time.Now().UTC())
+	// ConfirmTOTPSetup succeeds with valid code from -30s step and returns 8 recovery codes once.
+	now := time.Now().UTC()
+	prevStepCode, err := totp.GenerateCode(setupResp.Secret, now.Add(-30*time.Second))
 	if err != nil {
-		t.Fatalf("GenerateCode: %v", err)
+		t.Fatalf("GenerateCode(-30s): %v", err)
 	}
-	recoveryCodes, err := env.svc.ConfirmTOTPSetup(ctx, u.ID, validCode)
+	recoveryCodes, err := env.svc.ConfirmTOTPSetup(ctx, u.ID, prevStepCode)
 	if err != nil {
 		t.Fatalf("ConfirmTOTPSetup: %v", err)
 	}
@@ -310,13 +311,18 @@ func TestGizmoduckV2TOTPLifecycleAndLoginChallenge(t *testing.T) {
 		t.Fatalf("expected 2FA challenge, got req2FA=%v chal=%q sess=%q", req2FA, chalTok, sessTok)
 	}
 
-	// Wrong code fails without burning challenge.
+	// Wrong code fails without burning challenge on first attempt.
 	if _, _, err := env.svc.Verify2FAChallenge(ctx, chalTok, "000000"); !isAppErr(err, model.ErrCodeInvalidTOTP) {
 		t.Fatalf("expected INVALID_TOTP for bad challenge code, got %v", err)
 	}
 
-	// Valid TOTP code completes login and consumes challenge (replay fails).
-	validCode, _ = totp.GenerateCode(setupResp.Secret, time.Now().UTC())
+	// Replaying the exact same step already used in ConfirmTOTPSetup MUST fail.
+	if _, _, err := env.svc.Verify2FAChallenge(ctx, chalTok, prevStepCode); !isAppErr(err, model.ErrCodeInvalidTOTP) {
+		t.Fatalf("expected INVALID_TOTP for replayed TOTP step, got %v", err)
+	}
+
+	// Valid TOTP code for the newer current step completes login and consumes challenge (replay fails).
+	validCode, _ := totp.GenerateCode(setupResp.Secret, now)
 	authUser, realSession, err := env.svc.Verify2FAChallenge(ctx, chalTok, validCode)
 	if err != nil {
 		t.Fatalf("Verify2FAChallenge valid TOTP: %v", err)
@@ -329,6 +335,10 @@ func TestGizmoduckV2TOTPLifecycleAndLoginChallenge(t *testing.T) {
 	}
 	if _, _, err := env.svc.Verify2FAChallenge(ctx, chalTok, validCode); !isAppErr(err, model.ErrCodeUnauthorized) {
 		t.Fatalf("expected unauthorized on replayed challenge token, got %v", err)
+	}
+	// Attempts key must be cleaned up on success.
+	if exists, _ := env.rdb.Exists(ctx, totpChallengeAttemptsKey(chalTok)).Result(); exists != 0 {
+		t.Fatalf("expected attempts key deleted on success")
 	}
 
 	// Verify recovery code works once and cannot be reused.
@@ -360,12 +370,15 @@ func TestGizmoduckV2TOTPLifecycleAndLoginChallenge(t *testing.T) {
 		t.Fatalf("no-redis Verify2FAChallenge failed: err=%v", err)
 	}
 
-	// DisableTOTP rejects wrong password and wrong code, succeeds with valid password + recovery code.
+	// DisableTOTP rejects wrong password, wrong code, and replayed TOTP step; succeeds with recovery code.
 	if err := env.svc.DisableTOTP(ctx, u.ID, "wrong-password", recoveryCodes[2]); !isAppErr(err, model.ErrCodeUnauthorized) {
 		t.Fatalf("expected unauthorized for wrong password on DisableTOTP, got %v", err)
 	}
 	if err := env.svc.DisableTOTP(ctx, u.ID, password, "000000"); !isAppErr(err, model.ErrCodeInvalidTOTP) {
 		t.Fatalf("expected INVALID_TOTP for wrong code on DisableTOTP, got %v", err)
+	}
+	if err := env.svc.DisableTOTP(ctx, u.ID, password, validCode); !isAppErr(err, model.ErrCodeInvalidTOTP) {
+		t.Fatalf("expected INVALID_TOTP for replayed TOTP step on DisableTOTP, got %v", err)
 	}
 	if err := env.svc.DisableTOTP(ctx, u.ID, password, recoveryCodes[2]); err != nil {
 		t.Fatalf("DisableTOTP: %v", err)
@@ -382,5 +395,90 @@ func TestGizmoduckV2TOTPLifecycleAndLoginChallenge(t *testing.T) {
 	_, directSess, _, req2FA, err := env.svc.LoginWithChallenge(ctx, u.Handle, password)
 	if err != nil || req2FA || directSess == "" {
 		t.Fatalf("expected direct login after DisableTOTP, got req2FA=%v err=%v", req2FA, err)
+	}
+}
+
+func TestGizmoduckV2TOTPChallengeMaxAttemptsAndReplay(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+
+	suf := uniqueSuffix()
+	password := "totp-cap-password-1234"
+	u, _, err := env.svc.Register(ctx, "totpcap_"+suf, "totpcap_"+suf+"@tersewire.local", password, "TOTP Cap")
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	cleanupUsers(t, env.pool, env.rdb, []int64{u.ID}, []string{u.Handle})
+
+	setupResp, err := env.svc.BeginTOTPSetup(ctx, u.ID, "TersewireTest")
+	if err != nil {
+		t.Fatalf("BeginTOTPSetup: %v", err)
+	}
+
+	baseNow := time.Now().UTC()
+	stepPrev, _ := totp.GenerateCode(setupResp.Secret, baseNow.Add(-30*time.Second))
+	stepCurr, _ := totp.GenerateCode(setupResp.Secret, baseNow)
+	stepNext, _ := totp.GenerateCode(setupResp.Secret, baseNow.Add(30*time.Second))
+
+	recoveryCodes, err := env.svc.ConfirmTOTPSetup(ctx, u.ID, stepPrev)
+	if err != nil {
+		t.Fatalf("ConfirmTOTPSetup: %v", err)
+	}
+
+	// 1. Redis-backed 5-attempt cap burns challenge & attempts keys on 5th failure.
+	_, _, chalTok, req2FA, err := env.svc.LoginWithChallenge(ctx, u.Handle, password)
+	if err != nil || !req2FA || chalTok == "" {
+		t.Fatalf("LoginWithChallenge: req2FA=%v err=%v", req2FA, err)
+	}
+	for i := 1; i <= 5; i++ {
+		if _, _, err := env.svc.Verify2FAChallenge(ctx, chalTok, "000000"); !isAppErr(err, model.ErrCodeInvalidTOTP) {
+			t.Fatalf("attempt %d: expected INVALID_TOTP, got %v", i, err)
+		}
+	}
+	if exists, _ := env.rdb.Exists(ctx, totpChallengeKey(chalTok)).Result(); exists != 0 {
+		t.Fatalf("expected challenge key deleted after 5th failed attempt")
+	}
+	if exists, _ := env.rdb.Exists(ctx, totpChallengeAttemptsKey(chalTok)).Result(); exists != 0 {
+		t.Fatalf("expected attempts key deleted after 5th failed attempt")
+	}
+	// 6th attempt even with a valid code must fail with UNAUTHORIZED (burned challenge).
+	if _, _, err := env.svc.Verify2FAChallenge(ctx, chalTok, recoveryCodes[0]); !isAppErr(err, model.ErrCodeUnauthorized) {
+		t.Fatalf("expected UNAUTHORIZED after challenge burned, got %v", err)
+	}
+
+	// 2. In-memory fallback also enforces 5-attempt cap.
+	noRedisSvc := New(env.pool, nil, env.sf, &config.Config{SessionTTL: time.Hour})
+	_, _, memChal, _, err := noRedisSvc.LoginWithChallenge(ctx, u.Handle, password)
+	if err != nil {
+		t.Fatalf("noRedis LoginWithChallenge: %v", err)
+	}
+	for i := 1; i <= 5; i++ {
+		if _, _, err := noRedisSvc.Verify2FAChallenge(ctx, memChal, "000000"); !isAppErr(err, model.ErrCodeInvalidTOTP) {
+			t.Fatalf("mem attempt %d: expected INVALID_TOTP, got %v", i, err)
+		}
+	}
+	if _, _, err := noRedisSvc.Verify2FAChallenge(ctx, memChal, recoveryCodes[0]); !isAppErr(err, model.ErrCodeUnauthorized) {
+		t.Fatalf("expected mem UNAUTHORIZED after 5 failures, got %v", err)
+	}
+
+	// 3. Monotonic step replay protection across Verify2FAChallenge and DisableTOTP.
+	_, _, chal2, _, err := env.svc.LoginWithChallenge(ctx, u.Handle, password)
+	if err != nil {
+		t.Fatalf("LoginWithChallenge 2: %v", err)
+	}
+	if _, _, err := env.svc.Verify2FAChallenge(ctx, chal2, stepCurr); err != nil {
+		t.Fatalf("Verify2FAChallenge stepCurr: %v", err)
+	}
+	// New challenge attempting to replay stepCurr MUST fail.
+	_, _, chal3, _, err := env.svc.LoginWithChallenge(ctx, u.Handle, password)
+	if err != nil {
+		t.Fatalf("LoginWithChallenge 3: %v", err)
+	}
+	if _, _, err := env.svc.Verify2FAChallenge(ctx, chal3, stepCurr); !isAppErr(err, model.ErrCodeInvalidTOTP) {
+		t.Fatalf("expected replay of stepCurr to fail with INVALID_TOTP, got %v", err)
+	}
+	// DisableTOTP with newer stepNext (+30s) MUST succeed.
+	if err := env.svc.DisableTOTP(ctx, u.ID, password, stepNext); err != nil {
+		t.Fatalf("DisableTOTP with newer stepNext: %v", err)
 	}
 }

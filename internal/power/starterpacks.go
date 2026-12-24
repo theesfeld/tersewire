@@ -15,6 +15,9 @@ import (
 )
 
 const (
+	// MaxStarterPackMembers is the hard cap on unique members in a single starter pack.
+	MaxStarterPackMembers = 150
+
 	maxStarterPackNameLen = 60
 	maxStarterPackDescLen = 200
 	maxStarterPackSlugLen = 64
@@ -34,12 +37,16 @@ func (s *Service) CreateStarterPack(ctx context.Context, ownerID int64, name, de
 		return nil, model.ErrValidation(fmt.Sprintf("Starter pack description cannot exceed %d characters", maxStarterPackDescLen))
 	}
 
+	uniqueMembers := dedupePositiveInt64(memberIDs)
+	if len(uniqueMembers) > MaxStarterPackMembers {
+		return nil, model.ErrValidation(fmt.Sprintf("Starter pack cannot exceed %d members", MaxStarterPackMembers))
+	}
+
 	packID, err := s.nextID()
 	if err != nil {
 		return nil, fmt.Errorf("generate starter pack id: %w", err)
 	}
 
-	uniqueMembers := dedupePositiveInt64(memberIDs)
 	baseSlug := slugify(name)
 
 	tx, err := s.db.Begin(ctx)
@@ -85,24 +92,21 @@ func (s *Service) CreateStarterPack(ctx context.Context, ownerID int64, name, de
 	}
 
 	if len(uniqueMembers) > 0 {
-		addedCount := 0
-		for _, uid := range uniqueMembers {
-			tag, err := tx.Exec(ctx, `
-				INSERT INTO starter_pack_members (pack_id, user_id)
-				VALUES ($1, $2)
-				ON CONFLICT (pack_id, user_id) DO NOTHING
-			`, pack.ID, uid)
-			if err != nil {
-				if isPgErrCode(err, pgForeignKeyViolation) {
-					return nil, model.ErrNotFound(fmt.Sprintf("Member user %d not found", uid))
-				}
-				return nil, fmt.Errorf("insert starter pack member %d: %w", uid, err)
+		tag, err := tx.Exec(ctx, `
+			INSERT INTO starter_pack_members (pack_id, user_id)
+			SELECT $1, u.uid
+			FROM unnest($2::bigint[]) WITH ORDINALITY AS u(uid, ord)
+			ORDER BY u.ord ASC
+			ON CONFLICT (pack_id, user_id) DO NOTHING
+		`, pack.ID, uniqueMembers)
+		if err != nil {
+			if isPgErrCode(err, pgForeignKeyViolation) {
+				return nil, model.ErrNotFound("One or more member users were not found")
 			}
-			if tag.RowsAffected() > 0 {
-				addedCount++
-			}
+			return nil, fmt.Errorf("batch insert starter pack members: %w", err)
 		}
 
+		addedCount := int(tag.RowsAffected())
 		if addedCount > 0 {
 			err = tx.QueryRow(ctx, `
 				UPDATE starter_packs
@@ -122,7 +126,8 @@ func (s *Service) CreateStarterPack(ctx context.Context, ownerID int64, name, de
 	return &pack, nil
 }
 
-// GetStarterPack looks up a starter pack by its URL slug and returns the pack along with its member user IDs.
+// GetStarterPack looks up a starter pack by its URL slug and returns the pack along with its active
+// (non-suspended) member user IDs.
 func (s *Service) GetStarterPack(ctx context.Context, slug string) (*model.StarterPack, []int64, error) {
 	slug = strings.ToLower(strings.TrimSpace(slug))
 	if slug == "" {
@@ -145,10 +150,12 @@ func (s *Service) GetStarterPack(ctx context.Context, slug string) (*model.Start
 	}
 
 	rows, err := s.db.Query(ctx, `
-		SELECT user_id
-		FROM starter_pack_members
-		WHERE pack_id = $1
-		ORDER BY added_at ASC, user_id ASC
+		SELECT m.user_id
+		FROM starter_pack_members m
+		JOIN users u ON u.id = m.user_id
+		WHERE m.pack_id = $1
+		  AND u.suspended_at IS NULL
+		ORDER BY m.added_at ASC, m.user_id ASC
 	`, pack.ID)
 	if err != nil {
 		return nil, nil, fmt.Errorf("list starter pack members: %w", err)
@@ -166,6 +173,7 @@ func (s *Service) GetStarterPack(ctx context.Context, slug string) (*model.Start
 	if err := rows.Err(); err != nil {
 		return nil, nil, fmt.Errorf("iterate starter pack member ids: %w", err)
 	}
+	pack.MemberCount = len(memberIDs)
 
 	return &pack, memberIDs, nil
 }
@@ -201,7 +209,8 @@ func (s *Service) ListStarterPacks(ctx context.Context, limit int) ([]model.Star
 	return packs, nil
 }
 
-// AddStarterPackMember idempotently adds memberID to packID and atomically increments member_count.
+// AddStarterPackMember idempotently adds memberID to packID and atomically increments member_count,
+// enforcing MaxStarterPackMembers.
 func (s *Service) AddStarterPackMember(ctx context.Context, ownerID, packID, memberID int64) error {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
@@ -209,8 +218,11 @@ func (s *Service) AddStarterPackMember(ctx context.Context, ownerID, packID, mem
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var dbOwnerID int64
-	err = tx.QueryRow(ctx, `SELECT owner_id FROM starter_packs WHERE id = $1 FOR UPDATE`, packID).Scan(&dbOwnerID)
+	var (
+		dbOwnerID   int64
+		memberCount int
+	)
+	err = tx.QueryRow(ctx, `SELECT owner_id, member_count FROM starter_packs WHERE id = $1 FOR UPDATE`, packID).Scan(&dbOwnerID, &memberCount)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return model.ErrNotFound("Starter pack not found")
@@ -227,6 +239,20 @@ func (s *Service) AddStarterPackMember(ctx context.Context, ownerID, packID, mem
 	}
 	if !exists {
 		return model.ErrNotFound("Member user not found")
+	}
+
+	var alreadyMember bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM starter_pack_members WHERE pack_id = $1 AND user_id = $2)
+	`, packID, memberID).Scan(&alreadyMember); err != nil {
+		return fmt.Errorf("check starter pack existing member: %w", err)
+	}
+	if alreadyMember {
+		return tx.Commit(ctx)
+	}
+
+	if memberCount >= MaxStarterPackMembers {
+		return model.ErrValidation(fmt.Sprintf("Starter pack cannot exceed %d members", MaxStarterPackMembers))
 	}
 
 	tag, err := tx.Exec(ctx, `

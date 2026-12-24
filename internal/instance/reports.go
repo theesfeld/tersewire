@@ -78,6 +78,9 @@ func (s *Service) CreateReport(ctx context.Context, reporterID int64, req model.
 			}
 			return nil, fmt.Errorf("lookup reported post: %w", err)
 		}
+		if targetUserID != nil && *targetUserID != postAuthorID {
+			return nil, model.ErrValidation("target_user does not match the author of target_post")
+		}
 		if targetUserID == nil {
 			targetUserID = &postAuthorID
 		}

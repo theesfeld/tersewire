@@ -5,10 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/rivo/uniseg"
+	"golang.org/x/text/unicode/norm"
 
 	"github.com/theesfeld/tersewire/internal/model"
 )
@@ -16,6 +21,11 @@ import (
 const (
 	defaultSchedulerInterval = 15 * time.Second
 	maxScheduledBatchPerRun  = 100
+	maxDraftBodyGraphemes    = 4096
+	maxDraftPollOptionLen    = 50
+	maxDraftPublishAttempts  = 3
+	maxDraftLastErrorLen     = 1000
+	draftSchedulePastGrace   = 1 * time.Minute
 )
 
 // DraftInput holds the payload for creating or updating a post draft or scheduled post.
@@ -30,18 +40,34 @@ type DraftInput struct {
 }
 
 func validateAndMarshalDraftInput(in DraftInput) (mediaJSON, pollJSON []byte, scheduledAt *time.Time, err error) {
-	mediaIDs := in.MediaIDs
-	if mediaIDs == nil {
-		mediaIDs = []string{}
+	if len(in.Body) > maxDraftBodyGraphemes*32 {
+		return nil, nil, nil, model.ErrValidation(fmt.Sprintf("Draft body cannot exceed %d characters", maxDraftBodyGraphemes))
 	}
-	if len(mediaIDs) > 4 {
+	bodyNFC := norm.NFC.String(in.Body)
+	if uniseg.GraphemeClusterCount(bodyNFC) > maxDraftBodyGraphemes || utf8.RuneCountInString(bodyNFC) > maxDraftBodyGraphemes*8 {
+		return nil, nil, nil, model.ErrValidation(fmt.Sprintf("Draft body cannot exceed %d characters", maxDraftBodyGraphemes))
+	}
+
+	if len(in.MediaIDs) > 4 {
 		return nil, nil, nil, model.ErrValidation("Draft cannot attach more than 4 media items")
+	}
+	mediaIDs := make([]string, 0, len(in.MediaIDs))
+	for _, raw := range in.MediaIDs {
+		trimmed := strings.TrimSpace(raw)
+		id, parseErr := strconv.ParseInt(trimmed, 10, 64)
+		if parseErr != nil || id <= 0 {
+			return nil, nil, nil, model.ErrValidation("Each media_id must be a positive integer Snowflake ID")
+		}
+		mediaIDs = append(mediaIDs, strconv.FormatInt(id, 10))
 	}
 
 	pollOpts := make([]string, 0, len(in.PollOptions))
 	for _, opt := range in.PollOptions {
-		t := strings.TrimSpace(opt)
+		t := norm.NFC.String(strings.TrimSpace(opt))
 		if t != "" {
+			if uniseg.GraphemeClusterCount(t) > maxDraftPollOptionLen {
+				return nil, nil, nil, model.ErrValidation(fmt.Sprintf("Each poll option cannot exceed %d characters", maxDraftPollOptionLen))
+			}
 			pollOpts = append(pollOpts, t)
 		}
 	}
@@ -52,8 +78,8 @@ func validateAndMarshalDraftInput(in DraftInput) (mediaJSON, pollJSON []byte, sc
 		return nil, nil, nil, model.ErrValidation("poll_duration_min cannot be negative")
 	}
 
-	if strings.TrimSpace(in.Body) == "" && len(mediaIDs) == 0 && in.QuoteOfID == nil && len(pollOpts) == 0 {
-		return nil, nil, nil, model.ErrValidation("Draft must contain text, media, poll options, or a quote")
+	if strings.TrimSpace(bodyNFC) == "" && len(mediaIDs) == 0 && in.QuoteOfID == nil {
+		return nil, nil, nil, model.ErrValidation("Draft must contain text, media, or a quote")
 	}
 
 	if in.ScheduledAt != nil {
@@ -61,6 +87,9 @@ func validateAndMarshalDraftInput(in DraftInput) (mediaJSON, pollJSON []byte, sc
 			return nil, nil, nil, model.ErrValidation("scheduled_at must be a valid timestamp")
 		}
 		t := in.ScheduledAt.UTC()
+		if t.Before(time.Now().UTC().Add(-draftSchedulePastGrace)) {
+			return nil, nil, nil, model.ErrValidation("scheduled_at must be in the future")
+		}
 		scheduledAt = &t
 	}
 
@@ -77,9 +106,9 @@ func validateAndMarshalDraftInput(in DraftInput) (mediaJSON, pollJSON []byte, sc
 
 func scanDraft(row pgx.Row) (*model.PostDraft, error) {
 	var (
-		d         model.PostDraft
-		mediaRaw  []byte
-		pollRaw   []byte
+		d        model.PostDraft
+		mediaRaw []byte
+		pollRaw  []byte
 	)
 	if err := row.Scan(
 		&d.ID,
@@ -150,6 +179,7 @@ func (s *Service) CreateDraft(ctx context.Context, authorID int64, in DraftInput
 }
 
 // UpdateDraft updates an unpublished draft owned by authorID.
+// Editing a previously failed scheduled draft resets its failure state so it can be retried.
 func (s *Service) UpdateDraft(ctx context.Context, authorID, draftID int64, in DraftInput) (*model.PostDraft, error) {
 	mediaJSON, pollJSON, scheduledAt, err := validateAndMarshalDraftInput(in)
 	if err != nil {
@@ -165,6 +195,9 @@ func (s *Service) UpdateDraft(ctx context.Context, authorID, draftID int64, in D
 		    poll_options        = $5,
 		    poll_duration_min   = $6,
 		    scheduled_at        = $7,
+		    publish_attempts    = 0,
+		    last_error          = '',
+		    failed_at           = NULL,
 		    updated_at          = NOW()
 		WHERE id = $8
 		  AND author_id = $9
@@ -232,9 +265,10 @@ func (s *Service) ListDrafts(ctx context.Context, authorID int64) ([]model.PostD
 	return drafts, nil
 }
 
-// PublishDueScheduled safely claims due scheduled drafts (scheduled_at <= NOW() AND published_post_id IS NULL)
+// PublishDueScheduled safely claims due scheduled drafts (scheduled_at <= NOW() AND published_post_id IS NULL AND failed_at IS NULL)
 // using FOR UPDATE SKIP LOCKED so concurrent callers never double-publish, invokes publishFn,
-// and marks published_post_id atomically.
+// and marks published_post_id atomically. Repeatedly failing or permanently invalid drafts are
+// quarantined with failed_at so they can never starve other scheduled posts.
 func (s *Service) PublishDueScheduled(ctx context.Context, publishFn func(ctx context.Context, d model.PostDraft) (int64, error)) (int, error) {
 	if publishFn == nil {
 		return 0, model.ErrValidation("publishFn is required")
@@ -268,12 +302,40 @@ func (s *Service) PublishDueScheduled(ctx context.Context, publishFn func(ctx co
 	return published, errors.Join(errs...)
 }
 
+func isPermanentPublishError(err error) bool {
+	var appErr *model.AppError
+	if !errors.As(err, &appErr) {
+		return false
+	}
+	switch appErr.Status {
+	case http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound, http.StatusUnprocessableEntity:
+		return true
+	default:
+		return false
+	}
+}
+
+func truncateDraftError(msg string) string {
+	if len(msg) <= maxDraftLastErrorLen {
+		return msg
+	}
+	runes := []rune(msg)
+	if len(runes) <= maxDraftLastErrorLen {
+		return msg
+	}
+	return string(runes[:maxDraftLastErrorLen])
+}
+
 func (s *Service) claimAndPublishOne(ctx context.Context, skippedIDs []int64, publishFn func(ctx context.Context, d model.PostDraft) (int64, error)) (draftID int64, found bool, err error) {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return 0, false, fmt.Errorf("begin scheduled publish tx: %w", err)
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	defer func() {
+		rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer rbCancel()
+		_ = tx.Rollback(rbCtx)
+	}()
 
 	var row pgx.Row
 	if len(skippedIDs) == 0 {
@@ -282,9 +344,10 @@ func (s *Service) claimAndPublishOne(ctx context.Context, skippedIDs []int64, pu
 			       poll_options, poll_duration_min, scheduled_at, published_post_id,
 			       updated_at, created_at
 			FROM post_drafts
-			WHERE scheduled_at IS NOT NULL
+			WHERE published_post_id IS NULL
+			  AND failed_at IS NULL
+			  AND scheduled_at IS NOT NULL
 			  AND scheduled_at <= NOW()
-			  AND published_post_id IS NULL
 			ORDER BY scheduled_at ASC, id ASC
 			LIMIT 1
 			FOR UPDATE SKIP LOCKED
@@ -295,9 +358,10 @@ func (s *Service) claimAndPublishOne(ctx context.Context, skippedIDs []int64, pu
 			       poll_options, poll_duration_min, scheduled_at, published_post_id,
 			       updated_at, created_at
 			FROM post_drafts
-			WHERE scheduled_at IS NOT NULL
+			WHERE published_post_id IS NULL
+			  AND failed_at IS NULL
+			  AND scheduled_at IS NOT NULL
 			  AND scheduled_at <= NOW()
-			  AND published_post_id IS NULL
 			  AND NOT (id = ANY($1::bigint[]))
 			ORDER BY scheduled_at ASC, id ASC
 			LIMIT 1
@@ -313,24 +377,48 @@ func (s *Service) claimAndPublishOne(ctx context.Context, skippedIDs []int64, pu
 		return 0, false, fmt.Errorf("claim due scheduled draft: %w", err)
 	}
 
-	postID, err := publishFn(ctx, *draft)
-	if err != nil {
-		return draft.ID, true, fmt.Errorf("publish scheduled draft %d: %w", draft.ID, err)
-	}
-	if postID <= 0 {
-		return draft.ID, true, fmt.Errorf("publish scheduled draft %d: publishFn returned invalid post ID %d", draft.ID, postID)
+	postID, pubErr := publishFn(ctx, *draft)
+	if pubErr == nil && postID <= 0 {
+		pubErr = fmt.Errorf("publishFn returned invalid post ID %d", postID)
 	}
 
-	if _, err := tx.Exec(ctx, `
+	// Use a shutdown-safe context for persisting either failure state or published_post_id
+	// so graceful cancellation right after publishFn never rolls back the state transition.
+	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+
+	if pubErr != nil {
+		permanent := isPermanentPublishError(pubErr)
+		errMsg := truncateDraftError(pubErr.Error())
+		if _, updErr := tx.Exec(commitCtx, `
+			UPDATE post_drafts
+			SET publish_attempts = publish_attempts + 1,
+			    last_error       = $2,
+			    failed_at        = CASE
+			        WHEN $3::boolean OR publish_attempts + 1 >= $4 THEN NOW()
+			        ELSE failed_at
+			    END,
+			    updated_at       = NOW()
+			WHERE id = $1
+		`, draft.ID, errMsg, permanent, maxDraftPublishAttempts); updErr != nil {
+			return draft.ID, true, fmt.Errorf("record scheduled draft %d failure (%v): %w", draft.ID, pubErr, updErr)
+		}
+		if commitErr := tx.Commit(commitCtx); commitErr != nil {
+			return draft.ID, true, fmt.Errorf("commit scheduled draft %d failure (%v): %w", draft.ID, pubErr, commitErr)
+		}
+		return draft.ID, true, fmt.Errorf("publish scheduled draft %d: %w", draft.ID, pubErr)
+	}
+
+	if _, err := tx.Exec(commitCtx, `
 		UPDATE post_drafts
-		SET published_post_id = $1,
+		SET published_post_id = $2,
 		    updated_at        = NOW()
-		WHERE id = $2
-	`, postID, draft.ID); err != nil {
+		WHERE id = $1
+	`, draft.ID, postID); err != nil {
 		return draft.ID, true, fmt.Errorf("mark scheduled draft %d published: %w", draft.ID, err)
 	}
 
-	if err := tx.Commit(ctx); err != nil {
+	if err := tx.Commit(commitCtx); err != nil {
 		return draft.ID, true, fmt.Errorf("commit scheduled draft %d: %w", draft.ID, err)
 	}
 

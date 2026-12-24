@@ -510,3 +510,63 @@ func TestStartFlusherAndHighConcurrencyStress(t *testing.T) {
 		t.Fatalf("PG bookmark_count = %d, want %d", bookmarkCount, numUsers)
 	}
 }
+
+func isAppErrCode(err error, code model.ErrorCode) bool {
+	var appErr *model.AppError
+	return errors.As(err, &appErr) && appErr.Code == code
+}
+
+func TestLikeAndBookmarkProtectedAndSuspendedAccounts(t *testing.T) {
+	env := setupEngagementEnv(t)
+
+	protAuthor := env.createUser(t, "prot")
+	follower := env.createUser(t, "foll")
+	stranger := env.createUser(t, "strg")
+	suspendedAuthor := env.createUser(t, "susp")
+
+	if _, err := env.db.Exec(env.ctx, `UPDATE users SET is_protected = TRUE WHERE id = $1`, protAuthor); err != nil {
+		t.Fatalf("set protected: %v", err)
+	}
+	if _, err := env.db.Exec(env.ctx, `UPDATE users SET suspended_at = NOW() WHERE id = $1`, suspendedAuthor); err != nil {
+		t.Fatalf("set suspended: %v", err)
+	}
+	if _, err := env.db.Exec(env.ctx, `
+		INSERT INTO flock_edges (source_id, destination_id, edge_type, state, position)
+		VALUES ($1, $2, 'FOLLOW', 1, 1000)
+	`, follower, protAuthor); err != nil {
+		t.Fatalf("insert follow edge: %v", err)
+	}
+
+	protPost := env.createPost(t, protAuthor, "Protected post")
+	suspPost := env.createPost(t, suspendedAuthor, "Suspended author post")
+
+	// Stranger cannot Like or Bookmark protected author's post.
+	if _, _, err := env.svc.Like(env.ctx, stranger, protPost); !isAppErrCode(err, model.ErrCodeForbidden) {
+		t.Fatalf("expected FORBIDDEN on stranger Like of protected post, got %v", err)
+	}
+	if _, _, err := env.svc.Bookmark(env.ctx, stranger, protPost); !isAppErrCode(err, model.ErrCodeForbidden) {
+		t.Fatalf("expected FORBIDDEN on stranger Bookmark of protected post, got %v", err)
+	}
+
+	// Self and approved follower CAN Like and Bookmark protected author's post.
+	if liked, cnt, err := env.svc.Like(env.ctx, protAuthor, protPost); err != nil || !liked || cnt != 1 {
+		t.Fatalf("self Like on protected post: liked=%v cnt=%d err=%v", liked, cnt, err)
+	}
+	if liked, cnt, err := env.svc.Like(env.ctx, follower, protPost); err != nil || !liked || cnt != 2 {
+		t.Fatalf("follower Like on protected post: liked=%v cnt=%d err=%v", liked, cnt, err)
+	}
+	if bm, cnt, err := env.svc.Bookmark(env.ctx, protAuthor, protPost); err != nil || !bm || cnt != 1 {
+		t.Fatalf("self Bookmark on protected post: bm=%v cnt=%d err=%v", bm, cnt, err)
+	}
+	if bm, cnt, err := env.svc.Bookmark(env.ctx, follower, protPost); err != nil || !bm || cnt != 2 {
+		t.Fatalf("follower Bookmark on protected post: bm=%v cnt=%d err=%v", bm, cnt, err)
+	}
+
+	// Posts by suspended authors cannot be Liked or Bookmarked (returns NOT_FOUND).
+	if _, _, err := env.svc.Like(env.ctx, stranger, suspPost); !isAppErrCode(err, model.ErrCodeNotFound) {
+		t.Fatalf("expected NOT_FOUND on Like of suspended author's post, got %v", err)
+	}
+	if _, _, err := env.svc.Bookmark(env.ctx, stranger, suspPost); !isAppErrCode(err, model.ErrCodeNotFound) {
+		t.Fatalf("expected NOT_FOUND on Bookmark of suspended author's post, got %v", err)
+	}
+}

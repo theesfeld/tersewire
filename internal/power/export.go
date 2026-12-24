@@ -87,7 +87,8 @@ func (s *Service) ExportAccountData(ctx context.Context, userID int64) (*model.A
 
 // RunAutoDelete soft-deletes live posts older than each author's configured users.auto_delete_days
 // (when auto_delete_days > 0), strictly preserving each user's pinned_post_id, and atomically
-// decrements users.post_count for all affected accounts. Returns the total count of soft-deleted posts.
+// decrements users.post_count for all affected accounts. After committing, invokes the registered
+// AutoDeleteHook (if any) for each deleted post. Returns the total count of soft-deleted posts.
 func (s *Service) RunAutoDelete(ctx context.Context) (int64, error) {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
@@ -95,8 +96,7 @@ func (s *Service) RunAutoDelete(ctx context.Context) (int64, error) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var deletedCount int64
-	err = tx.QueryRow(ctx, `
+	rows, err := tx.Query(ctx, `
 		WITH doomed AS (
 			UPDATE posts p
 			SET deleted_at = NOW()
@@ -119,16 +119,45 @@ func (s *Service) RunAutoDelete(ctx context.Context) (int64, error) {
 			FROM per_author pa
 			WHERE u.id = pa.author_id
 		)
-		SELECT COUNT(*)::bigint FROM doomed
-	`).Scan(&deletedCount)
+		SELECT id, author_id FROM doomed
+	`)
 	if err != nil {
 		return 0, fmt.Errorf("run auto-delete posts: %w", err)
 	}
 
+	type deletedPost struct {
+		postID   int64
+		authorID int64
+	}
+	deleted := make([]deletedPost, 0)
+	for rows.Next() {
+		var item deletedPost
+		if scanErr := rows.Scan(&item.postID, &item.authorID); scanErr != nil {
+			rows.Close()
+			return 0, fmt.Errorf("scan auto-deleted post: %w", scanErr)
+		}
+		deleted = append(deleted, item)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, fmt.Errorf("iterate auto-deleted posts: %w", err)
+	}
+	rows.Close()
+
 	if err := tx.Commit(ctx); err != nil {
 		return 0, fmt.Errorf("commit auto-delete tx: %w", err)
 	}
-	return deletedCount, nil
+
+	s.hookMu.RLock()
+	hook := s.autoDeleteHook
+	s.hookMu.RUnlock()
+	if hook != nil {
+		for _, item := range deleted {
+			hook(ctx, item.postID, item.authorID)
+		}
+	}
+
+	return int64(len(deleted)), nil
 }
 
 // StartAutoDeleteWorker launches a background goroutine that periodically runs RunAutoDelete
@@ -294,6 +323,27 @@ func (s *Service) loadExportBookmarkedPosts(ctx context.Context, userID int64, l
 		JOIN posts p ON p.id = b.post_id AND p.deleted_at IS NULL
 		JOIN users u ON u.id = p.author_id
 		WHERE b.user_id = $1
+		  AND u.suspended_at IS NULL
+		  AND NOT EXISTS (
+			  SELECT 1 FROM flock_edges blk
+			  WHERE blk.edge_type = 'BLOCK'
+			    AND blk.state = 1
+			    AND (
+					(blk.source_id = $1 AND blk.destination_id = p.author_id)
+					OR (blk.source_id = p.author_id AND blk.destination_id = $1)
+			    )
+		  )
+		  AND (
+			  u.is_protected = FALSE
+			  OR p.author_id = $1
+			  OR EXISTS (
+				  SELECT 1 FROM flock_edges flw
+				  WHERE flw.source_id = $1
+				    AND flw.destination_id = p.author_id
+				    AND flw.edge_type = 'FOLLOW'
+				    AND flw.state = 1
+			  )
+		  )
 		ORDER BY b.created_at DESC, b.post_id DESC
 	`, userID)
 	if err != nil {

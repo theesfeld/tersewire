@@ -203,7 +203,7 @@ func (g *gateway) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	setSessionCookie(w, r, g.svc.Config, g.isTrustProxy(), token)
+	setSessionCookie(w, r, g.svc.Config, g.livePolicies(), g.isTrustProxy(), token)
 	writeJSON(w, http.StatusCreated, setupCompleteResponse{
 		User:   adminUser,
 		Token:  token,

@@ -140,10 +140,12 @@ export function NotificationsPage() {
     [upsertUsers, upsertPosts],
   );
 
+  const currentUserId = currentUser?.id ?? null;
+
   // Fetch notifications and mark read on view
   useEffect(() => {
     if (!authChecked) return;
-    if (!currentUser) {
+    if (!currentUserId) {
       setLoading(false);
       return;
     }
@@ -153,7 +155,7 @@ export function NotificationsPage() {
     api.markNotificationsRead().catch(() => {
       // Non-blocking read receipt
     });
-  }, [authChecked, currentUser, filter, fetchNotifications, setUnreadNotifications]);
+  }, [authChecked, currentUserId, filter, fetchNotifications, setUnreadNotifications]);
 
   // Infinite scroll sentinel
   useEffect(() => {

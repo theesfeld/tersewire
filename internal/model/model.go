@@ -149,14 +149,15 @@ type Post struct {
 	LikeCount       int          `json:"like_count"`
 	BookmarkCount   int          `json:"bookmark_count"`
 	ViewCount       int64        `json:"view_count"`
-	Liked           bool         `json:"liked"`
-	Reposted        bool         `json:"reposted"`
-	Bookmarked      bool         `json:"bookmarked"`
-	EditedAt        *time.Time   `json:"edited_at,omitempty"`
-	EditCount       int          `json:"edit_count,omitempty"`
-	Poll            *Poll        `json:"poll,omitempty"`
-	IsPinned        bool         `json:"is_pinned,omitempty"`
-	CreatedAt       time.Time    `json:"created_at"`
+	Liked            bool         `json:"liked"`
+	Reposted         bool         `json:"reposted"`
+	Bookmarked       bool         `json:"bookmarked"`
+	BookmarkFolderID *int64       `json:"bookmark_folder_id,omitempty,string"`
+	EditedAt         *time.Time   `json:"edited_at,omitempty"`
+	EditCount        int          `json:"edit_count,omitempty"`
+	Poll             *Poll        `json:"poll,omitempty"`
+	IsPinned         bool         `json:"is_pinned,omitempty"`
+	CreatedAt        time.Time    `json:"created_at"`
 }
 
 // NotificationType classifies chronological inbox events.

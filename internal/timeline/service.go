@@ -92,11 +92,13 @@ func (s *Service) RebuildGlobalTimeline(ctx context.Context) (int64, error) {
 	}
 
 	rows, err := s.db.Query(ctx, `
-		SELECT id
-		FROM posts
-		WHERE deleted_at IS NULL
-		  AND in_reply_to_post_id IS NULL
-		ORDER BY id DESC
+		SELECT p.id
+		FROM posts p
+		JOIN users u ON u.id = p.author_id
+		WHERE p.deleted_at IS NULL
+		  AND p.in_reply_to_post_id IS NULL
+		  AND u.is_protected = FALSE
+		ORDER BY p.id DESC
 		LIMIT $1
 	`, GlobalTimelineLimit)
 	if err != nil {
@@ -214,6 +216,17 @@ func (s *Service) GetFollowingTimeline(ctx context.Context, viewerID int64, curs
 	return s.readFollowingFromPostgres(ctx, allAuthorIDs, viewerPtr, cursor, limit)
 }
 
+func parseOldestZSetID(members []string) int64 {
+	if len(members) == 0 {
+		return 0
+	}
+	id, err := strconv.ParseInt(members[0], 10, 64)
+	if err != nil || id <= 0 {
+		return 0
+	}
+	return id
+}
+
 func (s *Service) readFollowingFromRedis(
 	ctx context.Context,
 	viewerID int64,
@@ -226,15 +239,19 @@ func (s *Service) readFollowingFromRedis(
 	homeKey := homeTimelineKey(viewerID)
 	homeWarmKey := homeTimelineWarmKey(viewerID)
 
-	// Check warm state and ZSET cardinalities in one Redis round-trip.
+	// Check warm state, ZSET cardinalities, and oldest member IDs in one Redis round-trip.
 	pipe := s.rdb.Pipeline()
 	homeWarmCmd := pipe.Exists(ctx, homeWarmKey)
 	homeCardCmd := pipe.ZCard(ctx, homeKey)
+	homeOldestCmd := pipe.ZRange(ctx, homeKey, 0, 0)
 	celebWarmCmds := make([]*redis.IntCmd, len(celebrityIDs))
 	celebCardCmds := make([]*redis.IntCmd, len(celebrityIDs))
+	celebOldestCmds := make([]*redis.StringSliceCmd, len(celebrityIDs))
 	for i, cid := range celebrityIDs {
+		ckey := userTimelineKey(cid)
 		celebWarmCmds[i] = pipe.Exists(ctx, userTimelineWarmKey(cid))
-		celebCardCmds[i] = pipe.ZCard(ctx, userTimelineKey(cid))
+		celebCardCmds[i] = pipe.ZCard(ctx, ckey)
+		celebOldestCmds[i] = pipe.ZRange(ctx, ckey, 0, 0)
 	}
 	if _, err := pipe.Exec(ctx); err != nil {
 		// Redis unreachable; let caller fall back to PostgreSQL cleanly.
@@ -242,31 +259,58 @@ func (s *Service) readFollowingFromRedis(
 	}
 
 	homeCard := homeCardCmd.Val()
+	homeOldest := parseOldestZSetID(homeOldestCmd.Val())
 	if homeWarmCmd.Val() == 0 {
 		warmedCount, err := s.warmHomeTimeline(ctx, viewerID, regularAuthorIDs)
-		if err == nil && warmedCount > homeCard {
-			homeCard = warmedCount
-		}
-	}
-
-	celebCards := make([]int64, len(celebrityIDs))
-	for i, cid := range celebrityIDs {
-		celebCards[i] = celebCardCmds[i].Val()
-		if celebWarmCmds[i].Val() == 0 {
-			warmedCount, err := s.warmUserTimeline(ctx, cid)
-			if err == nil && warmedCount > celebCards[i] {
-				celebCards[i] = warmedCount
+		if err == nil {
+			if warmedCount > homeCard {
+				homeCard = warmedCount
+			}
+			if homeCard >= HomeTimelineLimit {
+				if members, rerr := s.rdb.ZRange(ctx, homeKey, 0, 0).Result(); rerr == nil {
+					homeOldest = parseOldestZSetID(members)
+				}
 			}
 		}
 	}
 
-	// Determine whether any involved ZSET is at its retention cap, in which case
-	// exhausting Redis entries below cursor requires falling back to PostgreSQL.
-	anyAtCap := homeCard >= HomeTimelineLimit
-	for _, c := range celebCards {
+	celebCards := make([]int64, len(celebrityIDs))
+	celebOldests := make([]int64, len(celebrityIDs))
+	for i, cid := range celebrityIDs {
+		celebCards[i] = celebCardCmds[i].Val()
+		celebOldests[i] = parseOldestZSetID(celebOldestCmds[i].Val())
+		if celebWarmCmds[i].Val() == 0 {
+			warmedCount, err := s.warmUserTimeline(ctx, cid)
+			if err == nil {
+				if warmedCount > celebCards[i] {
+					celebCards[i] = warmedCount
+				}
+				if celebCards[i] >= UserTimelineLimit {
+					if members, rerr := s.rdb.ZRange(ctx, userTimelineKey(cid), 0, 0).Result(); rerr == nil {
+						celebOldests[i] = parseOldestZSetID(members)
+					}
+				}
+			}
+		}
+	}
+
+	// Compute capBoundary = max(oldestID of every ZSET whose card >= its limit).
+	// Any ID <= capBoundary may be missing older posts evicted from a capped ZSET,
+	// so Redis may only emit IDs strictly > capBoundary before delegating to PostgreSQL.
+	var capBoundary int64
+	anyAtCap := false
+	if homeCard >= HomeTimelineLimit {
+		anyAtCap = true
+		if homeOldest > capBoundary {
+			capBoundary = homeOldest
+		}
+	}
+	for i, c := range celebCards {
 		if c >= UserTimelineLimit {
 			anyAtCap = true
-			break
+			if celebOldests[i] > capBoundary {
+				capBoundary = celebOldests[i]
+			}
 		}
 	}
 
@@ -276,6 +320,13 @@ func (s *Service) readFollowingFromRedis(
 	fetchPerSource := max((limit+1)*2, 40)
 
 	for pass := 0; pass < 4 && len(collected) < limit+1; pass++ {
+		if anyAtCap && capBoundary > 0 && scanCursor > 0 && scanCursor <= capBoundary {
+			if s.db != nil {
+				return s.completeFollowingFromPostgres(ctx, collected, allAuthorIDs, viewerPtr, scanCursor, limit)
+			}
+			break
+		}
+
 		lists := make([][]int64, 0, 1+len(celebrityIDs))
 
 		homeIDs, err := readZSetBelowCursor(ctx, s.rdb, homeKey, scanCursor, fetchPerSource)
@@ -305,6 +356,26 @@ func (s *Service) readFollowingFromRedis(
 			break
 		}
 
+		crossedBoundary := false
+		if anyAtCap && capBoundary > 0 {
+			cut := len(merged)
+			for i, id := range merged {
+				if id <= capBoundary {
+					cut = i
+					crossedBoundary = true
+					break
+				}
+			}
+			merged = merged[:cut]
+		}
+
+		if len(merged) == 0 {
+			if s.db != nil {
+				return s.completeFollowingFromPostgres(ctx, collected, allAuthorIDs, viewerPtr, scanCursor, limit)
+			}
+			break
+		}
+
 		hydrated, err := s.hydrator.HydrateOrdered(ctx, merged, viewerPtr)
 		if err != nil {
 			return nil, false, fmt.Errorf("following timeline hydrate: %w", err)
@@ -320,6 +391,12 @@ func (s *Service) readFollowingFromRedis(
 		}
 
 		scanCursor = merged[len(merged)-1]
+		if crossedBoundary {
+			if len(collected) < limit+1 && s.db != nil {
+				return s.completeFollowingFromPostgres(ctx, collected, allAuthorIDs, viewerPtr, scanCursor, limit)
+			}
+			break
+		}
 		if len(merged) < fetchPerSource {
 			// Reached the end of all Redis ZSETs.
 			if len(collected) < limit+1 && anyAtCap && s.db != nil {
@@ -643,12 +720,14 @@ func (s *Service) readLatestFromPostgres(ctx context.Context, viewerID *int64, c
 
 func (s *Service) queryLatestIDs(ctx context.Context, cursor int64, limit int) ([]int64, error) {
 	rows, err := s.db.Query(ctx, `
-		SELECT id
-		FROM posts
-		WHERE in_reply_to_post_id IS NULL
-		  AND deleted_at IS NULL
-		  AND ($1::bigint = 0 OR id < $1::bigint)
-		ORDER BY id DESC
+		SELECT p.id
+		FROM posts p
+		JOIN users u ON u.id = p.author_id
+		WHERE p.in_reply_to_post_id IS NULL
+		  AND p.deleted_at IS NULL
+		  AND u.is_protected = FALSE
+		  AND ($1::bigint = 0 OR p.id < $1::bigint)
+		ORDER BY p.id DESC
 		LIMIT $2
 	`, cursor, limit)
 	if err != nil {
@@ -669,13 +748,15 @@ func (s *Service) queryLatestIDs(ctx context.Context, cursor int64, limit int) (
 
 func (s *Service) queryLatestIDsExcluding(ctx context.Context, excluded []int64, cursor int64, limit int) ([]int64, error) {
 	rows, err := s.db.Query(ctx, `
-		SELECT id
-		FROM posts
-		WHERE in_reply_to_post_id IS NULL
-		  AND deleted_at IS NULL
-		  AND NOT (author_id = ANY($1::bigint[]))
-		  AND ($2::bigint = 0 OR id < $2::bigint)
-		ORDER BY id DESC
+		SELECT p.id
+		FROM posts p
+		JOIN users u ON u.id = p.author_id
+		WHERE p.in_reply_to_post_id IS NULL
+		  AND p.deleted_at IS NULL
+		  AND u.is_protected = FALSE
+		  AND NOT (p.author_id = ANY($1::bigint[]))
+		  AND ($2::bigint = 0 OR p.id < $2::bigint)
+		ORDER BY p.id DESC
 		LIMIT $3
 	`, excluded, cursor, limit)
 	if err != nil {
@@ -992,11 +1073,13 @@ func (s *Service) warmGlobalTimeline(ctx context.Context) (int64, error) {
 	}
 
 	rows, err := s.db.Query(ctx, `
-		SELECT id
-		FROM posts
-		WHERE in_reply_to_post_id IS NULL
-		  AND deleted_at IS NULL
-		ORDER BY id DESC
+		SELECT p.id
+		FROM posts p
+		JOIN users u ON u.id = p.author_id
+		WHERE p.in_reply_to_post_id IS NULL
+		  AND p.deleted_at IS NULL
+		  AND u.is_protected = FALSE
+		ORDER BY p.id DESC
 		LIMIT $1
 	`, GlobalTimelineLimit)
 	if err != nil {

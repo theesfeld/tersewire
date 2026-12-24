@@ -451,6 +451,37 @@ func TestUploadRejections(t *testing.T) {
 		_, err := svc.Upload(ctx, ownerID, bytes.NewReader(buf.Bytes()), "")
 		assertAppErrStatus(t, err, http.StatusUnprocessableEntity)
 	})
+
+	t.Run("GIF cumulative pixels exceeding 32MP rejected before decode", func(t *testing.T) {
+		// Craft a minimal GIF89a with 10 frames each declaring 2000x2000 (4,000,000 pixels per frame;
+		// each frame is <= MaxGIFDimension and 10 <= MaxGIFFrames, but cumulative pixels = 40,000,000
+		// > MaxTotalPixels of 33,554,432). Must be rejected by validateGIFPreDecode before gif.DecodeAll.
+		var buf bytes.Buffer
+		buf.WriteString("GIF89a")
+		// Logical Screen Descriptor: 2000x2000, GCT flag=1 with 2 colors (size=0 => 2 entries = 6 bytes).
+		_ = binary.Write(&buf, binary.LittleEndian, uint16(2000))
+		_ = binary.Write(&buf, binary.LittleEndian, uint16(2000))
+		buf.Write([]byte{0x80, 0x00, 0x00})
+		// Global Color Table (2 RGB entries = 6 bytes).
+		buf.Write([]byte{0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF})
+
+		for i := 0; i < 10; i++ {
+			buf.WriteByte(0x2C)                                    // Image Separator
+			_ = binary.Write(&buf, binary.LittleEndian, uint16(0)) // Left
+			_ = binary.Write(&buf, binary.LittleEndian, uint16(0)) // Top
+			_ = binary.Write(&buf, binary.LittleEndian, uint16(2000))
+			_ = binary.Write(&buf, binary.LittleEndian, uint16(2000))
+			buf.WriteByte(0x00) // Packed: no LCT
+			buf.WriteByte(0x02) // LZW min code size
+			buf.WriteByte(0x02) // Sub-block length = 2
+			buf.Write([]byte{0x4C, 0x01})
+			buf.WriteByte(0x00) // Sub-block terminator
+		}
+		buf.WriteByte(0x3B) // Trailer
+
+		_, err := svc.Upload(ctx, ownerID, bytes.NewReader(buf.Bytes()), "")
+		assertAppErrStatus(t, err, http.StatusUnprocessableEntity)
+	})
 }
 
 func TestValidateOwnershipAndBatchGetByPostIDs(t *testing.T) {

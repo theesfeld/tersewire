@@ -203,21 +203,64 @@ function applyFontSizeToDocument(fontSize: FontSize): void {
   }
 }
 
-function mergeUser(existing: User | undefined, incoming: User): User {
-  if (!existing) return incoming;
+function normalizeAuthoritativeSelf(user: User): User {
+  return {
+    ...user,
+    auto_delete_days: user.auto_delete_days ?? 0,
+    totp_enabled: Boolean(user.totp_enabled),
+    is_protected: Boolean(user.is_protected),
+    pinned_post_id: user.pinned_post_id ?? null,
+    dm_policy: user.dm_policy ?? 'everyone',
+  };
+}
+
+function setAuthoritativeSelfInMaps(
+  usersByHandle: Record<string, User>,
+  usersById: Record<string, User>,
+  incoming: User,
+): User {
+  const normalized = normalizeAuthoritativeSelf(incoming);
+  if (!normalized.id || !normalized.handle) return normalized;
+  const handleKey = normalized.handle.toLowerCase();
+  const prev = usersById[normalized.id] ?? usersByHandle[handleKey];
+  if (prev && prev.handle.toLowerCase() !== handleKey) {
+    delete usersByHandle[prev.handle.toLowerCase()];
+  }
+  usersById[normalized.id] = normalized;
+  usersByHandle[handleKey] = normalized;
+  return normalized;
+}
+
+function mergeUser(existing: User | undefined, incoming: User, authoritative = false): User {
+  if (!existing) {
+    if (!authoritative) return incoming;
+    return {
+      ...incoming,
+      is_protected: Boolean(incoming.is_protected),
+      follow_request_pending: Boolean(incoming.follow_request_pending),
+      pinned_post_id: incoming.pinned_post_id ?? null,
+    };
+  }
   return {
     ...existing,
     ...incoming,
     origin_country:
       incoming.origin_country !== undefined ? incoming.origin_country : existing.origin_country,
-    is_protected:
-      incoming.is_protected !== undefined ? incoming.is_protected : existing.is_protected,
-    follow_request_pending:
-      incoming.follow_request_pending !== undefined
+    is_protected: authoritative
+      ? Boolean(incoming.is_protected)
+      : incoming.is_protected !== undefined
+        ? incoming.is_protected
+        : existing.is_protected,
+    follow_request_pending: authoritative
+      ? Boolean(incoming.follow_request_pending)
+      : incoming.follow_request_pending !== undefined
         ? incoming.follow_request_pending
         : existing.follow_request_pending,
-    pinned_post_id:
-      incoming.pinned_post_id !== undefined ? incoming.pinned_post_id : existing.pinned_post_id,
+    pinned_post_id: authoritative
+      ? (incoming.pinned_post_id ?? null)
+      : incoming.pinned_post_id !== undefined
+        ? incoming.pinned_post_id
+        : existing.pinned_post_id,
     dm_policy: incoming.dm_policy !== undefined ? incoming.dm_policy : existing.dm_policy,
     auto_delete_days:
       incoming.auto_delete_days !== undefined
@@ -239,11 +282,12 @@ function addUserToMaps(
   usersByHandle: Record<string, User>,
   usersById: Record<string, User>,
   incoming: User | undefined,
+  authoritative = false,
 ): User | undefined {
   if (!incoming || !incoming.id || !incoming.handle) return incoming;
   const handleKey = incoming.handle.toLowerCase();
   const prev = usersById[incoming.id] ?? usersByHandle[handleKey];
-  const merged = mergeUser(prev, incoming);
+  const merged = mergeUser(prev, incoming, authoritative);
 
   // Clean up old handle key if the user somehow changed handle
   if (prev && prev.handle.toLowerCase() !== handleKey) {
@@ -357,7 +401,7 @@ export interface AppState {
 
   // Entity mutations
   upsertPosts: (posts: Post[]) => void;
-  upsertUsers: (users: User[]) => void;
+  upsertUsers: (users: User[], authoritative?: boolean) => void;
   removePost: (postId: string) => void;
 
   // Lifecycle & auth actions
@@ -440,9 +484,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
       const usersByHandle = { ...state.usersByHandle };
       const usersById = { ...state.usersById };
-      const merged = addUserToMaps(usersByHandle, usersById, user) ?? user;
+      const normalized = setAuthoritativeSelfInMaps(usersByHandle, usersById, user);
       return {
-        currentUser: merged,
+        currentUser: normalized,
         usersByHandle,
         usersById,
       };
@@ -472,7 +516,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ fontSize });
   },
 
-  upsertUsers: (users) => {
+  upsertUsers: (users, authoritative = false) => {
     if (users.length === 0) return;
     set((state) => {
       const usersByHandle = { ...state.usersByHandle };
@@ -480,7 +524,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       let currentUser = state.currentUser;
 
       for (const user of users) {
-        const merged = addUserToMaps(usersByHandle, usersById, user);
+        const merged = addUserToMaps(usersByHandle, usersById, user, authoritative);
         if (merged && currentUser && merged.id === currentUser.id) {
           currentUser = merged;
         }
@@ -613,15 +657,15 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((state) => {
       const usersByHandle = { ...state.usersByHandle };
       const usersById = { ...state.usersById };
-      const mergedUser = currentUser
-        ? (addUserToMaps(usersByHandle, usersById, currentUser) ?? currentUser)
+      const normalizedUser = currentUser
+        ? setAuthoritativeSelfInMaps(usersByHandle, usersById, currentUser)
         : null;
 
       return {
         config,
         ...(nextTheme ? { theme: nextTheme } : {}),
         ...(nextAccent ? { accent: nextAccent } : {}),
-        currentUser: mergedUser,
+        currentUser: normalizedUser,
         authChecked: true,
         activeTags,
         usersByHandle,
@@ -673,9 +717,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((state) => {
       const usersByHandle = { ...state.usersByHandle };
       const usersById = { ...state.usersById };
-      const merged = addUserToMaps(usersByHandle, usersById, user) ?? user;
+      const normalized = setAuthoritativeSelfInMaps(usersByHandle, usersById, user);
       return {
-        currentUser: merged,
+        currentUser: normalized,
         authChecked: true,
         authModal: { ...state.authModal, open: false },
         usersByHandle,
@@ -710,9 +754,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((state) => {
       const usersByHandle = { ...state.usersByHandle };
       const usersById = { ...state.usersById };
-      const merged = addUserToMaps(usersByHandle, usersById, user) ?? user;
+      const normalized = setAuthoritativeSelfInMaps(usersByHandle, usersById, user);
       return {
-        currentUser: merged,
+        currentUser: normalized,
         authChecked: true,
         authModal: { ...state.authModal, open: false },
         usersByHandle,
@@ -747,9 +791,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((state) => {
       const usersByHandle = { ...state.usersByHandle };
       const usersById = { ...state.usersById };
-      const merged = addUserToMaps(usersByHandle, usersById, user) ?? user;
+      const normalized = setAuthoritativeSelfInMaps(usersByHandle, usersById, user);
       return {
-        currentUser: merged,
+        currentUser: normalized,
         authChecked: true,
         authModal: { ...state.authModal, open: false },
         usersByHandle,

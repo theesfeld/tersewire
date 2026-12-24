@@ -376,6 +376,20 @@ func (g *gateway) handleListBookmarks(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if g.svc.Power != nil && len(items) > 0 {
+		postIDs := make([]int64, len(items))
+		for i := range items {
+			postIDs[i] = items[i].ID
+		}
+		if folderMap, fErr := g.svc.Power.GetBookmarkFolderMap(r.Context(), viewer.ID, postIDs); fErr == nil {
+			for i := range items {
+				if folderID, ok := folderMap[items[i].ID]; ok {
+					items[i].BookmarkFolderID = folderID
+				}
+			}
+		}
+	}
+
 	page := model.CursorPage[model.Post]{
 		Items:   items,
 		HasMore: hasMore,

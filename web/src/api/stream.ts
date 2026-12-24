@@ -1,10 +1,11 @@
+import { withBasePath } from '../lib/basePath';
 import type { TimelineEvent } from '../types/api';
 
 export type StreamListener = (event: TimelineEvent) => void;
 export type StreamStatus = 'idle' | 'connecting' | 'open' | 'reconnecting';
 export type StatusListener = (status: StreamStatus) => void;
 
-const STREAM_URL = '/api/v1/stream';
+const STREAM_PATH = '/api/v1/stream';
 const INITIAL_RECONNECT_MS = 1000;
 const MAX_RECONNECT_MS = 15000;
 const NAMED_EVENTS = ['new_post', 'notification', 'post_deleted', 'dm_message'] as const;
@@ -104,7 +105,7 @@ export class TimelineStreamManager {
     this.closeSource();
     this.setStatus(this.status === 'reconnecting' ? 'reconnecting' : 'connecting');
 
-    const source = new EventSource(STREAM_URL, { withCredentials: true });
+    const source = new EventSource(withBasePath(STREAM_PATH), { withCredentials: true });
     this.source = source;
 
     source.onopen = () => {

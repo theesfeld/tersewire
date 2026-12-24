@@ -167,7 +167,7 @@ func (s *Service) RenderUserFeed(ctx context.Context, baseURL, instanceName, han
 		title,
 		fmt.Sprintf("%s/%s", base, url.PathEscape(canonicalHandle)),
 		desc,
-		fmt.Sprintf("%s/rss/u/%s.xml", base, url.PathEscape(canonicalHandle)),
+		fmt.Sprintf("%s/rss/users/%s.xml", base, url.PathEscape(canonicalHandle)),
 		posts,
 		false,
 	)
@@ -218,7 +218,7 @@ func (s *Service) RenderTagFeed(ctx context.Context, baseURL, instanceName, tag 
 		fmt.Sprintf("#%s — %s", cleanTag, inst),
 		fmt.Sprintf("%s/explore?q=%%23%s", base, url.QueryEscape(cleanTag)),
 		fmt.Sprintf("Latest public posts tagged #%s on %s", cleanTag, inst),
-		fmt.Sprintf("%s/rss/tag/%s.xml", base, url.PathEscape(cleanTag)),
+		fmt.Sprintf("%s/rss/tags/%s.xml", base, url.PathEscape(cleanTag)),
 		posts,
 		true,
 	)
@@ -295,7 +295,7 @@ func (s *Service) RenderListFeed(ctx context.Context, baseURL, instanceName stri
 		fmt.Sprintf("%s — %s", strings.TrimSpace(listName), inst),
 		fmt.Sprintf("%s/lists/%d", base, listID),
 		desc,
-		fmt.Sprintf("%s/rss/list/%d.xml", base, listID),
+		fmt.Sprintf("%s/rss/lists/%d.xml", base, listID),
 		posts,
 		true,
 	)

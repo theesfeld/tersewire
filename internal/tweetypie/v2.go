@@ -478,6 +478,7 @@ func (s *Service) GetEditHistory(ctx context.Context, postID int64, viewerID *in
 
 // checkAuthorVisibility verifies that viewerID is allowed to view content by authorID
 // (not blocked either way, and if authorID is protected, viewerID is the author or follows them).
+// Always fails closed on user-store, database, or graph errors.
 func (s *Service) checkAuthorVisibility(ctx context.Context, authorID int64, viewerID *int64) error {
 	if viewerID != nil && *viewerID == authorID {
 		return nil
@@ -496,11 +497,20 @@ func (s *Service) checkAuthorVisibility(ctx context.Context, authorID int64, vie
 	var isProtected bool
 	if s.users != nil {
 		u, err := s.users.GetByID(ctx, authorID)
-		if err == nil && u != nil {
-			isProtected = u.IsProtected
+		if err != nil {
+			return fmt.Errorf("lookup author visibility: %w", err)
 		}
+		if u == nil {
+			return model.ErrNotFound("Author not found")
+		}
+		isProtected = u.IsProtected
 	} else {
-		_ = s.db.QueryRow(ctx, `SELECT is_protected FROM users WHERE id = $1`, authorID).Scan(&isProtected)
+		if err := s.db.QueryRow(ctx, `SELECT is_protected FROM users WHERE id = $1`, authorID).Scan(&isProtected); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return model.ErrNotFound("Author not found")
+			}
+			return fmt.Errorf("lookup author protection: %w", err)
+		}
 	}
 
 	if !isProtected {
@@ -520,6 +530,26 @@ func (s *Service) checkAuthorVisibility(ctx context.Context, authorID int64, vie
 			if followingMap[authorID] {
 				return nil
 			}
+			return model.ErrForbidden("This account's posts are protected")
+		}
+	}
+
+	if s.db != nil {
+		var following bool
+		if err := s.db.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1
+				FROM flock_edges
+				WHERE source_id = $1
+				  AND edge_type = $2
+				  AND destination_id = $3
+				  AND state = $4
+			)
+		`, *viewerID, string(model.EdgeFollow), authorID, model.EdgeStateNormal).Scan(&following); err != nil {
+			return fmt.Errorf("check protected author follow db: %w", err)
+		}
+		if following {
+			return nil
 		}
 	}
 

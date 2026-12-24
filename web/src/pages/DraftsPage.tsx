@@ -90,14 +90,16 @@ export function DraftsPage() {
     }
   }, []);
 
+  const currentUserId = currentUser?.id ?? null;
+
   useEffect(() => {
     if (!authChecked) return;
-    if (!currentUser) {
+    if (!currentUserId) {
       setLoading(false);
       return;
     }
     void loadDrafts();
-  }, [authChecked, currentUser, loadDrafts]);
+  }, [authChecked, currentUserId, loadDrafts]);
 
   const unscheduledDrafts = useMemo(
     () => drafts.filter((d) => !d.scheduled_at),
@@ -233,13 +235,13 @@ export function DraftsPage() {
             }
           : undefined,
       });
-      upsertPosts([post]);
-      // Clean up the draft row now that the post is live
+      // Clean up the draft row before upserting the post so no concurrent reload can re-insert it
       try {
         await api.deleteDraft(draft.id);
       } catch {
         // Post is already published even if draft cleanup fails transiently
       }
+      upsertPosts([post]);
       setDrafts((prev) => prev.filter((d) => d.id !== draft.id));
       if (editingId === draft.id) cancelEditing();
       addToast('Published post');

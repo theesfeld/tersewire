@@ -8,7 +8,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tersewire}
       POSTGRES_DB: ${POSTGRES_DB:-tersewire}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     command:
       - "postgres"
       - "-c"
@@ -43,7 +43,7 @@ services:
     container_name: tersewire-redis
     restart: unless-stopped
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     command:
       - "redis-server"
       - "--appendonly"

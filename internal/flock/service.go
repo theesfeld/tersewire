@@ -106,23 +106,25 @@ func lockUserPair(ctx context.Context, tx pgx.Tx, userA, userB int64) error {
 	return nil
 }
 
-// Follow creates or reactivates a FOLLOW edge from sourceID to targetID.
-// Rejects self-follows and bidirectional blocks, atomically updates user counters,
-// and invalidates Redis graph/user caches. Returns created=true only when the edge
-// transitioned from absent/removed to active.
-func (s *Service) Follow(ctx context.Context, sourceID, targetID int64) (bool, error) {
-	if sourceID == targetID {
-		return false, model.ErrValidation("Cannot follow yourself")
-	}
-
-	tx, err := s.db.Begin(ctx)
+// followLockedTx performs the transactional follow edge upsert and counter maintenance
+// after lockUserPair has already locked both users. It verifies targetID exists and is not
+// suspended, rejects bidirectional blocks, upserts the FOLLOW edge, updates counters,
+// and clears any stale pending follow_requests row.
+func (s *Service) followLockedTx(ctx context.Context, tx pgx.Tx, sourceID, targetID int64) (bool, error) {
+	var targetSuspendedAt *time.Time
+	err := tx.QueryRow(ctx, `
+		SELECT suspended_at
+		FROM users
+		WHERE id = $1
+	`, targetID).Scan(&targetSuspendedAt)
 	if err != nil {
-		return false, fmt.Errorf("begin follow tx: %w", err)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, model.ErrNotFound("User not found")
+		}
+		return false, fmt.Errorf("lookup target user before follow: %w", err)
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	if err := lockUserPair(ctx, tx, sourceID, targetID); err != nil {
-		return false, err
+	if targetSuspendedAt != nil {
+		return false, model.ErrNotFound("User not found")
 	}
 
 	var blocked bool
@@ -176,6 +178,55 @@ func (s *Service) Follow(ctx context.Context, sourceID, targetID int64) (bool, e
 		DELETE FROM follow_requests WHERE requester_id = $1 AND target_id = $2
 	`, sourceID, targetID); err != nil {
 		return false, fmt.Errorf("clear pending follow request on follow: %w", err)
+	}
+
+	return created, nil
+}
+
+// Follow creates or reactivates a FOLLOW edge from sourceID to targetID.
+// Rejects self-follows, protected targets, suspended targets, and bidirectional blocks,
+// atomically updates user counters, and invalidates Redis graph/user caches. Returns
+// created=true only when the edge transitioned from absent/removed to active.
+func (s *Service) Follow(ctx context.Context, sourceID, targetID int64) (bool, error) {
+	if sourceID == targetID {
+		return false, model.ErrValidation("Cannot follow yourself")
+	}
+
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return false, fmt.Errorf("begin follow tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := lockUserPair(ctx, tx, sourceID, targetID); err != nil {
+		return false, err
+	}
+
+	var (
+		targetProtected   bool
+		targetSuspendedAt *time.Time
+	)
+	err = tx.QueryRow(ctx, `
+		SELECT is_protected, suspended_at
+		FROM users
+		WHERE id = $1
+	`, targetID).Scan(&targetProtected, &targetSuspendedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, model.ErrNotFound("User not found")
+		}
+		return false, fmt.Errorf("check target user protection before follow: %w", err)
+	}
+	if targetSuspendedAt != nil {
+		return false, model.ErrNotFound("User not found")
+	}
+	if targetProtected && sourceID != targetID {
+		return false, model.ErrForbidden("This account is protected; submit a follow request")
+	}
+
+	created, err := s.followLockedTx(ctx, tx, sourceID, targetID)
+	if err != nil {
+		return false, err
 	}
 
 	if err := tx.Commit(ctx); err != nil {

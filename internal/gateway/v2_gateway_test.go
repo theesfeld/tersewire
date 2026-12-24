@@ -746,8 +746,15 @@ func TestV2TOTP2FAFlow(t *testing.T) {
 		t.Fatalf("expected verified user & token, got %+v", authOut)
 	}
 
-	// 6. Disable 2FA -> 204, next login returns token directly.
-	code2, _ := totp.GenerateCode(setupRes.Secret, time.Now().UTC())
+	// 6. Replaying the confirmation TOTP step is rejected; advancing to the next step (+30s) disables 2FA -> 204.
+	replayResp, _ := env.doReq(http.MethodPost, "/api/v1/auth/2fa/disable", authOut.Token, map[string]any{
+		"password": "Password123!",
+		"code":     code,
+	}, nil)
+	if replayResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when replaying already-used TOTP step on 2fa disable, got %d", replayResp.StatusCode)
+	}
+	code2, _ := totp.GenerateCode(setupRes.Secret, time.Now().UTC().Add(30*time.Second))
 	resp, raw = env.doReq(http.MethodPost, "/api/v1/auth/2fa/disable", authOut.Token, map[string]any{
 		"password": "Password123!",
 		"code":     code2,

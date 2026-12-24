@@ -374,6 +374,12 @@ func (s *Service) CreatePost(ctx context.Context, authorID int64, req CreatePost
 				return nil, model.ErrBlocked("Cannot reply to this post due to a block")
 			}
 		}
+		if pAuthorID != authorID {
+			viewerID := authorID
+			if err := s.checkAuthorVisibility(ctx, pAuthorID, &viewerID); err != nil {
+				return nil, err
+			}
+		}
 		inReplyToPostID = &pid
 		inReplyToUserID = &pAuthorID
 		parentAuthorID = pAuthorID
@@ -397,6 +403,12 @@ func (s *Service) CreatePost(ctx context.Context, authorID int64, req CreatePost
 			return nil, fmt.Errorf("lookup quoted post: %w", err)
 		}
 		if qRepostOf != nil {
+			if qAuthorID != authorID {
+				viewerID := authorID
+				if err := s.checkAuthorVisibility(ctx, qAuthorID, &viewerID); err != nil {
+					return nil, err
+				}
+			}
 			qid = *qRepostOf
 			err = tx.QueryRow(ctx, `
 				SELECT author_id
@@ -417,6 +429,12 @@ func (s *Service) CreatePost(ctx context.Context, authorID int64, req CreatePost
 			}
 			if blocked {
 				return nil, model.ErrBlocked("Cannot quote this post due to a block")
+			}
+		}
+		if qAuthorID != authorID {
+			viewerID := authorID
+			if err := s.checkAuthorVisibility(ctx, qAuthorID, &viewerID); err != nil {
+				return nil, err
 			}
 		}
 		quoteOfID = &qid
@@ -615,6 +633,23 @@ func (s *Service) Repost(ctx context.Context, userID, targetPostID int64) (*mode
 		}
 		if blocked {
 			return nil, model.ErrBlocked("Cannot repost this post due to a block")
+		}
+	}
+
+	if targetAuthorID != userID {
+		var targetProtected bool
+		if err := tx.QueryRow(ctx, `
+			SELECT is_protected
+			FROM users
+			WHERE id = $1
+		`, targetAuthorID).Scan(&targetProtected); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, model.ErrNotFound("Author not found")
+			}
+			return nil, fmt.Errorf("check repost target protection: %w", err)
+		}
+		if targetProtected {
+			return nil, model.ErrForbidden("Cannot repost posts from a protected account")
 		}
 	}
 
