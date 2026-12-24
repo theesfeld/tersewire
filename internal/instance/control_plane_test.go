@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -911,6 +912,414 @@ func TestSuspendAndRestoreUserEvictTimelineAndExploreCaches(t *testing.T) {
 	for _, k := range []string{"user:451", "timeline:global:warm", "timeline:user:warm:451", "explore:active_tags"} {
 		if exists := iso.rdb.Exists(ctx, k).Val(); exists != 0 {
 			t.Fatalf("expected Redis key %s deleted on RestoreUser", k)
+		}
+	}
+}
+
+func TestCreateReportEnforcesPrivatePostVisibility(t *testing.T) {
+	iso := setupIsolatedDB(t)
+	ctx := context.Background()
+
+	// Seed users:
+	// - 600: protected author (is_protected=true)
+	// - 601: unapproved outsider
+	// - 602: approved follower of 600
+	// - 603: public author who blocks 604
+	// - 604: blocked user
+	// - 605: user who blocks 603 (reverse block)
+	// - 606: suspended author
+	_, err := iso.pool.Exec(ctx, `
+		INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role, is_protected, suspended_at)
+		VALUES
+			(600, 'prot600', 'prot600', 'prot600@local.test', 'h', 'Protected', 'user', TRUE,  NULL),
+			(601, 'out601',  'out601',  'out601@local.test',  'h', 'Outsider',  'user', FALSE, NULL),
+			(602, 'foll602', 'foll602', 'foll602@local.test', 'h', 'Follower',  'user', FALSE, NULL),
+			(603, 'pub603',  'pub603',  'pub603@local.test',  'h', 'Public',    'user', FALSE, NULL),
+			(604, 'blk604',  'blk604',  'blk604@local.test',  'h', 'Blocked',   'user', FALSE, NULL),
+			(605, 'rblk605', 'rblk605', 'rblk605@local.test', 'h', 'RevBlock',  'user', FALSE, NULL),
+			(606, 'susp606', 'susp606', 'susp606@local.test', 'h', 'Suspended', 'user', FALSE, NOW())
+	`)
+	if err != nil {
+		t.Fatalf("seed users: %v", err)
+	}
+
+	const (
+		protPostID int64 = 800001
+		pubPostID  int64 = 800002
+		suspPostID int64 = 800003
+	)
+	_, err = iso.pool.Exec(ctx, `
+		INSERT INTO posts (id, author_id, body, conversation_id)
+		VALUES
+			($1, 600, 'TOP_SECRET_PROTECTED_BODY', $1),
+			($2, 603, 'PUBLIC_AUTHOR_BODY',        $2),
+			($3, 606, 'SUSPENDED_AUTHOR_BODY',     $3)
+	`, protPostID, pubPostID, suspPostID)
+	if err != nil {
+		t.Fatalf("seed posts: %v", err)
+	}
+
+	// Graph edges:
+	// - 602 actively follows 600 (state=1)
+	// - 601 has a removed follow edge to 600 (state=0) — must still be denied!
+	// - 603 blocks 604 (state=1)
+	// - 605 blocks 603 (state=1)
+	// - 602 actively follows suspended user 606 (state=1) — suspended must still be denied!
+	_, err = iso.pool.Exec(ctx, `
+		INSERT INTO flock_edges (source_id, destination_id, edge_type, state, position)
+		VALUES
+			(602, 600, 'FOLLOW', 1, 1),
+			(601, 600, 'FOLLOW', 0, 2),
+			(603, 604, 'BLOCK',  1, 3),
+			(605, 603, 'BLOCK',  1, 4),
+			(602, 606, 'FOLLOW', 1, 5)
+	`)
+	if err != nil {
+		t.Fatalf("seed flock_edges: %v", err)
+	}
+
+	svc, err := New(ctx, iso.pool, t.TempDir(), "", "external", "external", "", 256, false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// 1. Unapproved outsider (even with state=0 follow) CANNOT report protected post or read its target_post_body.
+	protPID := protPostID
+	if rep, err := svc.CreateReport(ctx, 601, model.CreateReportRequest{
+		TargetPostID: &protPID,
+		Reason:       "other",
+		Details:      "probe protected post",
+	}); !isAppErr(err, http.StatusNotFound, model.ErrCodeNotFound) || rep != nil {
+		t.Fatalf("expected 404 NOT_FOUND for unapproved outsider on protected post, got rep=%+v err=%v", rep, err)
+	}
+	// Also verify mismatched target_user_handle still yields uniform 404 (no author-existence oracle).
+	if rep, err := svc.CreateReport(ctx, 601, model.CreateReportRequest{
+		TargetPostID:     &protPID,
+		TargetUserHandle: "pub603",
+		Reason:           "other",
+	}); !isAppErr(err, http.StatusNotFound, model.ErrCodeNotFound) || rep != nil {
+		t.Fatalf("expected uniform 404 NOT_FOUND on protected post with wrong handle, got rep=%+v err=%v", rep, err)
+	}
+
+	// 2. Approved follower CAN report protected post and receives the hydrated report.
+	rep, err := svc.CreateReport(ctx, 602, model.CreateReportRequest{
+		TargetPostID: &protPID,
+		Reason:       "harassment",
+		Details:      "approved follower report",
+	})
+	if err != nil {
+		t.Fatalf("approved follower CreateReport failed: %v", err)
+	}
+	if rep.TargetPostBody != "TOP_SECRET_PROTECTED_BODY" {
+		t.Fatalf("expected approved follower report body hydrated, got %q", rep.TargetPostBody)
+	}
+
+	// 3. Protected author CAN report their own post.
+	if _, err := svc.CreateReport(ctx, 600, model.CreateReportRequest{
+		TargetPostID: &protPID,
+		Reason:       "other",
+	}); err != nil {
+		t.Fatalf("author self-report failed: %v", err)
+	}
+
+	// 4. Bidirectional BLOCK: neither author-blocks-reporter (603->604) nor reporter-blocks-author (605->603) can report.
+	pubPID := pubPostID
+	for _, blockedReporter := range []int64{604, 605} {
+		if r, err := svc.CreateReport(ctx, blockedReporter, model.CreateReportRequest{
+			TargetPostID: &pubPID,
+			Reason:       "spam",
+		}); !isAppErr(err, http.StatusNotFound, model.ErrCodeNotFound) || r != nil {
+			t.Fatalf("expected 404 NOT_FOUND for blocked reporter %d, got rep=%+v err=%v", blockedReporter, r, err)
+		}
+	}
+
+	// 5. Suspended author's post CANNOT be reported, even by a follower.
+	suspPID := suspPostID
+	if r, err := svc.CreateReport(ctx, 602, model.CreateReportRequest{
+		TargetPostID: &suspPID,
+		Reason:       "spam",
+	}); !isAppErr(err, http.StatusNotFound, model.ErrCodeNotFound) || r != nil {
+		t.Fatalf("expected 404 NOT_FOUND for suspended author post, got rep=%+v err=%v", r, err)
+	}
+}
+
+func TestDeleteUserAccountConcurrentEPQAndLockOrdering(t *testing.T) {
+	iso := setupIsolatedDB(t)
+	ctx := context.Background()
+
+	svc, err := New(ctx, iso.pool, t.TempDir(), "", "external", "external", "", 256, false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	svc.SetRedis(iso.rdb)
+
+	// Superadmin (id=700).
+	if _, err := iso.pool.Exec(ctx, `
+		INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role)
+		VALUES (700, 'sa700', 'sa700', 'sa700@local.test', 'h', 'SA', 'superadmin')
+	`); err != nil {
+		t.Fatalf("seed superadmin: %v", err)
+	}
+
+	// Run multiple rounds racing DeleteUserAccount against concurrent Flock Unfollow
+	// (with followerID < targetID, which previously AB-BA deadlocked on users locks)
+	// AND concurrent Unlike, Unbookmark, and bare-repost Unrepost (which previously
+	// double-decremented surviving counters under Read Committed EPQ).
+	const rounds = 10
+	for round := 0; round < rounds; round++ {
+		base := int64(710 + round*10)
+		// Deliberately place followerID & followeeID & reposterID < doomedID to stress AB-BA user lock order!
+		followeeID := base + 1
+		followerID := base + 2
+		reposterID := base + 3
+		doomedID := base + 5
+
+		survPostID := int64(900000 + round*100 + 1)
+		doomedPostID := int64(900000 + round*100 + 2)
+		cascRepostID := int64(900000 + round*100 + 3)
+
+		hFe := "u_fe_" + strconv.Itoa(round)
+		hFl := "u_fl_" + strconv.Itoa(round)
+		hRp := "u_rp_" + strconv.Itoa(round)
+		hDm := "u_dm_" + strconv.Itoa(round)
+
+		_, err := iso.pool.Exec(ctx, `
+			INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role, follower_count, following_count, post_count)
+			VALUES
+				($1, $5, $5, $9,  'h', 'Followee', 'user', 2, 0, 1),
+				($2, $6, $6, $10, 'h', 'Follower', 'user', 0, 2, 0),
+				($3, $7, $7, $11, 'h', 'Reposter', 'user', 0, 0, 3),
+				($4, $8, $8, $12, 'h', 'Doomed',   'user', 1, 1, 1)
+		`,
+			followeeID, followerID, reposterID, doomedID,
+			hFe, hFl, hRp, hDm,
+			hFe+"@local.test", hFl+"@local.test", hRp+"@local.test", hDm+"@local.test",
+		)
+		if err != nil {
+			t.Fatalf("round %d seed users: %v", round, err)
+		}
+
+		_, err = iso.pool.Exec(ctx, `
+			INSERT INTO flock_edges (source_id, destination_id, edge_type, state, position)
+			VALUES
+				($1, $2, 'FOLLOW', 1, 1),
+				($2, $3, 'FOLLOW', 1, 2)
+		`, followerID, doomedID, followeeID)
+		if err != nil {
+			t.Fatalf("round %d seed flock_edges: %v", round, err)
+		}
+
+		// Surviving post starts with like_count=2, bookmark_count=2 (1 from doomedID + 1 from someone else).
+		_, err = iso.pool.Exec(ctx, `
+			INSERT INTO posts (id, author_id, body, conversation_id, like_count, bookmark_count)
+			VALUES ($1, $2, 'surviving post', $1, 2, 2)
+		`, survPostID, followeeID)
+		if err != nil {
+			t.Fatalf("round %d seed surviving post: %v", round, err)
+		}
+		_, err = iso.pool.Exec(ctx, `
+			INSERT INTO posts (id, author_id, body, conversation_id)
+			VALUES ($1, $2, 'doomed post', $1)
+		`, doomedPostID, doomedID)
+		if err != nil {
+			t.Fatalf("round %d seed doomed post: %v", round, err)
+		}
+		_, err = iso.pool.Exec(ctx, `
+			INSERT INTO posts (id, author_id, body, conversation_id, repost_of_id)
+			VALUES ($1, $2, '', $1, $3)
+		`, cascRepostID, reposterID, doomedPostID)
+		if err != nil {
+			t.Fatalf("round %d seed cascaded repost: %v", round, err)
+		}
+		if _, err := iso.pool.Exec(ctx, `INSERT INTO likes (user_id, post_id) VALUES ($1, $2)`, doomedID, survPostID); err != nil {
+			t.Fatalf("round %d seed like: %v", round, err)
+		}
+		if _, err := iso.pool.Exec(ctx, `INSERT INTO bookmarks (user_id, post_id) VALUES ($1, $2)`, doomedID, survPostID); err != nil {
+			t.Fatalf("round %d seed bookmark: %v", round, err)
+		}
+
+		startCh := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan error, 5)
+
+		// Goroutine 1: DeleteUserAccount
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if delErr := svc.DeleteUserAccount(ctx, 700, doomedID); delErr != nil {
+				errCh <- delErr
+			}
+		}()
+
+		// Goroutine 2: Concurrent Flock.Unfollow(followerID, doomedID) locking users in id ASC order
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			tx, txErr := iso.pool.Begin(ctx)
+			if txErr != nil {
+				errCh <- txErr
+				return
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			rows, qErr := tx.Query(ctx, `SELECT id FROM users WHERE id = ANY($1::bigint[]) ORDER BY id ASC FOR UPDATE`, []int64{followerID, doomedID})
+			if qErr != nil {
+				errCh <- qErr
+				return
+			}
+			locked := 0
+			for rows.Next() {
+				var id int64
+				_ = rows.Scan(&id)
+				locked++
+			}
+			rows.Close()
+			if locked < 2 {
+				return // doomedID already deleted cleanly
+			}
+			tag, uErr := tx.Exec(ctx, `
+				UPDATE flock_edges SET state = 0, updated_at = NOW()
+				WHERE source_id = $1 AND edge_type = 'FOLLOW' AND destination_id = $2 AND state = 1
+			`, followerID, doomedID)
+			if uErr != nil {
+				errCh <- uErr
+				return
+			}
+			if tag.RowsAffected() > 0 {
+				if _, uErr := tx.Exec(ctx, `UPDATE users SET following_count = GREATEST(following_count - 1, 0) WHERE id = $1`, followerID); uErr != nil {
+					errCh <- uErr
+					return
+				}
+				if _, uErr := tx.Exec(ctx, `UPDATE users SET follower_count = GREATEST(follower_count - 1, 0) WHERE id = $1`, doomedID); uErr != nil {
+					errCh <- uErr
+					return
+				}
+			}
+			if cErr := tx.Commit(ctx); cErr != nil {
+				errCh <- cErr
+			}
+		}()
+
+		// Goroutine 3: Concurrent Unlike(doomedID, survPostID)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			tx, txErr := iso.pool.Begin(ctx)
+			if txErr != nil {
+				errCh <- txErr
+				return
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			tag, dErr := tx.Exec(ctx, `DELETE FROM likes WHERE user_id = $1 AND post_id = $2`, doomedID, survPostID)
+			if dErr != nil {
+				errCh <- dErr
+				return
+			}
+			if tag.RowsAffected() > 0 {
+				if _, uErr := tx.Exec(ctx, `UPDATE posts SET like_count = GREATEST(like_count - 1, 0) WHERE id = $1`, survPostID); uErr != nil {
+					errCh <- uErr
+					return
+				}
+			}
+			if cErr := tx.Commit(ctx); cErr != nil {
+				errCh <- cErr
+			}
+		}()
+
+		// Goroutine 4: Concurrent Unbookmark(doomedID, survPostID)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			tx, txErr := iso.pool.Begin(ctx)
+			if txErr != nil {
+				errCh <- txErr
+				return
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			tag, dErr := tx.Exec(ctx, `DELETE FROM bookmarks WHERE user_id = $1 AND post_id = $2`, doomedID, survPostID)
+			if dErr != nil {
+				errCh <- dErr
+				return
+			}
+			if tag.RowsAffected() > 0 {
+				if _, uErr := tx.Exec(ctx, `UPDATE posts SET bookmark_count = GREATEST(bookmark_count - 1, 0) WHERE id = $1`, survPostID); uErr != nil {
+					errCh <- uErr
+					return
+				}
+			}
+			if cErr := tx.Commit(ctx); cErr != nil {
+				errCh <- cErr
+			}
+		}()
+
+		// Goroutine 5: Concurrent Unrepost(reposterID, cascRepostID) locking posts -> users
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			tx, txErr := iso.pool.Begin(ctx)
+			if txErr != nil {
+				errCh <- txErr
+				return
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			tag, uErr := tx.Exec(ctx, `UPDATE posts SET deleted_at = NOW() WHERE id = $1 AND deleted_at IS NULL`, cascRepostID)
+			if uErr != nil {
+				errCh <- uErr
+				return
+			}
+			if tag.RowsAffected() > 0 {
+				if _, uErr := tx.Exec(ctx, `UPDATE users SET post_count = GREATEST(post_count - 1, 0) WHERE id = $1`, reposterID); uErr != nil {
+					errCh <- uErr
+					return
+				}
+			}
+			if cErr := tx.Commit(ctx); cErr != nil {
+				errCh <- cErr
+			}
+		}()
+
+		close(startCh)
+		wg.Wait()
+		close(errCh)
+
+		for gErr := range errCh {
+			t.Fatalf("round %d unexpected concurrent error (deadlock or failure): %v", round, gErr)
+		}
+
+		// Verify EVERY surviving counter was decremented EXACTLY ONCE (never double-decremented!).
+		var follFollowing, followeeFollowers, reposterPosts int
+		if err := iso.pool.QueryRow(ctx, `SELECT following_count FROM users WHERE id = $1`, followerID).Scan(&follFollowing); err != nil {
+			t.Fatalf("round %d query follower: %v", round, err)
+		}
+		if err := iso.pool.QueryRow(ctx, `SELECT follower_count FROM users WHERE id = $1`, followeeID).Scan(&followeeFollowers); err != nil {
+			t.Fatalf("round %d query followee: %v", round, err)
+		}
+		if err := iso.pool.QueryRow(ctx, `SELECT post_count FROM users WHERE id = $1`, reposterID).Scan(&reposterPosts); err != nil {
+			t.Fatalf("round %d query reposter: %v", round, err)
+		}
+		var likeCnt, bmCnt int
+		if err := iso.pool.QueryRow(ctx, `SELECT like_count, bookmark_count FROM posts WHERE id = $1`, survPostID).Scan(&likeCnt, &bmCnt); err != nil {
+			t.Fatalf("round %d query surviving post: %v", round, err)
+		}
+
+		if follFollowing != 1 {
+			t.Fatalf("round %d follower following_count = %d, want 1 (EPQ double-decrement!)", round, follFollowing)
+		}
+		if followeeFollowers != 1 {
+			t.Fatalf("round %d followee follower_count = %d, want 1", round, followeeFollowers)
+		}
+		if reposterPosts != 2 {
+			t.Fatalf("round %d reposter post_count = %d, want 2 (EPQ double-decrement!)", round, reposterPosts)
+		}
+		if likeCnt != 1 {
+			t.Fatalf("round %d surviving post like_count = %d, want 1 (EPQ double-decrement!)", round, likeCnt)
+		}
+		if bmCnt != 1 {
+			t.Fatalf("round %d surviving post bookmark_count = %d, want 1 (EPQ double-decrement!)", round, bmCnt)
 		}
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -365,18 +366,16 @@ func (s *Service) CreatePost(ctx context.Context, authorID int64, req CreatePost
 			}
 			return nil, fmt.Errorf("lookup parent post: %w", err)
 		}
-		if s.graph != nil && pAuthorID != authorID {
-			blocked, err := s.graph.IsBlockedEitherWay(ctx, authorID, pAuthorID)
+		if pAuthorID != authorID {
+			blocked, err := s.isBlockedEitherWayTx(ctx, tx, authorID, pAuthorID)
 			if err != nil {
 				return nil, fmt.Errorf("check reply block: %w", err)
 			}
 			if blocked {
 				return nil, model.ErrBlocked("Cannot reply to this post due to a block")
 			}
-		}
-		if pAuthorID != authorID {
 			viewerID := authorID
-			if err := s.checkAuthorVisibility(ctx, pAuthorID, &viewerID); err != nil {
+			if err := s.checkAuthorVisibilityTx(ctx, tx, pAuthorID, &viewerID); err != nil {
 				return nil, err
 			}
 		}
@@ -405,7 +404,7 @@ func (s *Service) CreatePost(ctx context.Context, authorID int64, req CreatePost
 		if qRepostOf != nil {
 			if qAuthorID != authorID {
 				viewerID := authorID
-				if err := s.checkAuthorVisibility(ctx, qAuthorID, &viewerID); err != nil {
+				if err := s.checkAuthorVisibilityTx(ctx, tx, qAuthorID, &viewerID); err != nil {
 					return nil, err
 				}
 			}
@@ -422,18 +421,16 @@ func (s *Service) CreatePost(ctx context.Context, authorID int64, req CreatePost
 				return nil, fmt.Errorf("lookup underlying quoted post: %w", err)
 			}
 		}
-		if s.graph != nil && qAuthorID != authorID {
-			blocked, err := s.graph.IsBlockedEitherWay(ctx, authorID, qAuthorID)
+		if qAuthorID != authorID {
+			blocked, err := s.isBlockedEitherWayTx(ctx, tx, authorID, qAuthorID)
 			if err != nil {
 				return nil, fmt.Errorf("check quote block: %w", err)
 			}
 			if blocked {
 				return nil, model.ErrBlocked("Cannot quote this post due to a block")
 			}
-		}
-		if qAuthorID != authorID {
 			viewerID := authorID
-			if err := s.checkAuthorVisibility(ctx, qAuthorID, &viewerID); err != nil {
+			if err := s.checkAuthorVisibilityTx(ctx, tx, qAuthorID, &viewerID); err != nil {
 				return nil, err
 			}
 		}
@@ -454,16 +451,55 @@ func (s *Service) CreatePost(ctx context.Context, authorID int64, req CreatePost
 		return nil, fmt.Errorf("insert post: %w", err)
 	}
 
-	if inReplyToPostID != nil {
+	// Update referenced parent/quoted posts in strict global posts.id ASC lock order
+	// (and strictly before updating users.post_count below).
+	if inReplyToPostID != nil && quoteOfID != nil {
+		replyID := *inReplyToPostID
+		quoteID := *quoteOfID
+		if replyID == quoteID {
+			if _, err := tx.Exec(ctx, `
+				UPDATE posts
+				SET reply_count = reply_count + 1,
+				    quote_count = quote_count + 1
+				WHERE id = $1 AND deleted_at IS NULL
+			`, replyID); err != nil {
+				return nil, fmt.Errorf("increment parent reply_count and quote_count: %w", err)
+			}
+		} else if replyID < quoteID {
+			if _, err := tx.Exec(ctx, `
+				UPDATE posts SET reply_count = reply_count + 1
+				WHERE id = $1 AND deleted_at IS NULL
+			`, replyID); err != nil {
+				return nil, fmt.Errorf("increment parent reply_count: %w", err)
+			}
+			if _, err := tx.Exec(ctx, `
+				UPDATE posts SET quote_count = quote_count + 1
+				WHERE id = $1 AND deleted_at IS NULL
+			`, quoteID); err != nil {
+				return nil, fmt.Errorf("increment quoted quote_count: %w", err)
+			}
+		} else {
+			if _, err := tx.Exec(ctx, `
+				UPDATE posts SET quote_count = quote_count + 1
+				WHERE id = $1 AND deleted_at IS NULL
+			`, quoteID); err != nil {
+				return nil, fmt.Errorf("increment quoted quote_count: %w", err)
+			}
+			if _, err := tx.Exec(ctx, `
+				UPDATE posts SET reply_count = reply_count + 1
+				WHERE id = $1 AND deleted_at IS NULL
+			`, replyID); err != nil {
+				return nil, fmt.Errorf("increment parent reply_count: %w", err)
+			}
+		}
+	} else if inReplyToPostID != nil {
 		if _, err := tx.Exec(ctx, `
 			UPDATE posts SET reply_count = reply_count + 1
 			WHERE id = $1 AND deleted_at IS NULL
 		`, *inReplyToPostID); err != nil {
 			return nil, fmt.Errorf("increment parent reply_count: %w", err)
 		}
-	}
-
-	if quoteOfID != nil {
+	} else if quoteOfID != nil {
 		if _, err := tx.Exec(ctx, `
 			UPDATE posts SET quote_count = quote_count + 1
 			WHERE id = $1 AND deleted_at IS NULL
@@ -614,35 +650,42 @@ func (s *Service) Repost(ctx context.Context, userID, targetPostID int64) (*mode
 	if targetRepostOf != nil {
 		if targetAuthorID != userID {
 			viewerID := userID
-			if err := s.checkAuthorVisibility(ctx, targetAuthorID, &viewerID); err != nil {
+			if err := s.checkAuthorVisibilityTx(ctx, tx, targetAuthorID, &viewerID); err != nil {
 				return nil, err
 			}
 		}
 		resolvedTargetID = *targetRepostOf
-		err = tx.QueryRow(ctx, `
-			SELECT author_id
-			FROM posts
-			WHERE id = $1 AND deleted_at IS NULL
-		`, resolvedTargetID).Scan(&targetAuthorID)
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return nil, model.ErrNotFound("Original post not found")
-			}
-			return nil, fmt.Errorf("lookup underlying repost target: %w", err)
-		}
 	}
 
-	if s.graph != nil && targetAuthorID != userID {
-		blocked, err := s.graph.IsBlockedEitherWay(ctx, userID, targetAuthorID)
+	// Lock the resolved target post row so concurrent DeletePost cannot commit soft-deletion
+	// and orphan a newly inserted bare repost. FOR NO KEY UPDATE serializes cleanly against
+	// both DeletePost (FOR UPDATE) and concurrent Reposts of the same target post (avoiding
+	// FOR SHARE -> UPDATE lock-upgrade deadlocks).
+	err = tx.QueryRow(ctx, `
+		SELECT author_id
+		FROM posts
+		WHERE id = $1 AND deleted_at IS NULL
+		FOR NO KEY UPDATE
+	`, resolvedTargetID).Scan(&targetAuthorID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			if targetRepostOf != nil {
+				return nil, model.ErrNotFound("Original post not found")
+			}
+			return nil, model.ErrNotFound("Post not found")
+		}
+		return nil, fmt.Errorf("lock resolved repost target: %w", err)
+	}
+
+	if targetAuthorID != userID {
+		blocked, err := s.isBlockedEitherWayTx(ctx, tx, userID, targetAuthorID)
 		if err != nil {
 			return nil, fmt.Errorf("check repost block: %w", err)
 		}
 		if blocked {
 			return nil, model.ErrBlocked("Cannot repost this post due to a block")
 		}
-	}
 
-	if targetAuthorID != userID {
 		var targetProtected bool
 		var targetSuspendedAt *time.Time
 		if err := tx.QueryRow(ctx, `
@@ -769,11 +812,27 @@ func (s *Service) Unrepost(ctx context.Context, userID, targetPostID int64) erro
 	err = tx.QueryRow(ctx, `
 		SELECT repost_of_id FROM posts WHERE id = $1
 	`, targetPostID).Scan(&targetRepostOf)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
 		return fmt.Errorf("resolve unrepost target: %w", err)
 	}
 	if targetRepostOf != nil {
 		resolvedTargetID = *targetRepostOf
+	}
+
+	// Lock the target post first (targetID < repostID) to preserve global posts id ASC lock order
+	// against concurrent DeletePost(targetID) which locks targetID then cascades to bare reposts.
+	var lockedTargetID int64
+	err = tx.QueryRow(ctx, `
+		SELECT id FROM posts WHERE id = $1 FOR NO KEY UPDATE
+	`, resolvedTargetID).Scan(&lockedTargetID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return fmt.Errorf("lock unrepost target: %w", err)
 	}
 
 	var repostID int64
@@ -844,6 +903,8 @@ func (s *Service) deletePostInternal(ctx context.Context, userID, postID int64, 
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Read immutable parent/target pointers first so we can lock all affected post rows
+	// in strict global posts.id ASC order before performing any updates.
 	var (
 		authorID        int64
 		inReplyToPostID *int64
@@ -851,12 +912,10 @@ func (s *Service) deletePostInternal(ctx context.Context, userID, postID int64, 
 		quoteOfID       *int64
 		conversationID  int64
 	)
-
 	err = tx.QueryRow(ctx, `
 		SELECT author_id, in_reply_to_post_id, repost_of_id, quote_of_id, conversation_id
 		FROM posts
 		WHERE id = $1 AND deleted_at IS NULL
-		FOR UPDATE
 	`, postID).Scan(&authorID, &inReplyToPostID, &repostOfID, &quoteOfID, &conversationID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -869,39 +928,161 @@ func (s *Service) deletePostInternal(ctx context.Context, userID, postID int64, 
 		return model.ErrForbidden("You can only delete your own posts")
 	}
 
+	// Lock parent/target rows and postID in strict global posts.id ASC order.
+	lockPostSet := map[int64]struct{}{postID: {}}
+	if inReplyToPostID != nil && *inReplyToPostID > 0 {
+		lockPostSet[*inReplyToPostID] = struct{}{}
+	}
+	if repostOfID != nil && *repostOfID > 0 {
+		lockPostSet[*repostOfID] = struct{}{}
+	}
+	if quoteOfID != nil && *quoteOfID > 0 {
+		lockPostSet[*quoteOfID] = struct{}{}
+	}
+	lockPostIDs := make([]int64, 0, len(lockPostSet))
+	for pid := range lockPostSet {
+		lockPostIDs = append(lockPostIDs, pid)
+	}
+	slices.Sort(lockPostIDs)
+
+	lockRows, err := tx.Query(ctx, `
+		SELECT id, deleted_at IS NULL AS is_live
+		FROM posts
+		WHERE id = ANY($1::bigint[])
+		ORDER BY id ASC
+		FOR UPDATE
+	`, lockPostIDs)
+	if err != nil {
+		return fmt.Errorf("lock posts for delete: %w", err)
+	}
+	targetLive := false
+	for lockRows.Next() {
+		var (
+			id     int64
+			isLive bool
+		)
+		if scanErr := lockRows.Scan(&id, &isLive); scanErr != nil {
+			lockRows.Close()
+			return fmt.Errorf("scan locked post for delete: %w", scanErr)
+		}
+		if id == postID && isLive {
+			targetLive = true
+		}
+	}
+	if err := lockRows.Err(); err != nil {
+		lockRows.Close()
+		return fmt.Errorf("iterate locked posts for delete: %w", err)
+	}
+	lockRows.Close()
+
+	if !targetLive {
+		return model.ErrNotFound("Post not found")
+	}
+
 	if _, err := tx.Exec(ctx, `
 		UPDATE posts SET deleted_at = NOW() WHERE id = $1
 	`, postID); err != nil {
 		return fmt.Errorf("soft-delete post: %w", err)
 	}
 
-	if _, err := tx.Exec(ctx, `
-		UPDATE users SET post_count = GREATEST(post_count - 1, 0) WHERE id = $1
-	`, authorID); err != nil {
-		return fmt.Errorf("decrement user post_count: %w", err)
+	// Cascade soft-delete to all live bare reposts targeting postID (locked in id ASC order;
+	// bare reposts always have id > postID, preserving strict global posts.id ASC lock order).
+	type cascadedRepost struct {
+		id       int64
+		authorID int64
 	}
+	var cascaded []cascadedRepost
+	repostRows, err := tx.Query(ctx, `
+		WITH doomed_reposts AS (
+			SELECT id
+			FROM posts
+			WHERE repost_of_id = $1 AND deleted_at IS NULL
+			ORDER BY id ASC
+			FOR UPDATE
+		)
+		UPDATE posts p
+		SET deleted_at = NOW()
+		FROM doomed_reposts dr
+		WHERE p.id = dr.id
+		RETURNING p.id, p.author_id
+	`, postID)
+	if err != nil {
+		return fmt.Errorf("cascade soft-delete bare reposts: %w", err)
+	}
+	for repostRows.Next() {
+		var cr cascadedRepost
+		if scanErr := repostRows.Scan(&cr.id, &cr.authorID); scanErr != nil {
+			repostRows.Close()
+			return fmt.Errorf("scan cascaded bare repost: %w", scanErr)
+		}
+		cascaded = append(cascaded, cr)
+	}
+	if err := repostRows.Err(); err != nil {
+		repostRows.Close()
+		return fmt.Errorf("iterate cascaded bare reposts: %w", err)
+	}
+	repostRows.Close()
 
-	if inReplyToPostID != nil {
-		if _, err := tx.Exec(ctx, `
-			UPDATE posts SET reply_count = GREATEST(reply_count - 1, 0) WHERE id = $1
-		`, *inReplyToPostID); err != nil {
-			return fmt.Errorf("decrement parent reply_count: %w", err)
+	// Decrement referenced parent/target post counters sorted by posts.id ASC BEFORE updating users.
+	type parentDelta struct {
+		replyDec  int
+		repostDec int
+		quoteDec  int
+	}
+	parentDeltas := make(map[int64]*parentDelta)
+	getParentDelta := func(pid int64) *parentDelta {
+		d, ok := parentDeltas[pid]
+		if !ok {
+			d = &parentDelta{}
+			parentDeltas[pid] = d
+		}
+		return d
+	}
+	if inReplyToPostID != nil && *inReplyToPostID > 0 {
+		getParentDelta(*inReplyToPostID).replyDec++
+	}
+	if repostOfID != nil && *repostOfID > 0 {
+		getParentDelta(*repostOfID).repostDec++
+	}
+	if quoteOfID != nil && *quoteOfID > 0 {
+		getParentDelta(*quoteOfID).quoteDec++
+	}
+	if len(parentDeltas) > 0 {
+		parentIDs := make([]int64, 0, len(parentDeltas))
+		for pid := range parentDeltas {
+			parentIDs = append(parentIDs, pid)
+		}
+		slices.Sort(parentIDs)
+		for _, pid := range parentIDs {
+			d := parentDeltas[pid]
+			if _, err := tx.Exec(ctx, `
+				UPDATE posts
+				SET reply_count  = GREATEST(reply_count - $2, 0),
+				    repost_count = GREATEST(repost_count - $3, 0),
+				    quote_count  = GREATEST(quote_count - $4, 0)
+				WHERE id = $1
+			`, pid, d.replyDec, d.repostDec, d.quoteDec); err != nil {
+				return fmt.Errorf("decrement parent post counters: %w", err)
+			}
 		}
 	}
 
-	if repostOfID != nil {
-		if _, err := tx.Exec(ctx, `
-			UPDATE posts SET repost_count = GREATEST(repost_count - 1, 0) WHERE id = $1
-		`, *repostOfID); err != nil {
-			return fmt.Errorf("decrement repost_count: %w", err)
-		}
+	// Decrement users.post_count for the post author AND all cascaded bare-repost authors
+	// in strict users.id ASC order (locking each affected user row once).
+	userDecs := map[int64]int{authorID: 1}
+	for _, cr := range cascaded {
+		userDecs[cr.authorID]++
 	}
-
-	if quoteOfID != nil {
+	userIDs := make([]int64, 0, len(userDecs))
+	for uid := range userDecs {
+		userIDs = append(userIDs, uid)
+	}
+	slices.Sort(userIDs)
+	for _, uid := range userIDs {
 		if _, err := tx.Exec(ctx, `
-			UPDATE posts SET quote_count = GREATEST(quote_count - 1, 0) WHERE id = $1
-		`, *quoteOfID); err != nil {
-			return fmt.Errorf("decrement quote_count: %w", err)
+			UPDATE users SET post_count = GREATEST(post_count - $2, 0) WHERE id = $1
+		`, uid, userDecs[uid]); err != nil {
+			return fmt.Errorf("decrement user post_count: %w", err)
 		}
 	}
 
@@ -910,17 +1091,28 @@ func (s *Service) deletePostInternal(ctx context.Context, userID, postID int64, 
 	}
 
 	if s.rdb != nil {
-		delKeys := []string{PostCacheKey(postID), userCacheKey(authorID)}
-		if inReplyToPostID != nil {
-			delKeys = append(delKeys, PostCacheKey(*inReplyToPostID))
+		delKeys := make([]string, 0, 2+len(parentDeltas)+len(cascaded)+len(userIDs))
+		delKeys = append(delKeys, PostCacheKey(postID))
+		for pid := range parentDeltas {
+			delKeys = append(delKeys, PostCacheKey(pid))
 		}
-		if repostOfID != nil {
-			delKeys = append(delKeys, PostCacheKey(*repostOfID))
+		for _, cr := range cascaded {
+			delKeys = append(delKeys, PostCacheKey(cr.id))
 		}
-		if quoteOfID != nil {
-			delKeys = append(delKeys, PostCacheKey(*quoteOfID))
+		for _, uid := range userIDs {
+			delKeys = append(delKeys, userCacheKey(uid))
 		}
-		_ = s.rdb.Del(ctx, delKeys...).Err()
+		const delChunk = 500
+		if len(delKeys) <= delChunk {
+			_ = s.rdb.Del(ctx, delKeys...).Err()
+		} else {
+			pipe := s.rdb.Pipeline()
+			for i := 0; i < len(delKeys); i += delChunk {
+				end := min(i+delChunk, len(delKeys))
+				pipe.Del(ctx, delKeys[i:end]...)
+			}
+			_, _ = pipe.Exec(ctx)
+		}
 	}
 
 	postHook, _ := s.getHooks()
@@ -933,6 +1125,15 @@ func (s *Service) deletePostInternal(ctx context.Context, userID, postID int64, 
 			RepostOfID:      repostOfID,
 			QuoteOfID:       quoteOfID,
 		})
+		for _, cr := range cascaded {
+			target := postID
+			postHook.OnPostDeleted(ctx, &model.Post{
+				ID:             cr.id,
+				AuthorID:       cr.authorID,
+				ConversationID: cr.id,
+				RepostOfID:     &target,
+			})
+		}
 	}
 
 	return nil

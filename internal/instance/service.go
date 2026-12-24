@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -819,8 +820,9 @@ type deletedUserCacheState struct {
 }
 
 // DeleteUserAccount permanently deletes targetID (protecting oneself and all superadmin accounts),
-// reconciles surviving users' and posts' denormalized counters atomically, and purges all affected
-// user, post, graph, timeline, and session cache entries from Redis.
+// reconciles surviving users' and posts' denormalized counters atomically using EPQ-safe
+// DELETE ... RETURNING CTEs under strict posts (id ASC) -> users (id ASC) lock ordering,
+// and purges all affected user, post, graph, timeline, and session cache entries from Redis.
 func (s *Service) DeleteUserAccount(ctx context.Context, actorID, targetID int64) error {
 	if targetID <= 0 {
 		return model.ErrNotFound("User not found")
@@ -835,8 +837,10 @@ func (s *Service) DeleteUserAccount(ctx context.Context, actorID, targetID int64
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Fast read-only pre-check (no users row lock yet so global lock order stays posts -> users).
+	// Re-verified under FOR UPDATE once all touched users rows are locked in id ASC order.
 	var targetRole, handleLower string
-	err = tx.QueryRow(ctx, `SELECT role, handle_lower FROM users WHERE id = $1 FOR UPDATE`, targetID).Scan(&targetRole, &handleLower)
+	err = tx.QueryRow(ctx, `SELECT role, handle_lower FROM users WHERE id = $1`, targetID).Scan(&targetRole, &handleLower)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return model.ErrNotFound("User not found")
@@ -847,50 +851,233 @@ func (s *Service) DeleteUserAccount(ctx context.Context, actorID, targetID int64
 		return model.ErrForbidden("Cannot delete a superadmin account")
 	}
 
+	// Phase 1: Reconcile all posts, engagement, poll, list, and starter-pack counters BEFORE
+	// acquiring any locks on users rows (enforcing global likes/bookmarks -> posts (id ASC) -> users (id ASC) order).
+	//
+	// 1a. Atomically delete targetID's likes and bookmarks FIRST (before locking ANY posts rows)
+	//     so concurrent Unlike (likes -> posts) and Unbookmark (bookmarks -> posts) can never
+	//     AB-BA deadlock against DeleteUserAccount on (posts <-> likes/bookmarks).
+	likedPostIDs, err := queryInt64ListTx(ctx, tx, `
+		DELETE FROM likes
+		WHERE user_id = $1
+		RETURNING post_id
+	`, targetID)
+	if err != nil {
+		return fmt.Errorf("delete likes before user delete: %w", err)
+	}
+
+	bookmarkedPostIDs, err := queryInt64ListTx(ctx, tx, `
+		DELETE FROM bookmarks
+		WHERE user_id = $1
+		RETURNING post_id
+	`, targetID)
+	if err != nil {
+		return fmt.Errorf("delete bookmarks before user delete: %w", err)
+	}
+
+	// 1b. Atomically soft-delete targetID's live posts in id ASC order (EPQ-safe against concurrent DeletePost)
+	//     and reconcile ALL surviving posts' like_count, bookmark_count, reply_count, repost_count,
+	//     and quote_count in a single sorted ORDER BY p.id ASC FOR UPDATE pass.
+	affectedPostIDs, err := reconcileSurvivingPostsTx(ctx, tx, targetID, likedPostIDs, bookmarkedPostIDs)
+	if err != nil {
+		return fmt.Errorf("reconcile surviving posts before delete: %w", err)
+	}
+
+	// 1c. Atomically lock (id ASC) and delete other users' live bare reposts targeting targetID's posts
+	//     so EPQ locks each child row itself and yields 0 rows if concurrently unreposted/deleted.
+	cascadedReposts, err := deleteCascadedRepostsTx(ctx, tx, targetID)
+	if err != nil {
+		return fmt.Errorf("delete cascaded bare reposts before delete: %w", err)
+	}
+
+	// Collect all of targetID's post IDs (live or previously soft-deleted) for Redis cache eviction.
 	postIDs, err := listUserPostIDsTx(ctx, tx, targetID)
 	if err != nil {
 		return fmt.Errorf("list user posts before delete: %w", err)
 	}
 
-	// 1. Collect active followers (users following targetID) and decrement their following_count.
-	followerIDs, err := queryInt64ListTx(ctx, tx, `
-		SELECT source_id
-		FROM flock_edges
-		WHERE destination_id = $1 AND edge_type = 'FOLLOW' AND state = 1
-	`, targetID)
-	if err != nil {
-		return fmt.Errorf("list followers before delete: %w", err)
+	// 1e. Atomically reconcile v2 ON DELETE CASCADE counters for polls, surviving lists, and surviving starter packs.
+	if _, err := tx.Exec(ctx, `
+		WITH del AS (
+			DELETE FROM poll_votes
+			WHERE user_id = $1
+			RETURNING poll_id, option_position
+		),
+		locked AS (
+			SELECT po.id
+			FROM poll_options po
+			JOIN del d ON po.poll_id = d.poll_id AND po.position = d.option_position
+			ORDER BY po.poll_id ASC, po.position ASC
+			FOR UPDATE OF po
+		)
+		UPDATE poll_options po
+		SET vote_count = GREATEST(po.vote_count - 1, 0)
+		FROM locked
+		WHERE po.id = locked.id
+	`, targetID); err != nil {
+		return fmt.Errorf("reconcile poll_options vote_count before delete: %w", err)
 	}
-	if len(followerIDs) > 0 {
-		if _, err := tx.Exec(ctx, `
-			UPDATE users
-			SET following_count = GREATEST(following_count - 1, 0)
-			WHERE id = ANY($1::bigint[])
-		`, followerIDs); err != nil {
-			return fmt.Errorf("decrement followers following_count: %w", err)
+
+	// Lock surviving lists in id ASC order before deleting list_members to match AddListMember/RemoveListMember.
+	if _, err := tx.Exec(ctx, `
+		SELECT id
+		FROM lists
+		WHERE id IN (SELECT list_id FROM list_members WHERE user_id = $1)
+		  AND owner_id <> $1
+		ORDER BY id ASC
+		FOR UPDATE
+	`, targetID); err != nil {
+		return fmt.Errorf("lock surviving lists before delete: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		WITH del AS (
+			DELETE FROM list_members
+			WHERE user_id = $1
+			RETURNING list_id
+		)
+		UPDATE lists l
+		SET member_count = GREATEST(l.member_count - 1, 0)
+		FROM del
+		WHERE l.id = del.list_id
+		  AND l.owner_id <> $1
+	`, targetID); err != nil {
+		return fmt.Errorf("reconcile lists member_count before delete: %w", err)
+	}
+
+	// Lock surviving starter packs in id ASC order before deleting starter_pack_members to match Add/RemoveStarterPackMember.
+	if _, err := tx.Exec(ctx, `
+		SELECT id
+		FROM starter_packs
+		WHERE id IN (SELECT pack_id FROM starter_pack_members WHERE user_id = $1)
+		  AND owner_id <> $1
+		ORDER BY id ASC
+		FOR UPDATE
+	`, targetID); err != nil {
+		return fmt.Errorf("lock surviving starter packs before delete: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		WITH del AS (
+			DELETE FROM starter_pack_members
+			WHERE user_id = $1
+			RETURNING pack_id
+		)
+		UPDATE starter_packs sp
+		SET member_count = GREATEST(sp.member_count - 1, 0)
+		FROM del
+		WHERE sp.id = del.pack_id
+		  AND sp.owner_id <> $1
+	`, targetID); err != nil {
+		return fmt.Errorf("reconcile starter_packs member_count before delete: %w", err)
+	}
+
+	// Phase 2: Lock ALL touched users rows (targetID + surviving followers/followees/reposters)
+	// in strictly ascending ORDER BY id ASC FOR UPDATE so concurrent Flock (ORDER BY id ASC FOR UPDATE)
+	// can never deadlock with DeleteUserAccount.
+	reposterCounts := make(map[int64]int, len(cascadedReposts))
+	for _, cr := range cascadedReposts {
+		if cr.ReposterID > 0 && cr.ReposterID != targetID {
+			reposterCounts[cr.ReposterID]++
 		}
 	}
 
-	// 2. Collect active following (users targetID follows) and decrement their follower_count.
-	followingIDs, err := queryInt64ListTx(ctx, tx, `
-		SELECT destination_id
-		FROM flock_edges
-		WHERE source_id = $1 AND edge_type = 'FOLLOW' AND state = 1
-	`, targetID)
-	if err != nil {
-		return fmt.Errorf("list following before delete: %w", err)
-	}
-	if len(followingIDs) > 0 {
-		if _, err := tx.Exec(ctx, `
-			UPDATE users
-			SET follower_count = GREATEST(follower_count - 1, 0)
-			WHERE id = ANY($1::bigint[])
-		`, followingIDs); err != nil {
-			return fmt.Errorf("decrement following follower_count: %w", err)
+	var lockedRole, lockedHandleLower string
+	const maxUserLockAttempts = 16
+	lockedAllUsers := false
+	for attempt := 0; attempt < maxUserLockAttempts; attempt++ {
+		if _, err := tx.Exec(ctx, `SAVEPOINT before_user_locks`); err != nil {
+			return fmt.Errorf("create user-lock savepoint: %w", err)
 		}
+
+		followPeers, err := listActiveFollowPeersTx(ctx, tx, targetID)
+		if err != nil {
+			return fmt.Errorf("list active follow peers before user lock: %w", err)
+		}
+
+		lockSet := make(map[int64]struct{}, 1+len(reposterCounts)+len(followPeers))
+		lockSet[targetID] = struct{}{}
+		for uid := range reposterCounts {
+			lockSet[uid] = struct{}{}
+		}
+		for _, pid := range followPeers {
+			if pid > 0 {
+				lockSet[pid] = struct{}{}
+			}
+		}
+		lockIDs := make([]int64, 0, len(lockSet))
+		for uid := range lockSet {
+			lockIDs = append(lockIDs, uid)
+		}
+		slices.Sort(lockIDs)
+
+		lockedIDs, err := queryInt64ListTx(ctx, tx, `
+			SELECT id
+			FROM users
+			WHERE id = ANY($1::bigint[])
+			ORDER BY id ASC
+			FOR UPDATE
+		`, lockIDs)
+		if err != nil {
+			return fmt.Errorf("lock touched users in ascending order: %w", err)
+		}
+		lockedMap := make(map[int64]struct{}, len(lockedIDs))
+		for _, uid := range lockedIDs {
+			lockedMap[uid] = struct{}{}
+		}
+
+		if _, ok := lockedMap[targetID]; !ok {
+			return model.ErrNotFound("User not found")
+		}
+		err = tx.QueryRow(ctx, `SELECT role, handle_lower FROM users WHERE id = $1`, targetID).Scan(&lockedRole, &lockedHandleLower)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return model.ErrNotFound("User not found")
+			}
+			return fmt.Errorf("re-verify target user under lock: %w", err)
+		}
+		if lockedRole == model.RoleSuperadmin {
+			return model.ErrForbidden("Cannot delete a superadmin account")
+		}
+
+		// With targetID now locked FOR UPDATE, no new Flock follow/unfollow/block involving targetID
+		// can commit. Verify no new peer appeared between reading followPeers and acquiring FOR UPDATE.
+		currentPeers, err := listActiveFollowPeersTx(ctx, tx, targetID)
+		if err != nil {
+			return fmt.Errorf("re-check active follow peers under user lock: %w", err)
+		}
+		missingPeer := false
+		for _, pid := range currentPeers {
+			if pid > 0 {
+				if _, ok := lockedMap[pid]; !ok {
+					missingPeer = true
+					break
+				}
+			}
+		}
+		if missingPeer {
+			if _, err := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT before_user_locks`); err != nil {
+				return fmt.Errorf("rollback to user-lock savepoint: %w", err)
+			}
+			continue
+		}
+
+		if _, err := tx.Exec(ctx, `RELEASE SAVEPOINT before_user_locks`); err != nil {
+			return fmt.Errorf("release user-lock savepoint: %w", err)
+		}
+		lockedAllUsers = true
+		break
+	}
+	if !lockedAllUsers {
+		return fmt.Errorf("lock touched users: exceeded %d retries due to concurrent graph updates", maxUserLockAttempts)
+	}
+	handleLower = lockedHandleLower
+
+	// Atomically delete active FOLLOW edges involving targetID before decrementing surviving users' counters.
+	followerIDs, followingIDs, err := deleteActiveFollowEdgesTx(ctx, tx, targetID)
+	if err != nil {
+		return fmt.Errorf("delete active follow edges before delete: %w", err)
 	}
 
-	// 3. Collect all peers sharing an active BLOCK or MUTE edge with targetID so their flock:excluded cache is evicted.
+	// Collect all peers sharing an active BLOCK or MUTE edge with targetID so their flock:excluded cache is evicted.
 	blockMutePeerIDs, err := queryInt64ListTx(ctx, tx, `
 		SELECT DISTINCT CASE WHEN source_id = $1 THEN destination_id ELSE source_id END
 		FROM flock_edges
@@ -902,156 +1089,63 @@ func (s *Service) DeleteUserAccount(ctx context.Context, actorID, targetID int64
 		return fmt.Errorf("list block/mute peers before delete: %w", err)
 	}
 
-	// 4. Reconcile surviving posts' engagement & thread counters affected by targetID's likes, bookmarks, and live posts.
-	var affectedPostIDs []int64
-
-	likedPostIDs, err := queryInt64ListTx(ctx, tx, `
-		UPDATE posts p
-		SET like_count = GREATEST(p.like_count - 1, 0)
-		FROM likes l
-		WHERE l.user_id = $1
-		  AND p.id = l.post_id
-		  AND p.author_id <> $1
-		RETURNING p.id
-	`, targetID)
-	if err != nil {
-		return fmt.Errorf("reconcile like_count before delete: %w", err)
+	// Reconcile surviving users' following_count, follower_count, and post_count in one ascending-ID batch.
+	// Every surviving user in this update is already locked FOR UPDATE in id ASC order.
+	type userCounterDelta struct {
+		followingDec int
+		followerDec  int
+		postDec      int
 	}
-	affectedPostIDs = append(affectedPostIDs, likedPostIDs...)
-
-	bookmarkedPostIDs, err := queryInt64ListTx(ctx, tx, `
-		UPDATE posts p
-		SET bookmark_count = GREATEST(p.bookmark_count - 1, 0)
-		FROM bookmarks b
-		WHERE b.user_id = $1
-		  AND p.id = b.post_id
-		  AND p.author_id <> $1
-		RETURNING p.id
-	`, targetID)
-	if err != nil {
-		return fmt.Errorf("reconcile bookmark_count before delete: %w", err)
-	}
-	affectedPostIDs = append(affectedPostIDs, bookmarkedPostIDs...)
-
-	repliedPostIDs, err := queryInt64ListTx(ctx, tx, `
-		UPDATE posts p
-		SET reply_count = GREATEST(p.reply_count - agg.cnt, 0)
-		FROM (
-			SELECT in_reply_to_post_id AS target_post_id, COUNT(*)::int AS cnt
-			FROM posts
-			WHERE author_id = $1
-			  AND deleted_at IS NULL
-			  AND in_reply_to_post_id IS NOT NULL
-			GROUP BY in_reply_to_post_id
-		) agg
-		WHERE p.id = agg.target_post_id
-		  AND p.author_id <> $1
-		RETURNING p.id
-	`, targetID)
-	if err != nil {
-		return fmt.Errorf("reconcile reply_count before delete: %w", err)
-	}
-	affectedPostIDs = append(affectedPostIDs, repliedPostIDs...)
-
-	repostedPostIDs, err := queryInt64ListTx(ctx, tx, `
-		UPDATE posts p
-		SET repost_count = GREATEST(p.repost_count - agg.cnt, 0)
-		FROM (
-			SELECT repost_of_id AS target_post_id, COUNT(*)::int AS cnt
-			FROM posts
-			WHERE author_id = $1
-			  AND deleted_at IS NULL
-			  AND repost_of_id IS NOT NULL
-			GROUP BY repost_of_id
-		) agg
-		WHERE p.id = agg.target_post_id
-		  AND p.author_id <> $1
-		RETURNING p.id
-	`, targetID)
-	if err != nil {
-		return fmt.Errorf("reconcile repost_count before delete: %w", err)
-	}
-	affectedPostIDs = append(affectedPostIDs, repostedPostIDs...)
-
-	quotedPostIDs, err := queryInt64ListTx(ctx, tx, `
-		UPDATE posts p
-		SET quote_count = GREATEST(p.quote_count - agg.cnt, 0)
-		FROM (
-			SELECT quote_of_id AS target_post_id, COUNT(*)::int AS cnt
-			FROM posts
-			WHERE author_id = $1
-			  AND deleted_at IS NULL
-			  AND quote_of_id IS NOT NULL
-			GROUP BY quote_of_id
-		) agg
-		WHERE p.id = agg.target_post_id
-		  AND p.author_id <> $1
-		RETURNING p.id
-	`, targetID)
-	if err != nil {
-		return fmt.Errorf("reconcile quote_count before delete: %w", err)
-	}
-	affectedPostIDs = append(affectedPostIDs, quotedPostIDs...)
-
-	// 5. Collect other users' live bare reposts targeting targetID's posts (which ON DELETE CASCADE removes)
-	//    and decrement those surviving reposters' users.post_count.
-	cascadedReposts, err := listCascadedRepostsTx(ctx, tx, targetID)
-	if err != nil {
-		return fmt.Errorf("list cascaded bare reposts before delete: %w", err)
-	}
-	if len(cascadedReposts) > 0 {
-		reposterCounts := make(map[int64]int, len(cascadedReposts))
-		for _, cr := range cascadedReposts {
-			reposterCounts[cr.ReposterID]++
+	userDeltas := make(map[int64]*userCounterDelta, len(followerIDs)+len(followingIDs)+len(reposterCounts))
+	getUserDelta := func(uid int64) *userCounterDelta {
+		d, ok := userDeltas[uid]
+		if !ok {
+			d = &userCounterDelta{}
+			userDeltas[uid] = d
 		}
-		reposterIDs := make([]int64, 0, len(reposterCounts))
-		counts := make([]int, 0, len(reposterCounts))
-		for uid, cnt := range reposterCounts {
-			reposterIDs = append(reposterIDs, uid)
-			counts = append(counts, cnt)
+		return d
+	}
+	for _, fid := range followerIDs {
+		if fid > 0 && fid != targetID {
+			getUserDelta(fid).followingDec++
+		}
+	}
+	for _, gid := range followingIDs {
+		if gid > 0 && gid != targetID {
+			getUserDelta(gid).followerDec++
+		}
+	}
+	for uid, cnt := range reposterCounts {
+		if uid > 0 && uid != targetID && cnt > 0 {
+			getUserDelta(uid).postDec += cnt
+		}
+	}
+	if len(userDeltas) > 0 {
+		survUIDs := make([]int64, 0, len(userDeltas))
+		for uid := range userDeltas {
+			survUIDs = append(survUIDs, uid)
+		}
+		slices.Sort(survUIDs)
+
+		followingDecs := make([]int, len(survUIDs))
+		followerDecs := make([]int, len(survUIDs))
+		postDecs := make([]int, len(survUIDs))
+		for i, uid := range survUIDs {
+			d := userDeltas[uid]
+			followingDecs[i] = d.followingDec
+			followerDecs[i] = d.followerDec
+			postDecs[i] = d.postDec
 		}
 		if _, err := tx.Exec(ctx, `
 			UPDATE users u
-			SET post_count = GREATEST(u.post_count - v.cnt, 0)
-			FROM unnest($1::bigint[], $2::int[]) AS v(uid, cnt)
+			SET following_count = GREATEST(u.following_count - v.following_dec, 0),
+			    follower_count  = GREATEST(u.follower_count  - v.follower_dec,  0),
+			    post_count      = GREATEST(u.post_count      - v.post_dec,      0)
+			FROM unnest($1::bigint[], $2::int[], $3::int[], $4::int[]) AS v(uid, following_dec, follower_dec, post_dec)
 			WHERE u.id = v.uid
-		`, reposterIDs, counts); err != nil {
-			return fmt.Errorf("decrement reposters post_count before delete: %w", err)
+		`, survUIDs, followingDecs, followerDecs, postDecs); err != nil {
+			return fmt.Errorf("reconcile surviving users counters before delete: %w", err)
 		}
-	}
-
-	// 6. Reconcile v2 ON DELETE CASCADE counters for polls, surviving lists, and surviving starter packs.
-	if _, err := tx.Exec(ctx, `
-		UPDATE poll_options po
-		SET vote_count = GREATEST(po.vote_count - 1, 0)
-		FROM poll_votes pv
-		WHERE pv.user_id = $1
-		  AND po.poll_id = pv.poll_id
-		  AND po.position = pv.option_position
-	`, targetID); err != nil {
-		return fmt.Errorf("reconcile poll_options vote_count before delete: %w", err)
-	}
-
-	if _, err := tx.Exec(ctx, `
-		UPDATE lists l
-		SET member_count = GREATEST(l.member_count - 1, 0)
-		FROM list_members lm
-		WHERE lm.user_id = $1
-		  AND l.id = lm.list_id
-		  AND l.owner_id <> $1
-	`, targetID); err != nil {
-		return fmt.Errorf("reconcile lists member_count before delete: %w", err)
-	}
-
-	if _, err := tx.Exec(ctx, `
-		UPDATE starter_packs sp
-		SET member_count = GREATEST(sp.member_count - 1, 0)
-		FROM starter_pack_members spm
-		WHERE spm.user_id = $1
-		  AND sp.id = spm.pack_id
-		  AND sp.owner_id <> $1
-	`, targetID); err != nil {
-		return fmt.Errorf("reconcile starter_packs member_count before delete: %w", err)
 	}
 
 	sessionHashes, err := deleteUserSessionsTx(ctx, tx, targetID)
@@ -1094,6 +1188,164 @@ func listUserPostIDsTx(ctx context.Context, tx pgx.Tx, userID int64) ([]int64, e
 	return queryInt64ListTx(ctx, tx, `SELECT id FROM posts WHERE author_id = $1`, userID)
 }
 
+func listActiveFollowPeersTx(ctx context.Context, tx pgx.Tx, userID int64) ([]int64, error) {
+	return queryInt64ListTx(ctx, tx, `
+		SELECT DISTINCT CASE WHEN source_id = $1 THEN destination_id ELSE source_id END
+		FROM flock_edges
+		WHERE (source_id = $1 OR destination_id = $1)
+		  AND edge_type = 'FOLLOW'
+		  AND state = 1
+	`, userID)
+}
+
+func deleteActiveFollowEdgesTx(ctx context.Context, tx pgx.Tx, targetID int64) (followerIDs, followingIDs []int64, err error) {
+	rows, err := tx.Query(ctx, `
+		DELETE FROM flock_edges
+		WHERE (source_id = $1 OR destination_id = $1)
+		  AND edge_type = 'FOLLOW'
+		  AND state = 1
+		RETURNING source_id, destination_id
+	`, targetID)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var srcID, dstID int64
+		if scanErr := rows.Scan(&srcID, &dstID); scanErr != nil {
+			return nil, nil, scanErr
+		}
+		if dstID == targetID {
+			followerIDs = append(followerIDs, srcID)
+		} else if srcID == targetID {
+			followingIDs = append(followingIDs, dstID)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	return followerIDs, followingIDs, nil
+}
+
+func reconcileSurvivingPostsTx(ctx context.Context, tx pgx.Tx, targetID int64, likedPostIDs, bookmarkedPostIDs []int64) ([]int64, error) {
+	rows, err := tx.Query(ctx, `
+		WITH locked_owned AS (
+			SELECT id
+			FROM posts
+			WHERE author_id = $1 AND deleted_at IS NULL
+			ORDER BY id ASC
+			FOR UPDATE
+		)
+		UPDATE posts p
+		SET deleted_at = NOW()
+		FROM locked_owned lo
+		WHERE p.id = lo.id
+		  AND p.deleted_at IS NULL
+		RETURNING p.in_reply_to_post_id, p.repost_of_id, p.quote_of_id
+	`, targetID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	type postDelta struct {
+		likeDec     int
+		bookmarkDec int
+		replyDec    int
+		repostDec   int
+		quoteDec    int
+	}
+	deltas := make(map[int64]*postDelta, len(likedPostIDs)+len(bookmarkedPostIDs))
+	getDelta := func(pid int64) *postDelta {
+		d, ok := deltas[pid]
+		if !ok {
+			d = &postDelta{}
+			deltas[pid] = d
+		}
+		return d
+	}
+
+	for _, pid := range likedPostIDs {
+		if pid > 0 {
+			getDelta(pid).likeDec++
+		}
+	}
+	for _, pid := range bookmarkedPostIDs {
+		if pid > 0 {
+			getDelta(pid).bookmarkDec++
+		}
+	}
+
+	for rows.Next() {
+		var replyTo, repostOf, quoteOf *int64
+		if scanErr := rows.Scan(&replyTo, &repostOf, &quoteOf); scanErr != nil {
+			return nil, scanErr
+		}
+		if replyTo != nil && *replyTo > 0 {
+			getDelta(*replyTo).replyDec++
+		}
+		if repostOf != nil && *repostOf > 0 {
+			getDelta(*repostOf).repostDec++
+		}
+		if quoteOf != nil && *quoteOf > 0 {
+			getDelta(*quoteOf).quoteDec++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	if len(deltas) == 0 {
+		return nil, nil
+	}
+
+	postIDs := make([]int64, 0, len(deltas))
+	for pid := range deltas {
+		postIDs = append(postIDs, pid)
+	}
+	slices.Sort(postIDs)
+
+	likeDecs := make([]int, len(postIDs))
+	bookmarkDecs := make([]int, len(postIDs))
+	replyDecs := make([]int, len(postIDs))
+	repostDecs := make([]int, len(postIDs))
+	quoteDecs := make([]int, len(postIDs))
+	for i, pid := range postIDs {
+		d := deltas[pid]
+		likeDecs[i] = d.likeDec
+		bookmarkDecs[i] = d.bookmarkDec
+		replyDecs[i] = d.replyDec
+		repostDecs[i] = d.repostDec
+		quoteDecs[i] = d.quoteDec
+	}
+
+	return queryInt64ListTx(ctx, tx, `
+		WITH deltas AS (
+			SELECT pid, l_cnt, bm_cnt, r_cnt, rp_cnt, q_cnt
+			FROM unnest($1::bigint[], $2::int[], $3::int[], $4::int[], $5::int[], $6::int[])
+			AS v(pid, l_cnt, bm_cnt, r_cnt, rp_cnt, q_cnt)
+		),
+		locked AS (
+			SELECT p.id, d.l_cnt, d.bm_cnt, d.r_cnt, d.rp_cnt, d.q_cnt
+			FROM posts p
+			JOIN deltas d ON d.pid = p.id
+			WHERE p.author_id <> $7
+			ORDER BY p.id ASC
+			FOR UPDATE OF p
+		)
+		UPDATE posts p
+		SET like_count     = GREATEST(p.like_count     - l.l_cnt,  0),
+		    bookmark_count = GREATEST(p.bookmark_count - l.bm_cnt, 0),
+		    reply_count    = GREATEST(p.reply_count    - l.r_cnt,  0),
+		    repost_count   = GREATEST(p.repost_count   - l.rp_cnt, 0),
+		    quote_count    = GREATEST(p.quote_count    - l.q_cnt,  0)
+		FROM locked l
+		WHERE p.id = l.id
+		RETURNING p.id
+	`, postIDs, likeDecs, bookmarkDecs, replyDecs, repostDecs, quoteDecs, targetID)
+}
+
 func queryInt64ListTx(ctx context.Context, tx pgx.Tx, query string, args ...any) ([]int64, error) {
 	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
@@ -1115,13 +1367,25 @@ func queryInt64ListTx(ctx context.Context, tx pgx.Tx, query string, args ...any)
 	return ids, nil
 }
 
-func listCascadedRepostsTx(ctx context.Context, tx pgx.Tx, userID int64) ([]cascadedRepost, error) {
+func deleteCascadedRepostsTx(ctx context.Context, tx pgx.Tx, userID int64) ([]cascadedRepost, error) {
 	rows, err := tx.Query(ctx, `
-		SELECT id, author_id
-		FROM posts
-		WHERE repost_of_id IN (SELECT id FROM posts WHERE author_id = $1)
-		  AND author_id <> $1
-		  AND deleted_at IS NULL
+		WITH doomed_reposts AS (
+			SELECT id
+			FROM posts
+			WHERE repost_of_id IN (SELECT id FROM posts WHERE author_id = $1)
+			  AND author_id <> $1
+			  AND deleted_at IS NULL
+			ORDER BY id ASC
+			FOR UPDATE
+		),
+		del AS (
+			DELETE FROM posts p
+			USING doomed_reposts dr
+			WHERE p.id = dr.id
+			  AND p.deleted_at IS NULL
+			RETURNING p.id, p.author_id
+		)
+		SELECT id, author_id FROM del
 	`, userID)
 	if err != nil {
 		return nil, err

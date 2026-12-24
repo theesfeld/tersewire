@@ -101,8 +101,8 @@
  * Exact 3-Column Responsive Shell
  * Desktop XL (>= 1280px): 275px Left | 600px Center | 350px Right (+30px gap)
  * Desktop Compact (1024-1279px): 68px Left | 600px Center | 290-350px Right
- * Tablet (688-1023px): 68px Left | min(600px, calc(100vw - 68px)) Center
- * Mobile (< 688px): 100vw Center + Top Header + Bottom Bar + Compose FAB
+ * Tablet (688-1023px): 68px Left | min(600px, calc(100% - 68px)) Center
+ * Mobile (< 688px): 100% Center + Top Header + Bottom Bar + Compose FAB
  * ============================================================================ */
 
 .tw-shell {
@@ -183,7 +183,7 @@
   }
 
   .tw-main-col {
-    width: min(600px, calc(100vw - 68px));
+    width: min(600px, calc(100% - 68px));
   }
 
   .tw-right-rail {
@@ -198,7 +198,7 @@
   }
 
   .tw-main-col {
-    width: 100vw;
+    width: 100%;
     border-left: none;
     border-right: none;
     padding-bottom: calc(var(--mobile-nav-height) + env(safe-area-inset-bottom, 0px));

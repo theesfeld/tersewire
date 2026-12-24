@@ -95,7 +95,7 @@ func (s *Service) VotePoll(ctx context.Context, userID, postID int64, optionPosi
 	}
 
 	viewerID := userID
-	if err := s.checkAuthorVisibility(ctx, authorID, &viewerID); err != nil {
+	if err := s.checkAuthorVisibilityTx(ctx, tx, authorID, &viewerID); err != nil {
 		return nil, err
 	}
 
@@ -562,3 +562,88 @@ func (s *Service) checkAuthorVisibility(ctx context.Context, authorID int64, vie
 
 	return model.ErrForbidden("This account's posts are protected")
 }
+
+// isBlockedEitherWayTx checks bidirectional BLOCK edges directly on an open pgx.Tx
+// so transactional write paths never acquire a second connection from s.db.
+func (s *Service) isBlockedEitherWayTx(ctx context.Context, tx pgx.Tx, a, b int64) (bool, error) {
+	if a == b || a <= 0 || b <= 0 {
+		return false, nil
+	}
+	var blocked bool
+	err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM flock_edges
+			WHERE edge_type = $3
+			  AND state = $4
+			  AND (
+				(source_id = $1 AND destination_id = $2)
+				OR (source_id = $2 AND destination_id = $1)
+			  )
+		)
+	`, a, b, string(model.EdgeBlock), model.EdgeStateNormal).Scan(&blocked)
+	return blocked, err
+}
+
+// checkAuthorVisibilityTx verifies viewerID may view content by authorID directly on tx
+// (checking users.is_protected, users.suspended_at, and flock_edges BLOCK/FOLLOW on tx
+// with zero secondary s.db pool acquisitions). Always fails closed on DB errors.
+func (s *Service) checkAuthorVisibilityTx(ctx context.Context, tx pgx.Tx, authorID int64, viewerID *int64) error {
+	if viewerID != nil && *viewerID == authorID {
+		return nil
+	}
+
+	if viewerID != nil && *viewerID > 0 {
+		blocked, err := s.isBlockedEitherWayTx(ctx, tx, *viewerID, authorID)
+		if err != nil {
+			return fmt.Errorf("check author visibility block: %w", err)
+		}
+		if blocked {
+			return model.ErrBlocked("Cannot view this post due to a block")
+		}
+	}
+
+	var (
+		isProtected bool
+		suspendedAt *time.Time
+	)
+	if err := tx.QueryRow(ctx, `
+		SELECT is_protected, suspended_at
+		FROM users
+		WHERE id = $1
+	`, authorID).Scan(&isProtected, &suspendedAt); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return model.ErrNotFound("Author not found")
+		}
+		return fmt.Errorf("lookup author visibility: %w", err)
+	}
+	if suspendedAt != nil {
+		return model.ErrNotFound("Post not found")
+	}
+
+	if !isProtected {
+		return nil
+	}
+	if viewerID == nil || *viewerID <= 0 {
+		return model.ErrForbidden("This account's posts are protected")
+	}
+
+	var following bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM flock_edges
+			WHERE source_id = $1
+			  AND edge_type = $2
+			  AND destination_id = $3
+			  AND state = $4
+		)
+	`, *viewerID, string(model.EdgeFollow), authorID, model.EdgeStateNormal).Scan(&following); err != nil {
+		return fmt.Errorf("check protected author follow: %w", err)
+	}
+	if following {
+		return nil
+	}
+	return model.ErrForbidden("This account's posts are protected")
+}
+

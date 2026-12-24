@@ -82,19 +82,23 @@ export function sliceByGraphemes(
  * allowing legitimate code filenames/tech stacks like `Node.js/React`, `main.go`,
  * `index.ts`, `app.py`, `lib.rs`, `styles.css`, and `file.json`.
  */
-const BIO_INVISIBLE_CHARS = /[\u200B-\u200F\u2060\uFEFF\u00AD]/g;
+const BIO_INVISIBLE_CHARS = /(?:\p{Cf}|\u034F|\u180E|[\uFE00-\uFE0F]|[\u{E0100}-\u{E01EF}])/gu;
 const BIO_DOT_HOMOGLYPHS = /[\u3002\uFF61\u06D4\u0701\u0702\u2024\uFF0E\uFE52]/g;
 const BIO_GLUED_MIDDLE_DOT = /([\p{L}\p{N}])[\u00B7\u2027\u2219\u2022](?=[\p{L}\p{N}])/gu;
 const BIO_OBFUSCATED_DOT = /\s*[[({]\s*(?:dot|\.)\s*[\])}]\s*/gi;
 
 const BIO_SCHEME_REGEX =
-  /(?:https?|ftps?)\s*:\s*\/\s*\/|mailto\s*:|tg\s*:\/\/|\/\/(?:www\.|[a-z0-9-]+\.[a-z]{2,})/i;
-const BIO_WWW_REGEX = /(?:^|[^a-z0-9])www\.[a-z0-9]/i;
+  /(?:https?|ftps?)\s*:\s*\/\s*\/|mailto\s*:|tg\s*:\/\/|\/\/(?:www\.|[\p{L}\p{N}-]+\.[a-z]{2,})/iu;
+const BIO_WWW_REGEX = /(?:^|[^\p{L}\p{N}])www\.[\p{L}\p{N}]/iu;
 const BIO_PUNYCODE_REGEX = /(?:^|[^a-z0-9-])xn--[a-z0-9-]+/i;
 const BIO_IPV4_REGEX = /(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})/g;
-const BIO_SPOKEN_DOT_REGEX = /([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\s+dot\s+([a-z]{2,24})/g;
+const BIO_SPOKEN_DOT_REGEX =
+  /([\p{L}\p{N}](?:[\p{L}\p{N}-]{0,61}[\p{L}\p{N}])?)\s+dot\s+([a-z]{2,24})/gu;
 const BIO_DOMAIN_CANDIDATE_REGEX =
-  /((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+)([a-z]{2,24})(\/[^\s]*)?/g;
+  /((?:[\p{L}\p{N}](?:[\p{L}\p{N}-]{0,61}[\p{L}\p{N}])?\.)+)([a-z]{2,24})(\/[^\s]*)?/gu;
+
+const UNICODE_ALNUM_REGEX = /[\p{L}\p{N}]/u;
+const UNICODE_WORD_REGEX = /[\p{L}\p{N}_]/u;
 
 const BIO_BLOCKED_TLDS = new Set([
   'com', 'org', 'net', 'io', 'co', 'ai', 'dev', 'app',
@@ -133,6 +137,44 @@ function isAsciiAlphaNum(ch: string | undefined): boolean {
   );
 }
 
+function prevCodePointAt(
+  text: string,
+  index: number,
+): { char: string; start: number } | null {
+  if (index <= 0) return null;
+  const lo = text.charCodeAt(index - 1);
+  if (lo >= 0xdc00 && lo <= 0xdfff && index >= 2) {
+    const hi = text.charCodeAt(index - 2);
+    if (hi >= 0xd800 && hi <= 0xdbff) {
+      return { char: text.slice(index - 2, index), start: index - 2 };
+    }
+  }
+  return { char: text[index - 1], start: index - 1 };
+}
+
+function nextCodePointAt(text: string, index: number): string | null {
+  if (index >= text.length) return null;
+  const cp = text.codePointAt(index);
+  return cp === undefined ? null : String.fromCodePoint(cp);
+}
+
+function isUnicodeAlphaNum(ch: string | null | undefined): boolean {
+  return Boolean(ch && UNICODE_ALNUM_REGEX.test(ch));
+}
+
+function hasPrecedingDomainContinuation(text: string, start: number): boolean {
+  const prev = prevCodePointAt(text, start);
+  if (!prev) return false;
+  if (isUnicodeAlphaNum(prev.char)) {
+    return true;
+  }
+  if (prev.char === '-') {
+    const beforeHyphen = prevCodePointAt(text, prev.start);
+    return Boolean(beforeHyphen && isUnicodeAlphaNum(beforeHyphen.char));
+  }
+  return false;
+}
+
 function normalizeForBioLinkDetection(bio: string): string {
   const nfkc = bio.replace(BIO_INVISIBLE_CHARS, '').normalize('NFKC');
   return nfkc
@@ -167,10 +209,10 @@ function hasBioSpokenDomain(lower: string): boolean {
   while ((match = BIO_SPOKEN_DOT_REGEX.exec(lower)) !== null) {
     const start = match.index;
     const end = start + match[0].length;
-    if (start > 0 && (isAsciiAlphaNum(lower[start - 1]) || lower[start - 1] === '-')) {
+    if (hasPrecedingDomainContinuation(lower, start)) {
       continue;
     }
-    if (end < lower.length && isAsciiAlphaNum(lower[end])) {
+    if (isUnicodeAlphaNum(nextCodePointAt(lower, end))) {
       continue;
     }
     if (BIO_BLOCKED_TLDS.has(match[2])) {
@@ -186,14 +228,14 @@ function hasBioBareDomain(lower: string): boolean {
   while ((match = BIO_DOMAIN_CANDIDATE_REGEX.exec(lower)) !== null) {
     const start = match.index;
     const end = start + match[0].length;
-    if (start > 0 && (isAsciiAlphaNum(lower[start - 1]) || lower[start - 1] === '-')) {
+    if (hasPrecedingDomainContinuation(lower, start)) {
       continue;
     }
 
     const tld = match[2];
     const hasSlash = Boolean(match[3] && match[3].length > 0);
 
-    if (!hasSlash && end < lower.length && isAsciiAlphaNum(lower[end])) {
+    if (!hasSlash && isUnicodeAlphaNum(nextCodePointAt(lower, end))) {
       continue;
     }
 
@@ -278,9 +320,10 @@ function trimTrailingUrlPunctuation(raw: string): { url: string; trailing: strin
   return { url, trailing };
 }
 
-// Matches URLs, @mentions (1-30 chars), or #hashtags
-const POST_TOKEN_REGEX = /(https?:\/\/[^\s<>()]+|@[a-zA-Z0-9_]{1,30}|#[a-zA-Z0-9_]+)/g;
-const BIO_TOKEN_REGEX = /(@[a-zA-Z0-9_]{1,30}|#[a-zA-Z0-9_]+)/g;
+// Matches URLs (aligned with internal/tweetypie/entities.go), @mentions (1-30 chars), or Unicode #hashtags (1-100 chars)
+const POST_TOKEN_REGEX =
+  /(https?:\/\/[^\s<>"{}|\\^[\]`]+|@[a-zA-Z0-9_]{1,30}|#[\p{L}\p{N}_]{1,100})/gu;
+const BIO_TOKEN_REGEX = /(@[a-zA-Z0-9_]{1,30}|#[\p{L}\p{N}_]{1,100})/gu;
 
 function pushTextSegment<T extends { type: string; value: string }>(
   segments: T[],
@@ -330,18 +373,22 @@ export function tokenizePostBody(text: string): TextSegment[] {
       }
     } else if (raw.startsWith('@')) {
       // Ensure @mention is not embedded inside an email or word
-      const prevChar = matchStart > 0 ? text[matchStart - 1] : '';
-      if (prevChar && /[a-zA-Z0-9_]/.test(prevChar)) {
+      const prev = prevCodePointAt(text, matchStart);
+      if (prev && UNICODE_WORD_REGEX.test(prev.char)) {
         pushTextSegment(segments, raw);
       } else {
         segments.push({ type: 'mention', value: raw.slice(1) });
       }
     } else if (raw.startsWith('#')) {
-      const prevChar = matchStart > 0 ? text[matchStart - 1] : '';
-      if (prevChar && /[a-zA-Z0-9_]/.test(prevChar)) {
+      const prev = prevCodePointAt(text, matchStart);
+      const tag = raw.slice(1);
+      if (
+        (prev && (UNICODE_WORD_REGEX.test(prev.char) || prev.char === '#')) ||
+        !UNICODE_ALNUM_REGEX.test(tag)
+      ) {
         pushTextSegment(segments, raw);
       } else {
-        segments.push({ type: 'hashtag', value: raw.slice(1) });
+        segments.push({ type: 'hashtag', value: tag });
       }
     }
 
@@ -375,13 +422,23 @@ export function tokenizeBio(text: string): BioSegment[] {
       pushTextSegment(segments, text.slice(lastIndex, matchStart));
     }
 
-    const prevChar = matchStart > 0 ? text[matchStart - 1] : '';
-    if (prevChar && /[a-zA-Z0-9_]/.test(prevChar)) {
-      pushTextSegment(segments, raw);
-    } else if (raw.startsWith('@')) {
-      segments.push({ type: 'mention', value: raw.slice(1) });
+    const prev = prevCodePointAt(text, matchStart);
+    if (raw.startsWith('@')) {
+      if (prev && UNICODE_WORD_REGEX.test(prev.char)) {
+        pushTextSegment(segments, raw);
+      } else {
+        segments.push({ type: 'mention', value: raw.slice(1) });
+      }
     } else if (raw.startsWith('#')) {
-      segments.push({ type: 'hashtag', value: raw.slice(1) });
+      const tag = raw.slice(1);
+      if (
+        (prev && (UNICODE_WORD_REGEX.test(prev.char) || prev.char === '#')) ||
+        !UNICODE_ALNUM_REGEX.test(tag)
+      ) {
+        pushTextSegment(segments, raw);
+      } else {
+        segments.push({ type: 'hashtag', value: tag });
+      }
     }
 
     lastIndex = matchStart + raw.length;

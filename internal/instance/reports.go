@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -70,13 +71,62 @@ func (s *Service) CreateReport(ctx context.Context, reporterID int64, req model.
 	}
 
 	if targetPostID != nil {
-		var postAuthorID int64
-		err := s.db.QueryRow(ctx, `SELECT author_id FROM posts WHERE id = $1 AND deleted_at IS NULL`, *targetPostID).Scan(&postAuthorID)
+		var (
+			postAuthorID      int64
+			authorIsProtected bool
+			authorSuspendedAt *time.Time
+		)
+		err := s.db.QueryRow(ctx, `
+			SELECT p.author_id, u.is_protected, u.suspended_at
+			FROM posts p
+			INNER JOIN users u ON u.id = p.author_id
+			WHERE p.id = $1 AND p.deleted_at IS NULL
+		`, *targetPostID).Scan(&postAuthorID, &authorIsProtected, &authorSuspendedAt)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
-				return nil, model.ErrNotFound("Reported post not found")
+				return nil, model.ErrNotFound("Post not found")
 			}
 			return nil, fmt.Errorf("lookup reported post: %w", err)
+		}
+		if authorSuspendedAt != nil {
+			return nil, model.ErrNotFound("Post not found")
+		}
+		if reporterID != postAuthorID {
+			var blocked bool
+			if err := s.db.QueryRow(ctx, `
+				SELECT EXISTS (
+					SELECT 1
+					FROM flock_edges
+					WHERE edge_type = 'BLOCK'
+					  AND state = 1
+					  AND ((source_id = $1 AND destination_id = $2)
+					    OR (source_id = $2 AND destination_id = $1))
+				)
+			`, reporterID, postAuthorID).Scan(&blocked); err != nil {
+				return nil, fmt.Errorf("check block before report: %w", err)
+			}
+			if blocked {
+				return nil, model.ErrNotFound("Post not found")
+			}
+
+			if authorIsProtected {
+				var following bool
+				if err := s.db.QueryRow(ctx, `
+					SELECT EXISTS (
+						SELECT 1
+						FROM flock_edges
+						WHERE source_id = $1
+						  AND destination_id = $2
+						  AND edge_type = 'FOLLOW'
+						  AND state = 1
+					)
+				`, reporterID, postAuthorID).Scan(&following); err != nil {
+					return nil, fmt.Errorf("check follow before report: %w", err)
+				}
+				if !following {
+					return nil, model.ErrNotFound("Post not found")
+				}
+			}
 		}
 		if targetUserID != nil && *targetUserID != postAuthorID {
 			return nil, model.ErrValidation("target_user does not match the author of target_post")

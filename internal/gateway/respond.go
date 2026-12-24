@@ -1,10 +1,12 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"strconv"
@@ -121,7 +123,22 @@ func writeError(w http.ResponseWriter, err error) {
 	))
 }
 
+func requireJSONContentType(r *http.Request) error {
+	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if ct == "" {
+		return model.NewAppError(http.StatusUnsupportedMediaType, model.ErrCodeValidationError, "Content-Type must be application/json")
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil || !strings.EqualFold(mediaType, "application/json") {
+		return model.NewAppError(http.StatusUnsupportedMediaType, model.ErrCodeValidationError, "Content-Type must be application/json")
+	}
+	return nil
+}
+
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	if err := requireJSONContentType(r); err != nil {
+		return err
+	}
 	if r.Body == nil {
 		return model.ErrValidation("Request body is required")
 	}
@@ -146,20 +163,37 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 }
 
 func decodeOptionalJSON(w http.ResponseWriter, r *http.Request, dst any) error {
-	if r.Body == nil {
+	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if ct != "" {
+		if err := requireJSONContentType(r); err != nil {
+			return err
+		}
+	}
+	if r.Body == nil || r.Body == http.NoBody {
 		return nil
 	}
 	limited := http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
-	dec := json.NewDecoder(limited)
-	if err := dec.Decode(dst); err != nil {
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
+	raw, err := io.ReadAll(limited)
+	if err != nil {
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) {
 			return maxBytesErr
 		}
 		return model.ErrValidation("Malformed JSON request body")
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	if ct == "" {
+		return requireJSONContentType(r)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := dec.Decode(dst); err != nil {
+		return model.ErrValidation("Malformed JSON request body")
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return model.ErrValidation("Unexpected trailing data in JSON request body")
 	}
 	return nil
 }

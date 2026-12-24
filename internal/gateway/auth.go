@@ -91,6 +91,11 @@ func (g *gateway) handleHealth(w http.ResponseWriter, r *http.Request) {
 		httpStatus = http.StatusServiceUnavailable
 	}
 
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(httpStatus)
+		return
+	}
 	writeJSON(w, httpStatus, resp)
 }
 
@@ -180,6 +185,10 @@ func (g *gateway) recordUserOriginCountry(ctx context.Context, r *http.Request, 
 }
 
 func (g *gateway) handleRegister(w http.ResponseWriter, r *http.Request) {
+	if !g.allowAuthAttempt(w, r) {
+		return
+	}
+
 	var req registerRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)

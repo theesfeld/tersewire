@@ -87,10 +87,11 @@ func (s *Service) ExportAccountData(ctx context.Context, userID int64) (*model.A
 }
 
 // RunAutoDelete soft-deletes live posts older than each author's configured users.auto_delete_days
-// (when auto_delete_days > 0), strictly preserving each user's pinned_post_id, and atomically
-// decrements users.post_count and referenced parent/target post reply_count, repost_count, and
-// quote_count. After committing, invokes the registered AutoDeleteHook (if any) with a bounded
-// shutdown-safe context for each deleted post and its referenced parent/target post IDs.
+// (when auto_delete_days > 0), strictly preserving each user's pinned_post_id, cascades soft-deletion
+// to any live bare reposts targeting those doomed posts, and atomically decrements referenced
+// parent/target post counters (sorted posts id ASC) followed by users.post_count (sorted users id ASC).
+// After committing, invokes the registered AutoDeleteHook (if any) with a bounded shutdown-safe
+// context for each deleted post (including cascaded bare reposts) and its related post IDs.
 // Returns the total count of soft-deleted posts.
 func (s *Service) RunAutoDelete(ctx context.Context) (int64, error) {
 	tx, err := s.db.Begin(ctx)
@@ -99,31 +100,89 @@ func (s *Service) RunAutoDelete(ctx context.Context) (int64, error) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	rows, err := tx.Query(ctx, `
-		WITH doomed AS (
-			UPDATE posts p
-			SET deleted_at = NOW()
-			FROM users u
-			WHERE p.author_id = u.id
-			  AND u.auto_delete_days > 0
-			  AND p.deleted_at IS NULL
-			  AND p.id IS DISTINCT FROM u.pinned_post_id
-			  AND p.created_at < NOW() - make_interval(days => u.auto_delete_days)
-			RETURNING p.id, p.author_id, p.in_reply_to_post_id, p.repost_of_id, p.quote_of_id
-		),
-		per_author AS (
-			SELECT author_id, COUNT(*)::int AS cnt
-			FROM doomed
-			GROUP BY author_id
-		),
-		updated_users AS (
-			UPDATE users u
-			SET post_count = GREATEST(u.post_count - pa.cnt, 0)
-			FROM per_author pa
-			WHERE u.id = pa.author_id
-		)
-		SELECT id, author_id, in_reply_to_post_id, repost_of_id, quote_of_id FROM doomed
+	// 1. Identify candidate doomed posts and their immutable parent/target IDs so we can
+	// lock all involved post rows in strict global posts.id ASC order before any UPDATE.
+	candRows, err := tx.Query(ctx, `
+		SELECT p.id, p.in_reply_to_post_id, p.repost_of_id, p.quote_of_id
+		FROM posts p
+		JOIN users u ON u.id = p.author_id
+		WHERE u.auto_delete_days > 0
+		  AND p.deleted_at IS NULL
+		  AND p.id IS DISTINCT FROM u.pinned_post_id
+		  AND p.created_at < NOW() - make_interval(days => u.auto_delete_days)
 	`)
+	if err != nil {
+		return 0, fmt.Errorf("select auto-delete candidates: %w", err)
+	}
+
+	candidateIDs := make([]int64, 0)
+	lockPostSet := make(map[int64]struct{})
+	for candRows.Next() {
+		var (
+			pid         int64
+			inReplyToID *int64
+			repostOfID  *int64
+			quoteOfID   *int64
+		)
+		if scanErr := candRows.Scan(&pid, &inReplyToID, &repostOfID, &quoteOfID); scanErr != nil {
+			candRows.Close()
+			return 0, fmt.Errorf("scan auto-delete candidate: %w", scanErr)
+		}
+		candidateIDs = append(candidateIDs, pid)
+		lockPostSet[pid] = struct{}{}
+		if inReplyToID != nil && *inReplyToID > 0 {
+			lockPostSet[*inReplyToID] = struct{}{}
+		}
+		if repostOfID != nil && *repostOfID > 0 {
+			lockPostSet[*repostOfID] = struct{}{}
+		}
+		if quoteOfID != nil && *quoteOfID > 0 {
+			lockPostSet[*quoteOfID] = struct{}{}
+		}
+	}
+	if err := candRows.Err(); err != nil {
+		candRows.Close()
+		return 0, fmt.Errorf("iterate auto-delete candidates: %w", err)
+	}
+	candRows.Close()
+
+	if len(candidateIDs) == 0 {
+		if err := tx.Commit(ctx); err != nil {
+			return 0, fmt.Errorf("commit empty auto-delete tx: %w", err)
+		}
+		return 0, nil
+	}
+
+	lockPostIDs := make([]int64, 0, len(lockPostSet))
+	for pid := range lockPostSet {
+		lockPostIDs = append(lockPostIDs, pid)
+	}
+	slices.Sort(lockPostIDs)
+
+	// 2. Acquire row locks on all candidate posts and their parent/target posts in strict id ASC order.
+	if _, err := tx.Exec(ctx, `
+		SELECT id
+		FROM posts
+		WHERE id = ANY($1::bigint[])
+		ORDER BY id ASC
+		FOR UPDATE
+	`, lockPostIDs); err != nil {
+		return 0, fmt.Errorf("lock posts for auto-delete: %w", err)
+	}
+
+	// 3. Soft-delete all still-eligible candidate posts (re-checking deleted_at and pinned_post_id).
+	rows, err := tx.Query(ctx, `
+		UPDATE posts p
+		SET deleted_at = NOW()
+		FROM users u
+		WHERE p.id = ANY($1::bigint[])
+		  AND p.author_id = u.id
+		  AND u.auto_delete_days > 0
+		  AND p.deleted_at IS NULL
+		  AND p.id IS DISTINCT FROM u.pinned_post_id
+		  AND p.created_at < NOW() - make_interval(days => u.auto_delete_days)
+		RETURNING p.id, p.author_id, p.in_reply_to_post_id, p.repost_of_id, p.quote_of_id
+	`, candidateIDs)
 	if err != nil {
 		return 0, fmt.Errorf("run auto-delete posts: %w", err)
 	}
@@ -133,24 +192,29 @@ func (s *Service) RunAutoDelete(ctx context.Context) (int64, error) {
 		authorID       int64
 		relatedPostIDs []int64
 	}
-	deleted := make([]deletedPost, 0)
+	deleted := make([]deletedPost, 0, len(candidateIDs))
+	doomedPostIDs := make([]int64, 0, len(candidateIDs))
 	replyDeltas := make(map[int64]int32)
 	repostDeltas := make(map[int64]int32)
 	quoteDeltas := make(map[int64]int32)
 	affectedTargets := make(map[int64]struct{})
+	userDecs := make(map[int64]int32)
 
 	for rows.Next() {
 		var (
-			postID        int64
-			authorID      int64
-			inReplyToID   *int64
-			repostOfID    *int64
-			quoteOfID     *int64
+			postID      int64
+			authorID    int64
+			inReplyToID *int64
+			repostOfID  *int64
+			quoteOfID   *int64
 		)
 		if scanErr := rows.Scan(&postID, &authorID, &inReplyToID, &repostOfID, &quoteOfID); scanErr != nil {
 			rows.Close()
 			return 0, fmt.Errorf("scan auto-deleted post: %w", scanErr)
 		}
+
+		doomedPostIDs = append(doomedPostIDs, postID)
+		userDecs[authorID]++
 
 		var related []int64
 		appendUnique := func(id int64) {
@@ -189,6 +253,55 @@ func (s *Service) RunAutoDelete(ctx context.Context) (int64, error) {
 	}
 	rows.Close()
 
+	// 4. Cascade soft-delete any live bare reposts targeting the doomed posts (locked in id ASC order).
+	if len(doomedPostIDs) > 0 {
+		repostRows, err := tx.Query(ctx, `
+			WITH doomed_reposts AS (
+				SELECT id
+				FROM posts
+				WHERE repost_of_id = ANY($1::bigint[])
+				  AND deleted_at IS NULL
+				ORDER BY id ASC
+				FOR UPDATE
+			)
+			UPDATE posts p
+			SET deleted_at = NOW()
+			FROM doomed_reposts dr
+			WHERE p.id = dr.id
+			RETURNING p.id, p.author_id, p.repost_of_id
+		`, doomedPostIDs)
+		if err != nil {
+			return 0, fmt.Errorf("cascade auto-delete bare reposts: %w", err)
+		}
+		for repostRows.Next() {
+			var (
+				repostID   int64
+				reposterID int64
+				targetID   *int64
+			)
+			if scanErr := repostRows.Scan(&repostID, &reposterID, &targetID); scanErr != nil {
+				repostRows.Close()
+				return 0, fmt.Errorf("scan cascaded auto-delete bare repost: %w", scanErr)
+			}
+			userDecs[reposterID]++
+			var related []int64
+			if targetID != nil && *targetID > 0 {
+				related = []int64{*targetID}
+			}
+			deleted = append(deleted, deletedPost{
+				postID:         repostID,
+				authorID:       reposterID,
+				relatedPostIDs: related,
+			})
+		}
+		if err := repostRows.Err(); err != nil {
+			repostRows.Close()
+			return 0, fmt.Errorf("iterate cascaded auto-delete bare reposts: %w", err)
+		}
+		repostRows.Close()
+	}
+
+	// 5. Decrement parent/target post counters sorted by posts.id ASC FIRST (before updating users).
 	if len(affectedTargets) > 0 {
 		targetIDs := make([]int64, 0, len(affectedTargets))
 		for tid := range affectedTargets {
@@ -196,25 +309,35 @@ func (s *Service) RunAutoDelete(ctx context.Context) (int64, error) {
 		}
 		slices.Sort(targetIDs)
 
-		replyDecs := make([]int32, len(targetIDs))
-		repostDecs := make([]int32, len(targetIDs))
-		quoteDecs := make([]int32, len(targetIDs))
-		for i, tid := range targetIDs {
-			replyDecs[i] = replyDeltas[tid]
-			repostDecs[i] = repostDeltas[tid]
-			quoteDecs[i] = quoteDeltas[tid]
+		for _, tid := range targetIDs {
+			if _, err := tx.Exec(ctx, `
+				UPDATE posts
+				SET reply_count  = GREATEST(reply_count - $2, 0),
+				    repost_count = GREATEST(repost_count - $3, 0),
+				    quote_count  = GREATEST(quote_count - $4, 0)
+				WHERE id = $1
+			`, tid, replyDeltas[tid], repostDeltas[tid], quoteDeltas[tid]); err != nil {
+				return 0, fmt.Errorf("decrement auto-delete parent counters: %w", err)
+			}
 		}
+	}
 
-		if _, err := tx.Exec(ctx, `
-			UPDATE posts p
-			SET reply_count  = GREATEST(p.reply_count - d.reply_dec, 0),
-			    repost_count = GREATEST(p.repost_count - d.repost_dec, 0),
-			    quote_count  = GREATEST(p.quote_count - d.quote_dec, 0)
-			FROM unnest($1::bigint[], $2::int[], $3::int[], $4::int[])
-			     AS d(id, reply_dec, repost_dec, quote_dec)
-			WHERE p.id = d.id
-		`, targetIDs, replyDecs, repostDecs, quoteDecs); err != nil {
-			return 0, fmt.Errorf("decrement auto-delete parent counters: %w", err)
+	// 6. Decrement users.post_count (doomed authors + cascaded bare reposters) sorted by users.id ASC.
+	if len(userDecs) > 0 {
+		userIDs := make([]int64, 0, len(userDecs))
+		for uid := range userDecs {
+			userIDs = append(userIDs, uid)
+		}
+		slices.Sort(userIDs)
+
+		for _, uid := range userIDs {
+			if _, err := tx.Exec(ctx, `
+				UPDATE users
+				SET post_count = GREATEST(post_count - $2, 0)
+				WHERE id = $1
+			`, uid, userDecs[uid]); err != nil {
+				return 0, fmt.Errorf("decrement auto-delete user post_count: %w", err)
+			}
 		}
 	}
 

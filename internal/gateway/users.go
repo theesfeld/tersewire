@@ -201,11 +201,64 @@ func (g *gateway) handleUserPosts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, page)
 }
 
+func (g *gateway) checkSocialGraphAccess(w http.ResponseWriter, r *http.Request, target *model.User, viewerID *int64) bool {
+	if target.SuspendedAt != nil {
+		writeError(w, model.ErrNotFound("User not found"))
+		return false
+	}
+
+	var vID int64
+	if viewerID != nil {
+		vID = *viewerID
+	}
+
+	if vID != 0 && vID != target.ID && g.svc.Flock != nil {
+		blocked, err := g.svc.Flock.IsBlockedEitherWay(r.Context(), vID, target.ID)
+		if err != nil {
+			writeError(w, err)
+			return false
+		}
+		if blocked {
+			writeJSON(w, http.StatusOK, model.CursorPage[model.User]{
+				Items:   []model.User{},
+				HasMore: false,
+			})
+			return false
+		}
+	}
+
+	if target.IsProtected && g.isProtectedAccountsEnabled() && vID != target.ID {
+		allowed := false
+		if vID != 0 && g.svc.Flock != nil {
+			following, err := g.svc.Flock.IsFollowing(r.Context(), vID, target.ID)
+			if err != nil {
+				writeError(w, err)
+				return false
+			}
+			allowed = following
+		}
+		if !allowed {
+			writeJSON(w, http.StatusOK, model.CursorPage[model.User]{
+				Items:   []model.User{},
+				HasMore: false,
+			})
+			return false
+		}
+	}
+
+	return true
+}
+
 func (g *gateway) handleUserFollowers(w http.ResponseWriter, r *http.Request) {
 	handle := chi.URLParam(r, "handle")
 	target, err := g.svc.Gizmoduck.GetByHandle(r.Context(), handle)
 	if err != nil {
 		writeError(w, err)
+		return
+	}
+
+	viewerID := viewerIDFromContext(r.Context())
+	if !g.checkSocialGraphAccess(w, r, target, viewerID) {
 		return
 	}
 
@@ -221,7 +274,7 @@ func (g *gateway) handleUserFollowers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	users, err := g.hydrateOrderedUsers(r.Context(), ids, viewerIDFromContext(r.Context()))
+	users, err := g.hydrateOrderedUsers(r.Context(), ids, viewerID)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -245,6 +298,11 @@ func (g *gateway) handleUserFollowing(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	viewerID := viewerIDFromContext(r.Context())
+	if !g.checkSocialGraphAccess(w, r, target, viewerID) {
+		return
+	}
+
 	cursor, limit, err := parseCursorAndLimit(r, defaultPageLimit)
 	if err != nil {
 		writeError(w, err)
@@ -257,7 +315,7 @@ func (g *gateway) handleUserFollowing(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	users, err := g.hydrateOrderedUsers(r.Context(), ids, viewerIDFromContext(r.Context()))
+	users, err := g.hydrateOrderedUsers(r.Context(), ids, viewerID)
 	if err != nil {
 		writeError(w, err)
 		return

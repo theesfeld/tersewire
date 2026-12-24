@@ -77,6 +77,45 @@ const POLL_DURATION_OPTIONS: ReadonlyArray<{ label: string; minutes: number }> =
   { label: '7d', minutes: 10080 },
 ];
 
+interface PopoverCoords {
+  top: number;
+  left: number;
+}
+
+const POPOVER_MARGIN = 12;
+const POPOVER_GAP = 8;
+const EMOJI_PICKER_WIDTH = 320;
+const EMOJI_PICKER_HEIGHT = 360;
+const SCHEDULE_POPOVER_WIDTH = 272;
+const SCHEDULE_POPOVER_HEIGHT = 176;
+
+function computePopoverPosition(
+  triggerEl: HTMLElement,
+  desiredWidth: number,
+  desiredHeight: number,
+): PopoverCoords {
+  const rect = triggerEl.getBoundingClientRect();
+  const vw = document.documentElement.clientWidth || window.innerWidth;
+  const vh = window.innerHeight;
+  const effectiveWidth = Math.min(desiredWidth, Math.max(0, vw - POPOVER_MARGIN * 2));
+  const maxLeft = Math.max(POPOVER_MARGIN, vw - effectiveWidth - POPOVER_MARGIN);
+  const left = Math.min(Math.max(POPOVER_MARGIN, rect.left), maxLeft);
+
+  const spaceBelow = vh - rect.bottom - POPOVER_GAP - POPOVER_MARGIN;
+  const spaceAbove = rect.top - POPOVER_GAP - POPOVER_MARGIN;
+
+  let top: number;
+  if (spaceBelow >= desiredHeight || spaceBelow >= spaceAbove) {
+    const idealTop = rect.bottom + POPOVER_GAP;
+    const maxTop = Math.max(POPOVER_MARGIN, vh - desiredHeight - POPOVER_MARGIN);
+    top = Math.min(idealTop, maxTop);
+  } else {
+    top = Math.max(POPOVER_MARGIN, rect.top - POPOVER_GAP - desiredHeight);
+  }
+
+  return { top, left };
+}
+
 let draftCounter = 0;
 
 function PollBarsIcon({ size = 20 }: { size?: number }) {
@@ -158,7 +197,10 @@ export function Composer({
   const [isDragging, setIsDragging] = useState(false);
 
   const [emojiOpen, setEmojiOpen] = useState(false);
-  const [emojiPlacement, setEmojiPlacement] = useState<'bottom' | 'top'>('bottom');
+  const [emojiCoords, setEmojiCoords] = useState<PopoverCoords>({
+    top: 0,
+    left: POPOVER_MARGIN,
+  });
 
   // Native Poll Builder state
   const [pollOpen, setPollOpen] = useState(false);
@@ -167,6 +209,10 @@ export function Composer({
 
   // Schedule Post popover state
   const [scheduleOpen, setScheduleOpen] = useState(false);
+  const [scheduleCoords, setScheduleCoords] = useState<PopoverCoords>({
+    top: 0,
+    left: POPOVER_MARGIN,
+  });
   const [scheduleValue, setScheduleValue] = useState<string>(() => defaultScheduleInputValue());
 
   // ALT text mini-modal state
@@ -177,6 +223,8 @@ export function Composer({
   const mirrorRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const emojiButtonRef = useRef<HTMLButtonElement>(null);
+  const emojiPopoverRef = useRef<HTMLDivElement>(null);
+  const scheduleButtonRef = useRef<HTMLButtonElement>(null);
   const schedulePopoverRef = useRef<HTMLDivElement>(null);
   const dragDepthRef = useRef(0);
   const selectionRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
@@ -420,10 +468,12 @@ export function Composer({
     // If text did not change, nothing to re-upload
     if (trimmed === target.altText) return;
 
+    const previousAltText = target.altText;
+
     setAttachments((prev) =>
       prev.map((item) =>
         item.localId === targetId
-          ? { ...item, altText: trimmed, uploading: true }
+          ? { ...item, uploading: true }
           : item,
       ),
     );
@@ -444,7 +494,9 @@ export function Composer({
       if (!activeDraftIdsRef.current.has(targetId)) return;
       setAttachments((prev) =>
         prev.map((item) =>
-          item.localId === targetId ? { ...item, uploading: false } : item,
+          item.localId === targetId
+            ? { ...item, altText: previousAltText, uploading: false }
+            : item,
         ),
       );
       const message =
@@ -541,12 +593,32 @@ export function Composer({
     if (!requireAuth()) return;
     syncSelection();
     if (!emojiOpen && emojiButtonRef.current) {
-      const rect = emojiButtonRef.current.getBoundingClientRect();
-      const spaceBelow = window.innerHeight - rect.bottom;
-      const spaceAbove = rect.top;
-      setEmojiPlacement(spaceBelow < 380 && spaceAbove > 380 ? 'top' : 'bottom');
+      setEmojiCoords(
+        computePopoverPosition(
+          emojiButtonRef.current,
+          EMOJI_PICKER_WIDTH,
+          EMOJI_PICKER_HEIGHT,
+        ),
+      );
     }
+    setScheduleOpen(false);
     setEmojiOpen((prev) => !prev);
+  }
+
+  function handleToggleSchedulePopover() {
+    if (!requireAuth()) return;
+    if (!scheduleOpen && scheduleButtonRef.current) {
+      setScheduleCoords(
+        computePopoverPosition(
+          scheduleButtonRef.current,
+          SCHEDULE_POPOVER_WIDTH,
+          SCHEDULE_POPOVER_HEIGHT,
+        ),
+      );
+    }
+    setEmojiOpen(false);
+    setScheduleValue((prev) => prev || defaultScheduleInputValue());
+    setScheduleOpen((prev) => !prev);
   }
 
   function handleSelectEmoji(emoji: string) {
@@ -583,22 +655,98 @@ export function Composer({
     setPollOpen(false);
     setPollOptions(['', '']);
     setPollDurationMin(1440);
+    setEmojiOpen(false);
     setScheduleOpen(false);
     setScheduleValue(defaultScheduleInputValue());
     setSubmitError(null);
   }
 
-  // Outside-click & Escape dismissal for Schedule popover
+  // Keep portaled EmojiPicker anchored and clamped on resize/scroll
+  useLayoutEffect(() => {
+    if (!emojiOpen) return;
+
+    const updatePosition = () => {
+      const trigger = emojiButtonRef.current;
+      if (!trigger) return;
+      const width = emojiPopoverRef.current?.offsetWidth || EMOJI_PICKER_WIDTH;
+      const height = emojiPopoverRef.current?.offsetHeight || EMOJI_PICKER_HEIGHT;
+      setEmojiCoords(computePopoverPosition(trigger, width, height));
+    };
+
+    updatePosition();
+    window.addEventListener('resize', updatePosition);
+    window.addEventListener('scroll', updatePosition, true);
+    return () => {
+      window.removeEventListener('resize', updatePosition);
+      window.removeEventListener('scroll', updatePosition, true);
+    };
+  }, [emojiOpen]);
+
+  // Keep portaled Schedule popover anchored and clamped on resize/scroll
+  useLayoutEffect(() => {
+    if (!scheduleOpen) return;
+
+    const updatePosition = () => {
+      const trigger = scheduleButtonRef.current;
+      if (!trigger) return;
+      const width = schedulePopoverRef.current?.offsetWidth || SCHEDULE_POPOVER_WIDTH;
+      const height = schedulePopoverRef.current?.offsetHeight || SCHEDULE_POPOVER_HEIGHT;
+      setScheduleCoords(computePopoverPosition(trigger, width, height));
+    };
+
+    updatePosition();
+    window.addEventListener('resize', updatePosition);
+    window.addEventListener('scroll', updatePosition, true);
+    return () => {
+      window.removeEventListener('resize', updatePosition);
+      window.removeEventListener('scroll', updatePosition, true);
+    };
+  }, [scheduleOpen]);
+
+  // Outside-click & Escape dismissal for portaled EmojiPicker
+  useEffect(() => {
+    if (!emojiOpen) return;
+
+    function handleMouseDown(event: MouseEvent) {
+      const target = event.target as Node;
+      if (
+        emojiPopoverRef.current?.contains(target) ||
+        emojiButtonRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setEmojiOpen(false);
+    }
+
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setEmojiOpen(false);
+      }
+    }
+
+    document.addEventListener('mousedown', handleMouseDown);
+    document.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown);
+      document.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [emojiOpen]);
+
+  // Outside-click & Escape dismissal for portaled Schedule popover
   useEffect(() => {
     if (!scheduleOpen) return;
 
     function handleMouseDown(event: MouseEvent) {
+      const target = event.target as Node;
       if (
-        schedulePopoverRef.current &&
-        !schedulePopoverRef.current.contains(event.target as Node)
+        schedulePopoverRef.current?.contains(target) ||
+        scheduleButtonRef.current?.contains(target)
       ) {
-        setScheduleOpen(false);
+        return;
       }
+      setScheduleOpen(false);
     }
 
     function handleKeyDown(event: KeyboardEvent) {
@@ -885,6 +1033,78 @@ export function Composer({
                   }`}
                 />
               </div>
+            </div>
+          </div>,
+          document.body,
+        )
+      : null;
+
+  const emojiPortal =
+    emojiOpen && typeof document !== 'undefined'
+      ? createPortal(
+          <div
+            ref={emojiPopoverRef}
+            data-composer-popover="true"
+            onClick={(event) => event.stopPropagation()}
+            style={{
+              top: `${emojiCoords.top}px`,
+              left: `${emojiCoords.left}px`,
+            }}
+            className="fixed z-[120]"
+          >
+            <EmojiPicker onSelect={handleSelectEmoji} />
+          </div>,
+          document.body,
+        )
+      : null;
+
+  const schedulePortal =
+    scheduleOpen && typeof document !== 'undefined'
+      ? createPortal(
+          <div
+            ref={schedulePopoverRef}
+            data-composer-popover="true"
+            role="dialog"
+            aria-label="Schedule post"
+            onClick={(event) => event.stopPropagation()}
+            style={{
+              top: `${scheduleCoords.top}px`,
+              left: `${scheduleCoords.left}px`,
+            }}
+            className="tw-popover tw-fade-in fixed z-[120] w-[272px] max-w-[calc(100%-24px)] p-3.5"
+          >
+            <div className="mb-2 text-[14px] font-bold text-[var(--text-primary)]">
+              Schedule post
+            </div>
+            <label
+              htmlFor="tw-schedule-datetime"
+              className="mb-1 block text-[12px] text-[var(--text-secondary)]"
+            >
+              Publish date &amp; time
+            </label>
+            <input
+              id="tw-schedule-datetime"
+              type="datetime-local"
+              value={scheduleValue}
+              onChange={(event) => setScheduleValue(event.target.value)}
+              className="w-full rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-primary)] px-2.5 py-1.5 text-[13px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+            />
+            <div className="mt-3 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setScheduleOpen(false)}
+                className="h-8 rounded-full border border-[var(--border-subtle)] bg-transparent px-3 text-[13px] font-bold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={!canSaveDraft || savingDraft}
+                onClick={() => void handleSchedulePost()}
+                className="h-8 rounded-full border-0 bg-[var(--accent)] px-3.5 text-[13px] font-bold text-[var(--accent-text-on)] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {savingDraft ? 'Saving…' : 'Schedule'}
+              </button>
             </div>
           </div>,
           document.body,
@@ -1278,86 +1498,39 @@ export function Composer({
                 <button
                   ref={emojiButtonRef}
                   type="button"
-                  onMouseDown={(event) => event.stopPropagation()}
                   onClick={(event) => {
                     event.stopPropagation();
-                    setScheduleOpen(false);
                     handleToggleEmojiPicker();
                   }}
                   aria-haspopup="dialog"
                   aria-expanded={emojiOpen}
                   aria-label="Add emoji"
                   title="Emoji"
-                  className="flex h-[34px] w-[34px] items-center justify-center rounded-full text-[var(--accent)] transition-colors hover:bg-[var(--accent-tint)]"
+                  className={`flex h-[34px] w-[34px] items-center justify-center rounded-full text-[var(--accent)] transition-colors hover:bg-[var(--accent-tint)] ${
+                    emojiOpen ? 'bg-[var(--accent-tint)]' : ''
+                  }`}
                 >
                   <EmojiIcon size={20} />
                 </button>
 
-                {/* Schedule Post Popover */}
-                <div ref={schedulePopoverRef} className="relative">
-                  <button
-                    type="button"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      if (!requireAuth()) return;
-                      setEmojiOpen(false);
-                      setScheduleValue((prev) => prev || defaultScheduleInputValue());
-                      setScheduleOpen((prev) => !prev);
-                    }}
-                    aria-haspopup="dialog"
-                    aria-expanded={scheduleOpen}
-                    aria-label="Schedule post"
-                    title="Schedule post"
-                    className={`flex h-[34px] w-[34px] items-center justify-center rounded-full text-[var(--accent)] transition-colors hover:bg-[var(--accent-tint)] ${
-                      scheduleOpen ? 'bg-[var(--accent-tint)]' : ''
-                    }`}
-                  >
-                    <CalendarIcon size={19} />
-                  </button>
-
-                  {scheduleOpen && (
-                    <div
-                      role="dialog"
-                      aria-label="Schedule post"
-                      onClick={(event) => event.stopPropagation()}
-                      className="tw-popover tw-fade-in absolute left-0 top-full z-[var(--z-popover)] mt-2 w-[272px] p-3.5"
-                    >
-                      <div className="mb-2 text-[14px] font-bold text-[var(--text-primary)]">
-                        Schedule post
-                      </div>
-                      <label
-                        htmlFor="tw-schedule-datetime"
-                        className="mb-1 block text-[12px] text-[var(--text-secondary)]"
-                      >
-                        Publish date &amp; time
-                      </label>
-                      <input
-                        id="tw-schedule-datetime"
-                        type="datetime-local"
-                        value={scheduleValue}
-                        onChange={(event) => setScheduleValue(event.target.value)}
-                        className="w-full rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-primary)] px-2.5 py-1.5 text-[13px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-                      />
-                      <div className="mt-3 flex items-center justify-end gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setScheduleOpen(false)}
-                          className="h-8 rounded-full border border-[var(--border-subtle)] bg-transparent px-3 text-[13px] font-bold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
-                        >
-                          Cancel
-                        </button>
-                        <button
-                          type="button"
-                          disabled={!canSaveDraft || savingDraft}
-                          onClick={() => void handleSchedulePost()}
-                          className="h-8 rounded-full border-0 bg-[var(--accent)] px-3.5 text-[13px] font-bold text-[var(--accent-text-on)] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
-                        >
-                          {savingDraft ? 'Saving…' : 'Schedule'}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
+                {/* Schedule Post */}
+                <button
+                  ref={scheduleButtonRef}
+                  type="button"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    handleToggleSchedulePopover();
+                  }}
+                  aria-haspopup="dialog"
+                  aria-expanded={scheduleOpen}
+                  aria-label="Schedule post"
+                  title="Schedule post"
+                  className={`flex h-[34px] w-[34px] items-center justify-center rounded-full text-[var(--accent)] transition-colors hover:bg-[var(--accent-tint)] ${
+                    scheduleOpen ? 'bg-[var(--accent-tint)]' : ''
+                  }`}
+                >
+                  <CalendarIcon size={19} />
+                </button>
 
                 {/* Save Draft */}
                 <button
@@ -1373,19 +1546,6 @@ export function Composer({
                 >
                   <DraftSaveIcon size={19} />
                 </button>
-
-                {emojiOpen && (
-                  <div
-                    className={`absolute left-0 z-[var(--z-popover)] ${
-                      emojiPlacement === 'top' ? 'bottom-full mb-2' : 'top-full mt-2'
-                    }`}
-                  >
-                    <EmojiPicker
-                      onSelect={handleSelectEmoji}
-                      onClose={() => setEmojiOpen(false)}
-                    />
-                  </div>
-                )}
               </div>
 
               {/* Right Cluster: CharacterRing + Divider + Post Pill */}
@@ -1433,6 +1593,8 @@ export function Composer({
         </div>
       </form>
 
+      {emojiPortal}
+      {schedulePortal}
       {altModal}
     </>
   );

@@ -1445,3 +1445,237 @@ func equalInt64Slice(a, b []int64) bool {
 	return true
 }
 
+func TestRunAutoDeleteCascadesBareRepostsAndHook(t *testing.T) {
+	env := setupPowerEnv(t)
+	alice := env.createUser(t, "alice_autodel_rp")
+	bob := env.createUser(t, "bob_autodel_rp")
+	carol := env.createUser(t, "carol_autodel_rp")
+
+	if _, err := env.pool.Exec(env.ctx, `UPDATE users SET auto_delete_days = 30 WHERE id = $1`, alice); err != nil {
+		t.Fatalf("set alice auto_delete_days: %v", err)
+	}
+
+	now := time.Now().UTC()
+	oldPost := env.createPost(t, alice, "Alice old post", now.Add(-45*24*time.Hour))
+
+	// Bob and Carol recently bare-reposted Alice's old post (neither has auto-delete enabled).
+	bobRepost := env.sf.MustNextID()
+	carolRepost := env.sf.MustNextID()
+	if _, err := env.pool.Exec(env.ctx, `
+		INSERT INTO posts (id, author_id, body, entities, conversation_id, repost_of_id, created_at)
+		VALUES
+			($1, $2, '', '{"mentions":[],"hashtags":[],"urls":[]}'::jsonb, $1, $3, $4),
+			($5, $6, '', '{"mentions":[],"hashtags":[],"urls":[]}'::jsonb, $5, $3, $4)
+	`, bobRepost, bob, oldPost, now.Add(-1*time.Hour), carolRepost, carol); err != nil {
+		t.Fatalf("insert bare reposts: %v", err)
+	}
+	if _, err := env.pool.Exec(env.ctx, `
+		UPDATE users SET post_count = 1 WHERE id = ANY($1::bigint[])
+	`, []int64{alice, bob, carol}); err != nil {
+		t.Fatalf("set initial post_counts: %v", err)
+	}
+
+	var (
+		hookMu      sync.Mutex
+		hookSeen    = map[int64]int64{}
+		hookRelated = map[int64][]int64{}
+	)
+	env.svc.SetAutoDeleteHook(func(_ context.Context, postID, authorID int64, relatedPostIDs []int64) {
+		hookMu.Lock()
+		defer hookMu.Unlock()
+		hookSeen[postID] = authorID
+		hookRelated[postID] = append([]int64(nil), relatedPostIDs...)
+	})
+
+	deleted, err := env.svc.RunAutoDelete(env.ctx)
+	if err != nil {
+		t.Fatalf("RunAutoDelete: %v", err)
+	}
+	if deleted != 3 {
+		t.Fatalf("expected 3 soft-deleted posts (1 doomed + 2 cascaded bare reposts), got %d", deleted)
+	}
+
+	// All 3 posts must be soft-deleted.
+	var liveCount int
+	if err := env.pool.QueryRow(env.ctx, `
+		SELECT COUNT(*) FROM posts WHERE id = ANY($1::bigint[]) AND deleted_at IS NULL
+	`, []int64{oldPost, bobRepost, carolRepost}).Scan(&liveCount); err != nil {
+		t.Fatalf("query live posts: %v", err)
+	}
+	if liveCount != 0 {
+		t.Fatalf("expected 0 live posts after cascade auto-delete, got %d", liveCount)
+	}
+
+	// All 3 users' post_count must be decremented to 0.
+	for _, tc := range []struct {
+		name string
+		uid  int64
+	}{
+		{"alice", alice},
+		{"bob", bob},
+		{"carol", carol},
+	} {
+		var pc int
+		if err := env.pool.QueryRow(env.ctx, `SELECT post_count FROM users WHERE id = $1`, tc.uid).Scan(&pc); err != nil {
+			t.Fatalf("query %s post_count: %v", tc.name, err)
+		}
+		if pc != 0 {
+			t.Fatalf("expected %s post_count=0 after cascade auto-delete, got %d", tc.name, pc)
+		}
+	}
+
+	// AutoDeleteHook must have been invoked for oldPost AND both cascaded bare reposts.
+	hookMu.Lock()
+	defer hookMu.Unlock()
+	if hookSeen[oldPost] != alice || hookSeen[bobRepost] != bob || hookSeen[carolRepost] != carol {
+		t.Fatalf("unexpected AutoDeleteHook invocations: %+v", hookSeen)
+	}
+	if !equalInt64Slice(hookRelated[bobRepost], []int64{oldPost}) || !equalInt64Slice(hookRelated[carolRepost], []int64{oldPost}) {
+		t.Fatalf("expected cascaded bare repost hooks to include target %d, got bob=%v carol=%v", oldPost, hookRelated[bobRepost], hookRelated[carolRepost])
+	}
+}
+
+func TestPinListVsUpdateListPrivateQuotaRace(t *testing.T) {
+	env := setupPowerEnv(t)
+	alice := env.createUser(t, "alice_pinrace")
+	bob := env.createUser(t, "bob_pinrace")
+
+	// 1. Stale/invisible private list pin row must NOT consume Bob's 5-pin visible quota.
+	stalePriv, err := env.svc.CreateList(env.ctx, alice, "Stale Private", "", true)
+	if err != nil {
+		t.Fatalf("CreateList stalePriv: %v", err)
+	}
+	// Simulate a legacy/direct DB stale pin row by Bob on Alice's private list.
+	if _, err := env.pool.Exec(env.ctx, `
+		INSERT INTO user_pinned_lists (user_id, list_id, position) VALUES ($1, $2, 0)
+	`, bob, stalePriv.ID); err != nil {
+		t.Fatalf("seed stale invisible pin: %v", err)
+	}
+
+	var pubLists []*model.UserList
+	for i := 0; i < 6; i++ {
+		l, err := env.svc.CreateList(env.ctx, alice, fmt.Sprintf("Pub Quota %d", i), "", false)
+		if err != nil {
+			t.Fatalf("CreateList pub %d: %v", i, err)
+		}
+		pubLists = append(pubLists, l)
+	}
+	// Bob must be able to pin 5 visible public lists despite the invisible private pin row.
+	for i := 0; i < 5; i++ {
+		if err := env.svc.PinList(env.ctx, bob, pubLists[i].ID); err != nil {
+			t.Fatalf("PinList visible #%d failed unexpectedly: %v", i+1, err)
+		}
+	}
+	// 6th visible list pin MUST be rejected!
+	if err := env.svc.PinList(env.ctx, bob, pubLists[5].ID); !isAppErr(err, http.StatusUnprocessableEntity, model.ErrCodeValidationError) {
+		t.Fatalf("expected 422 validation error on 6th visible pin, got %v", err)
+	}
+	// Unpin all of Bob's pins for the concurrency race test below.
+	for i := 0; i < 5; i++ {
+		_ = env.svc.UnpinList(env.ctx, bob, pubLists[i].ID)
+	}
+
+	// 2. Concurrent race: PinList(bob, L) vs UpdateList(alice, L, isPrivate=true) across 15 rounds.
+	//    In every round, once both finish, Bob MUST have 0 pin rows for the now-private list L!
+	for round := 0; round < 15; round++ {
+		l, err := env.svc.CreateList(env.ctx, alice, fmt.Sprintf("Race List %d", round), "", false)
+		if err != nil {
+			t.Fatalf("CreateList race %d: %v", round, err)
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var pinErr, updErr error
+
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			pinErr = env.svc.PinList(env.ctx, bob, l.ID)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, updErr = env.svc.UpdateList(env.ctx, alice, l.ID, l.Name, l.Description, true)
+		}()
+		close(start)
+		wg.Wait()
+
+		if updErr != nil {
+			t.Fatalf("round %d UpdateList failed: %v", round, updErr)
+		}
+		if pinErr != nil && !isAppErr(pinErr, http.StatusForbidden, model.ErrCodeForbidden) {
+			t.Fatalf("round %d PinList unexpected error (expected nil or 403): %v", round, pinErr)
+		}
+
+		var leaked int
+		if err := env.pool.QueryRow(env.ctx, `
+			SELECT COUNT(*) FROM user_pinned_lists WHERE user_id = $1 AND list_id = $2
+		`, bob, l.ID).Scan(&leaked); err != nil {
+			t.Fatalf("round %d check leaked pin: %v", round, err)
+		}
+		if leaked != 0 {
+			t.Fatalf("round %d leaked non-owner pin row on private list %d", round, l.ID)
+		}
+	}
+}
+
+func TestPublishDueScheduledSingleConnPoolNoDeadlock(t *testing.T) {
+	env := setupPowerEnv(t)
+
+	dbURL := os.Getenv("DATABASE_URL")
+	if dbURL == "" {
+		dbURL = "postgres://tersewire:tersewire@localhost:5432/tersewire?sslmode=disable"
+	}
+	cfg, err := pgxpool.ParseConfig(dbURL)
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	if cfg.ConnConfig.RuntimeParams == nil {
+		cfg.ConnConfig.RuntimeParams = map[string]string{}
+	}
+	cfg.ConnConfig.RuntimeParams["search_path"] = env.schema + ",public"
+	cfg.MaxConns = 1
+	cfg.MinConns = 1
+
+	pool1, err := pgxpool.NewWithConfig(env.ctx, cfg)
+	if err != nil {
+		t.Fatalf("NewWithConfig MaxConns=1: %v", err)
+	}
+	defer pool1.Close()
+
+	svc1 := power.New(pool1, env.sf)
+
+	alice := env.createUser(t, "sched_pool1_act")
+	suspTime := time.Now().UTC()
+	suspUser := env.createUser(t, "sched_pool1_susp", func(o *userOpts) { o.suspendedAt = &suspTime })
+
+	future := time.Now().UTC().Add(10 * time.Minute)
+	dAct, err := svc1.CreateDraft(env.ctx, alice, power.DraftInput{Body: "Active draft", ScheduledAt: &future})
+	if err != nil {
+		t.Fatalf("CreateDraft active: %v", err)
+	}
+	dSusp, err := svc1.CreateDraft(env.ctx, suspUser, power.DraftInput{Body: "Suspended draft", ScheduledAt: &future})
+	if err != nil {
+		t.Fatalf("CreateDraft suspended: %v", err)
+	}
+	if _, err := pool1.Exec(env.ctx, `
+		UPDATE post_drafts SET scheduled_at = NOW() - INTERVAL '2 minutes' WHERE id = ANY($1::bigint[])
+	`, []int64{dAct.ID, dSusp.ID}); err != nil {
+		t.Fatalf("backdate drafts: %v", err)
+	}
+
+	callCtx, cancel := context.WithTimeout(env.ctx, 5*time.Second)
+	defer cancel()
+	published, pubErr := svc1.PublishDueScheduled(callCtx, func(_ context.Context, _ model.PostDraft) (int64, error) {
+		return env.sf.MustNextID(), nil
+	})
+	if published != 1 {
+		t.Fatalf("expected 1 published draft on MaxConns=1 pool, got %d (err=%v)", published, pubErr)
+	}
+	if !isAppErr(pubErr, http.StatusForbidden, model.ErrCodeAccountSuspended) {
+		t.Fatalf("expected ACCOUNT_SUSPENDED for suspended user's draft, got %v", pubErr)
+	}
+}
+
+

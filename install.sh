@@ -647,14 +647,33 @@ EOF
 }
 
 wait_for_health() {
-	log "Waiting up to 20s for Tersewire health check on 127.0.0.1:${PORT}..."
+	if [ "$AUTO_TLS" -eq 1 ] && [ -n "$DOMAIN" ]; then
+		log "Waiting up to 20s for Tersewire HTTPS health check on https://${DOMAIN} (127.0.0.1:443)..."
+	else
+		log "Waiting up to 20s for Tersewire health check on 127.0.0.1:${PORT}..."
+	fi
 	attempt=0
+	acme_http_ready=0
 	while [ "$attempt" -lt 20 ]; do
-		if curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/api/v1/health" >/dev/null 2>&1; then
-			return 0
-		fi
-		if [ "$AUTO_TLS" -eq 1 ]; then
-			if curl -fsSk --max-time 2 "https://127.0.0.1:443/api/v1/health" >/dev/null 2>&1; then
+		if [ "$AUTO_TLS" -eq 1 ] && [ -n "$DOMAIN" ]; then
+			if curl -fsSk --max-time 5 --resolve "${DOMAIN}:443:127.0.0.1" "https://${DOMAIN}/api/v1/health" >/dev/null 2>&1; then
+				return 0
+			fi
+			# If :443 fails only because ACME certificate issuance is pending (e.g. non-public
+			# host or DNS not yet propagated), accept :80 listening/responding after a few tries.
+			http_code="$(curl -sS --max-time 2 -o /dev/null -w '%{http_code}' -H "Host: ${DOMAIN}" "http://127.0.0.1:80/api/v1/health" 2>/dev/null || true)"
+			case "$http_code" in
+				200|301|302|307|308)
+					acme_http_ready=1
+					if [ "$attempt" -ge 3 ]; then
+						warn "HTTPS (:443) certificate issuance for ${DOMAIN} is still pending, but Tersewire is listening and responding on :80 (HTTP ${http_code})."
+						warn "Ensure DNS for ${DOMAIN} points to this host and ports 80/443 are reachable for automatic TLS."
+						return 0
+					fi
+					;;
+			esac
+		else
+			if curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/api/v1/health" >/dev/null 2>&1; then
 				return 0
 			fi
 		fi
@@ -662,10 +681,18 @@ wait_for_health() {
 		sleep 1
 	done
 
+	if [ "$AUTO_TLS" -eq 1 ] && [ -n "$DOMAIN" ] && [ "$acme_http_ready" -eq 1 ]; then
+		warn "HTTPS (:443) certificate issuance for ${DOMAIN} is still pending, but Tersewire is listening on :80."
+		return 0
+	fi
+
 	warn "Tersewire did not become healthy within 20 seconds."
 	if has_systemd; then
 		warn "Recent service logs:"
 		journalctl -u tersewire.service -n 40 --no-pager >&2 || true
+	fi
+	if [ "$AUTO_TLS" -eq 1 ] && [ -n "$DOMAIN" ]; then
+		die "Health check failed at https://${DOMAIN}/api/v1/health (127.0.0.1:443)"
 	fi
 	die "Health check failed at http://127.0.0.1:${PORT}/api/v1/health"
 }

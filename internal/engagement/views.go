@@ -1,10 +1,12 @@
 package engagement
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -46,12 +48,27 @@ return accepted
 `)
 
 // renameDirtyViewsScript atomically swaps views:dirty to a unique flushing key
-// if and only if views:dirty exists.
+// if and only if views:dirty exists, attaching a safety TTL to prevent immortal key leaks.
 var renameDirtyViewsScript = redis.NewScript(`
 if redis.call("EXISTS", KEYS[1]) == 0 then
 	return 0
 end
 redis.call("RENAME", KEYS[1], KEYS[2])
+redis.call("EXPIRE", KEYS[2], 3600)
+return 1
+`)
+
+// restoreFlushingViewsScript atomically merges all hash deltas from a transient
+// flushing key (KEYS[1]) back into views:dirty (KEYS[2]) and deletes KEYS[1].
+var restoreFlushingViewsScript = redis.NewScript(`
+local entries = redis.call("HGETALL", KEYS[1])
+for i = 1, #entries, 2 do
+	local delta = tonumber(entries[i + 1])
+	if delta and delta > 0 then
+		redis.call("HINCRBY", KEYS[2], entries[i], delta)
+	end
+end
+redis.call("DEL", KEYS[1])
 return 1
 `)
 
@@ -111,8 +128,8 @@ func (s *Service) RecordViews(ctx context.Context, postIDs []int64, viewerKey st
 }
 
 // FlushViews atomically rotates views:dirty to a transient flushing hash, applies ONE bulk
-// PostgreSQL UPDATE via unnest, deletes the flushed Redis hash, and invalidates affected
-// post:{id} cache entries. Returns total view increments flushed to PostgreSQL.
+// PostgreSQL UPDATE via unnest in strict post_id ASC lock order, deletes the flushed Redis
+// hash, and invalidates affected post:{id} cache entries. Returns total view increments flushed.
 func (s *Service) FlushViews(ctx context.Context) (int64, error) {
 	if s.rdb == nil {
 		return 0, nil
@@ -131,6 +148,11 @@ func (s *Service) FlushViews(ctx context.Context) (int64, error) {
 
 	entries, err := s.rdb.HGetAll(ctx, flushingKey).Result()
 	if err != nil {
+		// Best-effort merge-back into views:dirty on a non-canceled context; the
+		// 3600s safety TTL on flushingKey prevents any immortal Redis key leak.
+		restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		_ = restoreFlushingViewsScript.Run(restoreCtx, s.rdb, []string{flushingKey, ViewsDirtyKey}).Err()
+		cancel()
 		return 0, fmt.Errorf("read flushing views hash: %w", err)
 	}
 	if len(entries) == 0 {
@@ -138,8 +160,11 @@ func (s *Service) FlushViews(ctx context.Context) (int64, error) {
 		return 0, nil
 	}
 
-	ids := make([]int64, 0, len(entries))
-	deltas := make([]int64, 0, len(entries))
+	type viewDelta struct {
+		postID int64
+		delta  int64
+	}
+	pairs := make([]viewDelta, 0, len(entries))
 	var totalDelta int64
 
 	for rawID, rawDelta := range entries {
@@ -148,30 +173,54 @@ func (s *Service) FlushViews(ctx context.Context) (int64, error) {
 		if err1 != nil || err2 != nil || pid <= 0 || delta <= 0 {
 			continue
 		}
-		ids = append(ids, pid)
-		deltas = append(deltas, delta)
+		pairs = append(pairs, viewDelta{postID: pid, delta: delta})
 		totalDelta += delta
 	}
 
-	if len(ids) == 0 {
+	if len(pairs) == 0 {
 		_ = s.rdb.Del(ctx, flushingKey).Err()
 		return 0, nil
 	}
 
+	// Sort pairs strictly by post_id ASC so row locks follow the global posts id ASC order.
+	slices.SortFunc(pairs, func(a, b viewDelta) int {
+		return cmp.Compare(a.postID, b.postID)
+	})
+	ids := make([]int64, len(pairs))
+	deltas := make([]int64, len(pairs))
+	for i, p := range pairs {
+		ids[i] = p.postID
+		deltas[i] = p.delta
+	}
+
 	_, err = s.db.Exec(ctx, `
-		UPDATE posts
-		SET view_count = view_count + v.delta
-		FROM unnest($1::bigint[], $2::bigint[]) AS v(id, delta)
-		WHERE posts.id = v.id
+		WITH input AS (
+			SELECT id, delta
+			FROM unnest($1::bigint[], $2::bigint[]) AS v(id, delta)
+		),
+		locked AS (
+			SELECT p.id
+			FROM posts p
+			JOIN input i ON i.id = p.id
+			ORDER BY p.id ASC
+			FOR NO KEY UPDATE OF p
+		)
+		UPDATE posts p
+		SET view_count = p.view_count + i.delta
+		FROM locked l
+		JOIN input i ON i.id = l.id
+		WHERE p.id = l.id
 	`, ids, deltas)
 	if err != nil {
 		// Restore unflushed deltas back into views:dirty so transient DB errors lose zero views.
+		restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		pipe := s.rdb.Pipeline()
 		for i := range ids {
-			pipe.HIncrBy(context.Background(), ViewsDirtyKey, strconv.FormatInt(ids[i], 10), deltas[i])
+			pipe.HIncrBy(restoreCtx, ViewsDirtyKey, strconv.FormatInt(ids[i], 10), deltas[i])
 		}
-		pipe.Del(context.Background(), flushingKey)
-		_, _ = pipe.Exec(context.Background())
+		pipe.Del(restoreCtx, flushingKey)
+		_, _ = pipe.Exec(restoreCtx)
+		cancel()
 		return 0, fmt.Errorf("bulk update post view_count: %w", err)
 	}
 

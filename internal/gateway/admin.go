@@ -146,6 +146,10 @@ func (g *gateway) handleCreateReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if rep != nil && viewer.Role != model.RoleSuperadmin && viewer.Role != model.RoleModerator {
+		rep.TargetPostBody = ""
+	}
+
 	writeJSON(w, http.StatusCreated, reportResponse{Report: rep})
 }
 

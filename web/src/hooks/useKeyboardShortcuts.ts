@@ -1,9 +1,16 @@
 import { useEffect, useRef } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { useAppStore } from '../store/useAppStore';
 
 const CHORD_TIMEOUT_MS = 1000;
 export const LOAD_NEW_POSTS_EVENT = 'tersewire:load-new';
+
+function normalizePathname(pathname: string): string {
+  if (pathname.length > 1 && pathname.endsWith('/')) {
+    return pathname.replace(/\/+$/, '');
+  }
+  return pathname;
+}
 
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -34,6 +41,15 @@ function getPostArticles(): HTMLElement[] {
   return Array.from(document.querySelectorAll<HTMLElement>('[data-post-id]'));
 }
 
+function isFocusedPostVisible(focusedPostId: string | null): focusedPostId is string {
+  if (!focusedPostId) return false;
+  const escaped =
+    typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+      ? CSS.escape(focusedPostId)
+      : focusedPostId.replace(/["\\]/g, '\\$&');
+  return Boolean(document.querySelector(`[data-post-id="${escaped}"]`));
+}
+
 function resolveCanonicalPostId(rawPostId: string): string {
   const post = useAppStore.getState().posts[rawPostId];
   if (post?.repost_of && !post.body) {
@@ -47,9 +63,19 @@ function resolveCanonicalPostId(rawPostId: string): string {
  * Must be called inside a `<BrowserRouter>` context.
  */
 export function useKeyboardShortcuts(): void {
+  const location = useLocation();
   const navigate = useNavigate();
   const chordPrefixRef = useRef<string | null>(null);
   const chordTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const normalizedPath = normalizePathname(location.pathname);
+
+  // Clear stale post focus whenever the route changes
+  useEffect(() => {
+    const store = useAppStore.getState();
+    if (store.focusedPostId !== null) {
+      store.setFocusedPostId(null);
+    }
+  }, [location.pathname]);
 
   useEffect(() => {
     const clearChord = () => {
@@ -64,6 +90,17 @@ export function useKeyboardShortcuts(): void {
       if (event.defaultPrevented) return;
 
       const store = useAppStore.getState();
+
+      // Disable app-shell shortcuts on incomplete setup, /setup, and standalone logged-out landing/rules pages
+      if (
+        !store.config.setup_completed ||
+        normalizedPath === '/setup' ||
+        (!store.currentUser && (normalizedPath === '/' || normalizedPath === '/rules'))
+      ) {
+        clearChord();
+        return;
+      }
+
       const key = event.key;
 
       // Escape always closes topmost modal/lightbox or blurs active editable input
@@ -223,7 +260,7 @@ export function useKeyboardShortcuts(): void {
 
       // Open focused post thread
       if (key === 'o' || (key === 'Enter' && !isInteractiveControl(event.target))) {
-        if (!store.focusedPostId) return;
+        if (!isFocusedPostVisible(store.focusedPostId)) return;
         event.preventDefault();
         const canonicalId = resolveCanonicalPostId(store.focusedPostId);
         const post = store.posts[canonicalId] ?? store.posts[store.focusedPostId];
@@ -237,7 +274,7 @@ export function useKeyboardShortcuts(): void {
 
       // Focused post engagement shortcuts
       if (key === 'l' || key === 't' || key === 'r' || key === 'b') {
-        if (!store.focusedPostId) return;
+        if (!isFocusedPostVisible(store.focusedPostId)) return;
         event.preventDefault();
         const canonicalId = resolveCanonicalPostId(store.focusedPostId);
         const post = store.posts[canonicalId] ?? store.posts[store.focusedPostId];
@@ -298,5 +335,5 @@ export function useKeyboardShortcuts(): void {
       window.removeEventListener('keydown', handleKeyDown);
       clearChord();
     };
-  }, [navigate]);
+  }, [navigate, normalizedPath]);
 }

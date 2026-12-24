@@ -4,10 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/theesfeld/tersewire/internal/config"
 	"github.com/theesfeld/tersewire/internal/flock"
@@ -478,17 +482,18 @@ func TestTweetypieProtectedRepliesQuotesRepostsAndFailClosed(t *testing.T) {
 		t.Fatalf("expected self-repost by protected author to succeed, got %v", err)
 	}
 
-	// Fail-closed check: if UserStore fails during checkAuthorVisibility, access MUST fail with error.
+	// Fail-closed check: non-tx reads (GetEditHistory) fail closed if UserStore fails;
+	// transactional writes (CreatePost) check visibility directly on tx to prevent pool self-deadlock.
 	dbErr := errors.New("simulated user store outage")
 	failSvc := tweetypie.New(env.db, env.rdb, env.sf, &config.Config{PostMaxChars: 256, MaxMediaPerPost: 4}, &failingUserStore{err: dbErr}, flockSvc, nil, nil, nil)
 	if _, err := failSvc.GetEditHistory(ctx, protPost.ID, &stranger.ID); !errors.Is(err, dbErr) {
 		t.Fatalf("expected fail-closed error wrapping dbErr on GetEditHistory, got %v", err)
 	}
 	if _, err := failSvc.CreatePost(ctx, stranger.ID, tweetypie.CreatePostInput{
-		Body:            "Should fail closed",
+		Body:            "Should enforce protection on tx without secondary UserStore call",
 		InReplyToPostID: &protPost.ID,
-	}); !errors.Is(err, dbErr) {
-		t.Fatalf("expected fail-closed error wrapping dbErr on CreatePost reply, got %v", err)
+	}); !isTweetypieAppErr(err, model.ErrCodeForbidden) {
+		t.Fatalf("expected FORBIDDEN enforcing protection directly on tx, got %v", err)
 	}
 }
 
@@ -937,6 +942,304 @@ func TestHydratePostsFiltersSuspendedAuthorsAndBareReposts(t *testing.T) {
 		t.Fatalf("expected origPost and bareRepost visible after restore, got %+v", restored)
 	}
 }
+
+func TestSingleConnPoolNoSelfDeadlock(t *testing.T) {
+	env := setupTweetypieEnv(t)
+	ctx := env.ctx
+
+	dbURL := os.Getenv("DATABASE_URL")
+	if dbURL == "" {
+		dbURL = "postgres://tersewire:tersewire@localhost:5432/tersewire?sslmode=disable"
+	}
+	cfg, err := pgxpool.ParseConfig(dbURL)
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	cfg.MaxConns = 1
+	cfg.MinConns = 1
+	pool1, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatalf("NewWithConfig MaxConns=1: %v", err)
+	}
+	defer pool1.Close()
+
+	// Real gizmoduck and flock backed by the SAME 1-connection pool!
+	userSvc := gizmoduck.New(pool1, env.rdb, env.sf, &config.Config{SessionTTL: time.Hour})
+	flockSvc := flock.New(pool1, env.rdb)
+	postSvc := tweetypie.New(pool1, env.rdb, env.sf, &config.Config{PostMaxChars: 256, MaxMediaPerPost: 4}, userSvc, flockSvc, nil, nil, nil)
+
+	suf := time.Now().UnixNano() % 1_000_000_000
+	var seq atomic.Int64
+	reg := func(prefix string) *model.User {
+		n := seq.Add(1)
+		h := fmt.Sprintf("p1tp_%s_%d_%d", prefix, suf, n)
+		u, _, err := userSvc.Register(ctx, h, h+"@tersewire.local", "password1234", prefix)
+		if err != nil {
+			t.Fatalf("Register %s: %v", prefix, err)
+		}
+		env.mu.Lock()
+		env.userIDs = append(env.userIDs, u.ID)
+		env.mu.Unlock()
+		return u
+	}
+
+	alice := reg("alice")
+	bob := reg("bob")
+	blocked := reg("blk")
+	if err := flockSvc.Block(ctx, alice.ID, blocked.ID); err != nil {
+		t.Fatalf("Block: %v", err)
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	root, err := postSvc.CreatePost(callCtx, alice.ID, tweetypie.CreatePostInput{
+		Body: "Poll root on 1-conn pool",
+		Poll: &model.CreatePollInput{Options: []string{"Alpha", "Beta"}, DurationMin: 60},
+	})
+	if err != nil {
+		t.Fatalf("CreatePost root: %v", err)
+	}
+
+	// Reply + Quote on MaxConns=1 must NEVER self-deadlock.
+	if _, err := postSvc.CreatePost(callCtx, bob.ID, tweetypie.CreatePostInput{
+		Body:            "Reply + Quote on 1-conn pool",
+		InReplyToPostID: &root.ID,
+		QuoteOfID:       &root.ID,
+	}); err != nil {
+		t.Fatalf("CreatePost reply+quote on MaxConns=1: %v", err)
+	}
+	if _, err := postSvc.CreatePost(callCtx, blocked.ID, tweetypie.CreatePostInput{
+		Body:            "Blocked reply",
+		InReplyToPostID: &root.ID,
+	}); !isTweetypieAppErr(err, model.ErrCodeBlocked) {
+		t.Fatalf("expected BLOCKED on MaxConns=1 reply, got %v", err)
+	}
+
+	// Repost on MaxConns=1 must NEVER self-deadlock.
+	rp, err := postSvc.Repost(callCtx, bob.ID, root.ID)
+	if err != nil {
+		t.Fatalf("Repost on MaxConns=1: %v", err)
+	}
+	if _, err := postSvc.Repost(callCtx, blocked.ID, rp.ID); !isTweetypieAppErr(err, model.ErrCodeBlocked) {
+		t.Fatalf("expected BLOCKED on MaxConns=1 repost via bare repost, got %v", err)
+	}
+
+	// VotePoll on MaxConns=1 must NEVER self-deadlock.
+	if _, err := postSvc.VotePoll(callCtx, bob.ID, root.ID, 0); err != nil {
+		t.Fatalf("VotePoll on MaxConns=1: %v", err)
+	}
+	if _, err := postSvc.VotePoll(callCtx, blocked.ID, root.ID, 1); !isTweetypieAppErr(err, model.ErrCodeBlocked) {
+		t.Fatalf("expected BLOCKED on MaxConns=1 VotePoll, got %v", err)
+	}
+}
+
+func TestDeletePostCascadesBareRepostsAndPreservesCounts(t *testing.T) {
+	env := setupTweetypieEnv(t)
+	ctx := env.ctx
+
+	alice := env.createUser(t, "cas_alice")
+	bob := env.createUser(t, "cas_bob")
+	carol := env.createUser(t, "cas_carol")
+
+	orig, err := env.svc.CreatePost(ctx, alice.ID, tweetypie.CreatePostInput{Body: "Post to delete with bare reposts"})
+	if err != nil {
+		t.Fatalf("CreatePost orig: %v", err)
+	}
+	aliceSelfRp, err := env.svc.Repost(ctx, alice.ID, orig.ID)
+	if err != nil {
+		t.Fatalf("alice self Repost: %v", err)
+	}
+	bobRp, err := env.svc.Repost(ctx, bob.ID, orig.ID)
+	if err != nil {
+		t.Fatalf("bob Repost: %v", err)
+	}
+	carolRp, err := env.svc.Repost(ctx, carol.ID, orig.ID)
+	if err != nil {
+		t.Fatalf("carol Repost: %v", err)
+	}
+
+	// Seed Redis caches for posts & users to verify invalidation after cascade delete.
+	for _, pid := range []int64{orig.ID, aliceSelfRp.ID, bobRp.ID, carolRp.ID} {
+		_ = env.rdb.Set(ctx, tweetypie.PostCacheKey(pid), `{"cached":true}`, time.Minute).Err()
+	}
+	for _, uid := range []int64{alice.ID, bob.ID, carol.ID} {
+		_ = env.rdb.Set(ctx, fmt.Sprintf("user:%d", uid), `{"cached":true}`, time.Minute).Err()
+	}
+
+	env.postHook.mu.Lock()
+	env.postHook.deleted = nil
+	env.postHook.mu.Unlock()
+
+	if err := env.svc.DeletePost(ctx, alice.ID, orig.ID); err != nil {
+		t.Fatalf("DeletePost orig: %v", err)
+	}
+
+	// Original post AND all 3 bare reposts must be soft-deleted in PostgreSQL.
+	var liveCount int
+	if err := env.db.QueryRow(ctx, `
+		SELECT COUNT(*) FROM posts WHERE id = ANY($1::bigint[]) AND deleted_at IS NULL
+	`, []int64{orig.ID, aliceSelfRp.ID, bobRp.ID, carolRp.ID}).Scan(&liveCount); err != nil {
+		t.Fatalf("check live posts: %v", err)
+	}
+	if liveCount != 0 {
+		t.Fatalf("expected 0 live posts after cascade DeletePost, got %d", liveCount)
+	}
+
+	// All users' post_count must be back to 0 (Alice -2, Bob -1, Carol -1).
+	for _, u := range []*model.User{alice, bob, carol} {
+		var pc int
+		if err := env.db.QueryRow(ctx, `SELECT post_count FROM users WHERE id = $1`, u.ID).Scan(&pc); err != nil {
+			t.Fatalf("query post_count for %s: %v", u.Handle, err)
+		}
+		if pc != 0 {
+			t.Fatalf("expected %s post_count=0 after cascade delete, got %d", u.Handle, pc)
+		}
+		if exists, _ := env.rdb.Exists(ctx, fmt.Sprintf("user:%d", u.ID)).Result(); exists != 0 {
+			t.Fatalf("expected user:%d cache invalidated after cascade delete", u.ID)
+		}
+	}
+	for _, pid := range []int64{orig.ID, aliceSelfRp.ID, bobRp.ID, carolRp.ID} {
+		if exists, _ := env.rdb.Exists(ctx, tweetypie.PostCacheKey(pid)).Result(); exists != 0 {
+			t.Fatalf("expected post:%d cache invalidated after cascade delete", pid)
+		}
+	}
+
+	// PostHook.OnPostDeleted must have fired for orig AND every cascaded bare repost.
+	env.postHook.mu.Lock()
+	deletedIDs := make(map[int64]bool, len(env.postHook.deleted))
+	for _, p := range env.postHook.deleted {
+		deletedIDs[p.ID] = true
+	}
+	env.postHook.mu.Unlock()
+	for _, pid := range []int64{orig.ID, aliceSelfRp.ID, bobRp.ID, carolRp.ID} {
+		if !deletedIDs[pid] {
+			t.Fatalf("expected PostHook.OnPostDeleted for post %d, got %+v", pid, deletedIDs)
+		}
+	}
+}
+
+func TestConcurrentRepostVsDeletePostAndReplyQuoteLockOrder(t *testing.T) {
+	env := setupTweetypieEnv(t)
+	ctx := env.ctx
+
+	alice := env.createUser(t, "lock_alice")
+	pLow, err := env.svc.CreatePost(ctx, alice.ID, tweetypie.CreatePostInput{Body: "Lower ID post"})
+	if err != nil {
+		t.Fatalf("CreatePost pLow: %v", err)
+	}
+	pHigh, err := env.svc.CreatePost(ctx, alice.ID, tweetypie.CreatePostInput{Body: "Higher ID post"})
+	if err != nil {
+		t.Fatalf("CreatePost pHigh: %v", err)
+	}
+
+	// 1. Concurrent CreatePost with opposite (InReplyToPostID, QuoteOfID) pairs:
+	//    (pLow, pHigh) vs (pHigh, pLow) must never deadlock!
+	const pairWorkers = 8
+	startPairs := make(chan struct{})
+	var pairWG sync.WaitGroup
+	pairErrs := make(chan error, pairWorkers)
+	for i := 0; i < pairWorkers; i++ {
+		u := env.createUser(t, fmt.Sprintf("rq_%d", i))
+		pairWG.Add(1)
+		go func(idx int, uid int64) {
+			defer pairWG.Done()
+			<-startPairs
+			in := tweetypie.CreatePostInput{Body: fmt.Sprintf("cross %d", idx)}
+			if idx%2 == 0 {
+				in.InReplyToPostID = &pLow.ID
+				in.QuoteOfID = &pHigh.ID
+			} else {
+				in.InReplyToPostID = &pHigh.ID
+				in.QuoteOfID = &pLow.ID
+			}
+			if _, err := env.svc.CreatePost(ctx, uid, in); err != nil {
+				pairErrs <- err
+			}
+		}(i, u.ID)
+	}
+	close(startPairs)
+	pairWG.Wait()
+	close(pairErrs)
+	for err := range pairErrs {
+		t.Fatalf("concurrent cross reply+quote failed (deadlock?): %v", err)
+	}
+
+	var lowReply, lowQuote, highReply, highQuote int
+	_ = env.db.QueryRow(ctx, `SELECT reply_count, quote_count FROM posts WHERE id = $1`, pLow.ID).Scan(&lowReply, &lowQuote)
+	_ = env.db.QueryRow(ctx, `SELECT reply_count, quote_count FROM posts WHERE id = $1`, pHigh.ID).Scan(&highReply, &highQuote)
+	if lowReply != pairWorkers/2 || lowQuote != pairWorkers/2 || highReply != pairWorkers/2 || highQuote != pairWorkers/2 {
+		t.Fatalf("unexpected cross reply/quote counts: low=(%d,%d) high=(%d,%d), want all %d", lowReply, lowQuote, highReply, highQuote, pairWorkers/2)
+	}
+
+	// 2. Concurrent Reposts by multiple users racing against DeletePost(target):
+	//    Must NEVER deadlock (no 40P01) AND must leave ZERO orphaned live bare reposts!
+	const numReposters = 8
+	reposters := make([]*model.User, numReposters)
+	for i := 0; i < numReposters; i++ {
+		reposters[i] = env.createUser(t, fmt.Sprintf("rp_race_%d", i))
+	}
+	for round := 0; round < 5; round++ {
+		target, err := env.svc.CreatePost(ctx, alice.ID, tweetypie.CreatePostInput{Body: fmt.Sprintf("Race target %d", round)})
+		if err != nil {
+			t.Fatalf("round %d CreatePost: %v", round, err)
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan error, numReposters+1)
+
+		for _, u := range reposters {
+			wg.Add(1)
+			go func(uid int64) {
+				defer wg.Done()
+				<-start
+				_, rerr := env.svc.Repost(ctx, uid, target.ID)
+				if rerr != nil && !isTweetypieAppErr(rerr, model.ErrCodeNotFound) {
+					errCh <- fmt.Errorf("repost user %d: %w", uid, rerr)
+				}
+			}(u.ID)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if derr := env.svc.DeletePost(ctx, alice.ID, target.ID); derr != nil {
+				errCh <- fmt.Errorf("delete target: %w", derr)
+			}
+		}()
+
+		close(start)
+		wg.Wait()
+		close(errCh)
+
+		for err := range errCh {
+			t.Fatalf("round %d Repost vs DeletePost failed: %v", round, err)
+		}
+
+		var orphaned int
+		if err := env.db.QueryRow(ctx, `
+			SELECT COUNT(*) FROM posts WHERE repost_of_id = $1 AND deleted_at IS NULL
+		`, target.ID).Scan(&orphaned); err != nil {
+			t.Fatalf("round %d query orphaned reposts: %v", round, err)
+		}
+		if orphaned != 0 {
+			t.Fatalf("round %d found %d orphaned live bare reposts after DeletePost", round, orphaned)
+		}
+	}
+
+	// Verify every reposter's users.post_count matches their actual live post count (0).
+	for _, u := range reposters {
+		var pc int
+		if err := env.db.QueryRow(ctx, `SELECT post_count FROM users WHERE id = $1`, u.ID).Scan(&pc); err != nil {
+			t.Fatalf("query reposter %d post_count: %v", u.ID, err)
+		}
+		if pc != 0 {
+			t.Fatalf("reposter %d post_count = %d, want 0", u.ID, pc)
+		}
+	}
+}
+
 
 
 

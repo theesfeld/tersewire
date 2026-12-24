@@ -341,6 +341,168 @@ func TestUploadWebP(t *testing.T) {
 	}
 }
 
+func makeRIFFWebP(chunks ...struct {
+	fourCC  string
+	payload []byte
+}) []byte {
+	var body bytes.Buffer
+	body.WriteString("WEBP")
+	for _, c := range chunks {
+		body.WriteString(c.fourCC)
+		var lb [4]byte
+		binary.LittleEndian.PutUint32(lb[:], uint32(len(c.payload)))
+		body.Write(lb[:])
+		body.Write(c.payload)
+		if len(c.payload)%2 == 1 {
+			body.WriteByte(0)
+		}
+	}
+	out := make([]byte, 8+body.Len())
+	copy(out[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(out[4:8], uint32(body.Len()))
+	copy(out[8:], body.Bytes())
+	return out
+}
+
+func TestUploadWebPStripsMetadataAndTrailingBytes(t *testing.T) {
+	svc, _, _, ownerID := setupMediaTest(t)
+	ctx := context.Background()
+
+	// Extract the verified 1x1 VP8 payload from makeMinimalWebP.
+	minimal := makeMinimalWebP(t)
+	if len(minimal) < 20 || string(minimal[12:16]) != "VP8 " {
+		t.Fatalf("unexpected minimal webp fixture")
+	}
+	vp8Len := binary.LittleEndian.Uint32(minimal[16:20])
+	vp8Payload := minimal[20 : 20+vp8Len]
+
+	// Build a VP8X (1x1 with EXIF + XMP + ICCP flags set) + VP8 + EXIF + XMP + ICCP + trailing polyglot bytes.
+	var vp8x [10]byte
+	vp8x[0] = 0x20 | 0x08 | 0x04 // ICCP | EXIF | XMP
+	// canvas 1x1 => (w-1)=0, (h-1)=0 (bytes 4..9 are zero).
+
+	const (
+		exifSecret = "WEBP_EXIF_GPS_41.8781_-87.6298"
+		xmpSecret  = "<x:xmpmeta>WEBP_XMP_SECRET_CAMERA_SERIAL</x:xmpmeta>"
+		iccpSecret = "WEBP_ICCP_PROFILE_SECRET"
+		polyglot   = "<html><script>alert('trailing-polyglot')</script></html>"
+	)
+	raw := makeRIFFWebP(
+		struct {
+			fourCC  string
+			payload []byte
+		}{"VP8X", vp8x[:]},
+		struct {
+			fourCC  string
+			payload []byte
+		}{"ICCP", []byte(iccpSecret)},
+		struct {
+			fourCC  string
+			payload []byte
+		}{"VP8 ", vp8Payload},
+		struct {
+			fourCC  string
+			payload []byte
+		}{"EXIF", []byte(exifSecret)},
+		struct {
+			fourCC  string
+			payload []byte
+		}{"XMP ", []byte(xmpSecret)},
+	)
+	raw = append(raw, []byte(polyglot)...)
+
+	m, err := svc.Upload(ctx, ownerID, bytes.NewReader(raw), "WebP with metadata")
+	if err != nil {
+		t.Fatalf("Upload WebP with EXIF/XMP failed: %v", err)
+	}
+	if m.MimeType != "image/webp" || m.Width != 1 || m.Height != 1 {
+		t.Fatalf("unexpected WebP result: %+v", m)
+	}
+
+	stored, err := os.ReadFile(filepath.Join(svc.MediaDir(), fmt.Sprintf("%d.webp", m.ID)))
+	if err != nil {
+		t.Fatalf("read stored webp: %v", err)
+	}
+	for _, secret := range []string{exifSecret, xmpSecret, iccpSecret, polyglot, "EXIF", "XMP ", "ICCP"} {
+		if bytes.Contains(stored, []byte(secret)) {
+			t.Fatalf("stored WebP still contains stripped marker %q", secret)
+		}
+	}
+	decoded, err := webp.Decode(bytes.NewReader(stored))
+	if err != nil {
+		t.Fatalf("stored stripped WebP failed to decode: %v", err)
+	}
+	if decoded.Bounds().Dx() != 1 || decoded.Bounds().Dy() != 1 {
+		t.Fatalf("decoded bounds = %v, want 1x1", decoded.Bounds())
+	}
+}
+
+func TestUploadGIFStripsCommentXMPAndTrailingBytes(t *testing.T) {
+	svc, _, _, ownerID := setupMediaTest(t)
+	ctx := context.Background()
+
+	base := makeAnimatedGIF(t, 16, 16)
+	if len(base) < 2 || base[len(base)-1] != 0x3B {
+		t.Fatalf("expected animated GIF fixture ending with 0x3B trailer")
+	}
+
+	const (
+		commentSecret  = "GIF_COMMENT_SECRET_LOCATION_DATA"
+		xmpSecret      = "<x:xmpmeta>GIF_XMP_SECRET_METADATA</x:xmpmeta>"
+		trailingSecret = "TRAILING_POLYGLOT_AFTER_GIF_EOF"
+	)
+
+	// Insert Comment Extension (0x21 0xFE) and XMP Application Extension (0x21 0xFF "XMP DataXMP")
+	// right before the 0x3B trailer, and append trailing polyglot bytes after 0x3B.
+	var crafted bytes.Buffer
+	crafted.Write(base[:len(base)-1])
+
+	// Comment Extension: 0x21 0xFE <len> <comment> 0x00
+	crafted.Write([]byte{0x21, 0xFE, byte(len(commentSecret))})
+	crafted.WriteString(commentSecret)
+	crafted.WriteByte(0x00)
+
+	// XMP Application Extension: 0x21 0xFF 0x0B "XMP DataXMP" <len> <xmp> 0x00
+	crafted.Write([]byte{0x21, 0xFF, 0x0B})
+	crafted.WriteString("XMP DataXMP")
+	crafted.WriteByte(byte(len(xmpSecret)))
+	crafted.WriteString(xmpSecret)
+	crafted.WriteByte(0x00)
+
+	// Trailer + trailing polyglot payload
+	crafted.WriteByte(0x3B)
+	crafted.WriteString(trailingSecret)
+
+	m, err := svc.Upload(ctx, ownerID, bytes.NewReader(crafted.Bytes()), "Clean GIF")
+	if err != nil {
+		t.Fatalf("Upload GIF with comment/XMP/trailing bytes failed: %v", err)
+	}
+	if m.MimeType != "image/gif" || m.Width != 16 || m.Height != 16 {
+		t.Fatalf("unexpected GIF result: %+v", m)
+	}
+
+	stored, err := os.ReadFile(filepath.Join(svc.MediaDir(), fmt.Sprintf("%d.gif", m.ID)))
+	if err != nil {
+		t.Fatalf("read stored gif: %v", err)
+	}
+	for _, secret := range []string{commentSecret, xmpSecret, "XMP DataXMP", trailingSecret} {
+		if bytes.Contains(stored, []byte(secret)) {
+			t.Fatalf("stored GIF still contains stripped marker %q", secret)
+		}
+	}
+	if len(stored) == 0 || stored[len(stored)-1] != 0x3B {
+		t.Fatalf("stored GIF does not terminate cleanly at 0x3B trailer")
+	}
+
+	anim, err := gif.DecodeAll(bytes.NewReader(stored))
+	if err != nil {
+		t.Fatalf("stored stripped GIF failed to decode: %v", err)
+	}
+	if len(anim.Image) != 2 || anim.Delay[0] != 10 || anim.Delay[1] != 20 {
+		t.Fatalf("animation frames/delays altered: frames=%d delays=%v", len(anim.Image), anim.Delay)
+	}
+}
+
 func TestUploadRejections(t *testing.T) {
 	svc, _, _, ownerID := setupMediaTest(t)
 	ctx := context.Background()
@@ -480,6 +642,79 @@ func TestUploadRejections(t *testing.T) {
 		buf.WriteByte(0x3B) // Trailer
 
 		_, err := svc.Upload(ctx, ownerID, bytes.NewReader(buf.Bytes()), "")
+		assertAppErrStatus(t, err, http.StatusUnprocessableEntity)
+	})
+
+	t.Run("WebP VP8X 1x1 + VP8L 16384x16384 OOM bomb rejected before decode", func(t *testing.T) {
+		// Craft a ~50-byte WebP whose VP8X header lies about a 1x1 canvas so image.DecodeConfig
+		// reports 1x1, while the embedded VP8L bitstream declares 16384x16384 (1 GiB RGBA).
+		// validateWebPPreDecode must reject it before webp.Decode allocates any buffer.
+		var vp8x [10]byte // 1x1 canvas: (w-1)=0, (h-1)=0
+
+		var vp8l [6]byte
+		vp8l[0] = 0x2F // VP8L signature
+		// 14-bit width-1 = 16383 (0x3FFF), 14-bit height-1 = 16383 (0x3FFF), alpha=0, version=0
+		bits := uint32(0x3FFF) | (uint32(0x3FFF) << 14)
+		binary.LittleEndian.PutUint32(vp8l[1:5], bits)
+		vp8l[5] = 0x00
+
+		bomb := makeRIFFWebP(
+			struct {
+				fourCC  string
+				payload []byte
+			}{"VP8X", vp8x[:]},
+			struct {
+				fourCC  string
+				payload []byte
+			}{"VP8L", vp8l[:]},
+		)
+		if len(bomb) > 64 {
+			t.Fatalf("expected tiny bomb payload, got %d bytes", len(bomb))
+		}
+
+		_, err := svc.Upload(ctx, ownerID, bytes.NewReader(bomb), "")
+		assertAppErrStatus(t, err, http.StatusUnprocessableEntity)
+	})
+
+	t.Run("WebP VP8X dimension mismatch rejected before decode", func(t *testing.T) {
+		minimal := makeMinimalWebP(t)
+		vp8Len := binary.LittleEndian.Uint32(minimal[16:20])
+		vp8Payload := minimal[20 : 20+vp8Len]
+
+		// VP8X declares 10x10 while VP8 frame is 1x1.
+		var vp8x [10]byte
+		vp8x[4] = 9
+		vp8x[7] = 9
+		mismatched := makeRIFFWebP(
+			struct {
+				fourCC  string
+				payload []byte
+			}{"VP8X", vp8x[:]},
+			struct {
+				fourCC  string
+				payload []byte
+			}{"VP8 ", vp8Payload},
+		)
+
+		_, err := svc.Upload(ctx, ownerID, bytes.NewReader(mismatched), "")
+		assertAppErrStatus(t, err, http.StatusUnprocessableEntity)
+	})
+
+	t.Run("WebP animated ANIM/ANMF rejected before decode", func(t *testing.T) {
+		var vp8x [10]byte
+		vp8x[0] = 0x02 // Animation flag
+		anim := makeRIFFWebP(
+			struct {
+				fourCC  string
+				payload []byte
+			}{"VP8X", vp8x[:]},
+			struct {
+				fourCC  string
+				payload []byte
+			}{"ANIM", make([]byte, 6)},
+		)
+
+		_, err := svc.Upload(ctx, ownerID, bytes.NewReader(anim), "")
 		assertAppErrStatus(t, err, http.StatusUnprocessableEntity)
 	})
 }

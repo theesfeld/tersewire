@@ -1,4 +1,4 @@
-import { useEffect, useId } from 'react';
+import { useEffect, useId, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { resolveAssetUrl } from '../lib/basePath';
 import { formatExactTime, formatRelativeTime } from '../lib/text';
@@ -20,6 +20,7 @@ export function ComposeModal() {
   const composeModal = useAppStore((s) => s.composeModal);
   const closeCompose = useAppStore((s) => s.closeCompose);
   const titleId = useId();
+  const backdropMouseDownRef = useRef(false);
 
   const { open, replyTo, quoteOf } = composeModal;
 
@@ -59,7 +60,17 @@ export function ComposeModal() {
       role="dialog"
       aria-modal="true"
       aria-labelledby={titleId}
-      onClick={closeCompose}
+      onMouseDown={(event) => {
+        backdropMouseDownRef.current =
+          event.target === event.currentTarget &&
+          !document.querySelector('[data-composer-popover="true"]');
+      }}
+      onClick={(event) => {
+        if (event.target === event.currentTarget && backdropMouseDownRef.current) {
+          closeCompose();
+        }
+        backdropMouseDownRef.current = false;
+      }}
       className="tw-fade-in fixed inset-0 z-[100] flex items-start justify-center bg-[var(--bg-backdrop)] px-4 pt-[5vh] max-[687px]:items-stretch max-[687px]:p-0"
     >
       <div

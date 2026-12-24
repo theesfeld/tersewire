@@ -16,6 +16,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/theesfeld/tersewire/internal/engagement"
+	"github.com/theesfeld/tersewire/internal/flock"
 	"github.com/theesfeld/tersewire/internal/model"
 	"github.com/theesfeld/tersewire/internal/snowflake"
 	"github.com/theesfeld/tersewire/internal/storage"
@@ -259,6 +260,13 @@ func TestLikeAndUnlike(t *testing.T) {
 
 	// Blocked user cannot like
 	env.graph.block(alice, blocked)
+	if _, err := env.db.Exec(env.ctx, `
+		INSERT INTO flock_edges (source_id, destination_id, edge_type, state, position)
+		VALUES ($1, $2, 'BLOCK', 1, 1000)
+		ON CONFLICT (source_id, edge_type, destination_id) DO UPDATE SET state = 1
+	`, alice, blocked); err != nil {
+		t.Fatalf("insert block edge: %v", err)
+	}
 	_, _, err = env.svc.Like(env.ctx, blocked, postID)
 	var appErr *model.AppError
 	if !errors.As(err, &appErr) || appErr.Status != http.StatusForbidden || appErr.Code != model.ErrCodeBlocked {
@@ -570,3 +578,182 @@ func TestLikeAndBookmarkProtectedAndSuspendedAccounts(t *testing.T) {
 		t.Fatalf("expected NOT_FOUND on Bookmark of suspended author's post, got %v", err)
 	}
 }
+
+func TestMigration006IndexesExistAndIdempotent(t *testing.T) {
+	env := setupEngagementEnv(t)
+
+	// Re-running migrations must be 100% idempotent.
+	if err := storage.RunMigrations(env.ctx, env.db); err != nil {
+		t.Fatalf("re-run storage.RunMigrations: %v", err)
+	}
+
+	wantIndexes := []string{
+		"idx_posts_author_id",
+		"idx_posts_in_reply_to_user_id",
+		"idx_notifications_actor_id",
+		"idx_notifications_post_id",
+		"idx_poll_votes_user_id",
+		"idx_starter_pack_members_user_id",
+		"idx_bookmarks_folder_id",
+		"idx_post_drafts_scheduled_active",
+		"idx_dm_messages_sender_id",
+		"idx_reports_reporter_id",
+		"idx_reports_target_user_id",
+		"idx_reports_target_post_id",
+		"idx_reports_resolved_by",
+	}
+	for _, idxName := range wantIndexes {
+		var exists bool
+		if err := env.db.QueryRow(env.ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM pg_indexes
+				WHERE schemaname = current_schema() AND indexname = $1
+			)
+		`, idxName).Scan(&exists); err != nil {
+			t.Fatalf("query pg_indexes for %s: %v", idxName, err)
+		}
+		if !exists {
+			t.Fatalf("expected migration 006 index %q to exist in PostgreSQL", idxName)
+		}
+	}
+}
+
+func TestLikeAndBookmarkSingleConnPoolNoDeadlock(t *testing.T) {
+	env := setupEngagementEnv(t)
+	alice := env.createUser(t, "p1_alice")
+	bob := env.createUser(t, "p1_bob")
+	blocked := env.createUser(t, "p1_blk")
+	postID := env.createPost(t, alice, "Single-conn pool test post")
+
+	dbURL := os.Getenv("DATABASE_URL")
+	if dbURL == "" {
+		dbURL = "postgres://tersewire:tersewire@localhost:5432/tersewire?sslmode=disable"
+	}
+	cfg, err := pgxpool.ParseConfig(dbURL)
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	cfg.MaxConns = 1
+	cfg.MinConns = 1
+	pool1, err := pgxpool.NewWithConfig(env.ctx, cfg)
+	if err != nil {
+		t.Fatalf("NewWithConfig MaxConns=1: %v", err)
+	}
+	defer pool1.Close()
+
+	// Wire real *flock.Service backed by the SAME 1-connection pool;
+	// calling s.graph inside tx would immediately self-deadlock here!
+	flockSvc := flock.New(pool1, env.rdb)
+	svc1 := engagement.New(pool1, env.rdb, flockSvc, nil)
+
+	if err := flockSvc.Block(env.ctx, alice, blocked); err != nil {
+		t.Fatalf("flock Block: %v", err)
+	}
+
+	callCtx, cancel := context.WithTimeout(env.ctx, 5*time.Second)
+	defer cancel()
+
+	if liked, cnt, err := svc1.Like(callCtx, bob, postID); err != nil || !liked || cnt != 1 {
+		t.Fatalf("MaxConns=1 Like(bob): got (%v, %d, %v)", liked, cnt, err)
+	}
+	if bm, cnt, err := svc1.Bookmark(callCtx, bob, postID); err != nil || !bm || cnt != 1 {
+		t.Fatalf("MaxConns=1 Bookmark(bob): got (%v, %d, %v)", bm, cnt, err)
+	}
+	if _, _, err := svc1.Like(callCtx, blocked, postID); !isAppErrCode(err, model.ErrCodeBlocked) {
+		t.Fatalf("MaxConns=1 Like(blocked): want BLOCKED, got %v", err)
+	}
+	if _, _, err := svc1.Bookmark(callCtx, blocked, postID); !isAppErrCode(err, model.ErrCodeBlocked) {
+		t.Fatalf("MaxConns=1 Bookmark(blocked): want BLOCKED, got %v", err)
+	}
+}
+
+func TestFlushViewsAndClearBookmarksSortedNoDeadlock(t *testing.T) {
+	env := setupEngagementEnv(t)
+	alice := env.createUser(t, "sort_alice")
+	bob := env.createUser(t, "sort_bob")
+	carol := env.createUser(t, "sort_carol")
+
+	const numPosts = 12
+	posts := make([]int64, numPosts)
+	for i := 0; i < numPosts; i++ {
+		posts[i] = env.createPost(t, alice, fmt.Sprintf("Post %d", i))
+	}
+
+	// Bob bookmarks posts in ascending order; Carol bookmarks them in descending order.
+	for i := 0; i < numPosts; i++ {
+		if _, _, err := env.svc.Bookmark(env.ctx, bob, posts[i]); err != nil {
+			t.Fatalf("bob Bookmark[%d]: %v", i, err)
+		}
+		if _, _, err := env.svc.Bookmark(env.ctx, carol, posts[numPosts-1-i]); err != nil {
+			t.Fatalf("carol Bookmark[%d]: %v", i, err)
+		}
+	}
+
+	// Record views for all posts.
+	for i := 0; i < 5; i++ {
+		vk := fmt.Sprintf("sort_viewer_%d_%d", posts[0], i)
+		for _, pid := range posts {
+			env.trackDedup(pid, vk)
+		}
+		if _, err := env.svc.RecordViews(env.ctx, posts, vk); err != nil {
+			t.Fatalf("RecordViews: %v", err)
+		}
+	}
+
+	// Race FlushViews + ClearBookmarks(bob) + ClearBookmarks(carol) concurrently!
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, 3)
+
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		<-start
+		_, err := env.svc.FlushViews(env.ctx)
+		if err != nil {
+			errs <- fmt.Errorf("FlushViews: %w", err)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		if err := env.svc.ClearBookmarks(env.ctx, bob); err != nil {
+			errs <- fmt.Errorf("ClearBookmarks(bob): %w", err)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		if err := env.svc.ClearBookmarks(env.ctx, carol); err != nil {
+			errs <- fmt.Errorf("ClearBookmarks(carol): %w", err)
+		}
+	}()
+	close(start)
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		t.Fatalf("concurrent FlushViews/ClearBookmarks failed: %v", err)
+	}
+
+	for _, pid := range posts {
+		var vc int64
+		var bc int
+		if err := env.db.QueryRow(env.ctx, `SELECT view_count, bookmark_count FROM posts WHERE id = $1`, pid).Scan(&vc, &bc); err != nil {
+			t.Fatalf("query post %d: %v", pid, err)
+		}
+		if vc != 5 || bc != 0 {
+			t.Fatalf("post %d counts: view_count=%d (want 5), bookmark_count=%d (want 0)", pid, vc, bc)
+		}
+	}
+
+	// Ensure no stray views:flushing:* keys remain in Redis after FlushViews.
+	flushingKeys, err := env.rdb.Keys(env.ctx, "views:flushing:*").Result()
+	if err != nil {
+		t.Fatalf("keys views:flushing:*: %v", err)
+	}
+	if len(flushingKeys) != 0 {
+		t.Fatalf("expected 0 leaked views:flushing:* keys, found %v", flushingKeys)
+	}
+}
+

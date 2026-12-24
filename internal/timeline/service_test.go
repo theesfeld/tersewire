@@ -1247,3 +1247,191 @@ func TestSuspendedAuthorExcludedFromGlobalTimelines(t *testing.T) {
 	}
 }
 
+func TestCappedTimelinePaginationAfterZRem(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+
+	viewer := env.createUser(t, "zrem_viewer", 0)
+	regAuthor := env.createUser(t, "zrem_reg", 0)
+	celebAuthor := env.createUser(t, "zrem_celeb", 100) // >= threshold 10
+
+	graph := newMockGraphStore()
+	graph.addFollow(viewer, regAuthor)
+	graph.addFollow(viewer, celebAuthor)
+	hydrator := &pgTestHydrator{db: env.pool, graph: graph}
+	svc := New(env.pool, env.rdb, graph, hydrator, &config.Config{FanoutCelebrityThreshold: 10})
+	defer svc.Close()
+
+	// Create posts:
+	//   regOld1 < celebOld1 < regOld2 < boundaryPost < celebNew1 < regNew1 < regDeleted
+	regOld1 := env.createPost(t, regAuthor, "reg old 1 (evicted)", nil)
+	time.Sleep(2 * time.Millisecond)
+	celebOld1 := env.createPost(t, celebAuthor, "celeb old 1 (in celeb zset)", nil)
+	time.Sleep(2 * time.Millisecond)
+	regOld2 := env.createPost(t, regAuthor, "reg old 2 (evicted)", nil)
+	time.Sleep(2 * time.Millisecond)
+	boundaryPost := env.createPost(t, regAuthor, "reg boundary", nil)
+	time.Sleep(2 * time.Millisecond)
+	celebNew1 := env.createPost(t, celebAuthor, "celeb new 1", nil)
+	time.Sleep(2 * time.Millisecond)
+	regNew1 := env.createPost(t, regAuthor, "reg new 1", nil)
+	time.Sleep(2 * time.Millisecond)
+	regDeleted := env.createPost(t, regAuthor, "reg deleted triggering ZRem", nil)
+
+	homeKey := homeTimelineKey(viewer)
+	homeWarm := homeTimelineWarmKey(viewer)
+	homeCapped := homeTimelineCappedKey(viewer)
+	celebKey := userTimelineKey(celebAuthor)
+	celebWarm := userTimelineWarmKey(celebAuthor)
+	celebCapped := userTimelineCappedKey(celebAuthor)
+	env.keys = append(env.keys, homeKey, homeWarm, homeCapped, celebKey, celebWarm, celebCapped, globalTimelineCapped)
+
+	// 1. Seed viewer's home ZSET at exactly HomeTimelineLimit (800) with oldest=regOld2,
+	//    then fan out regDeleted so ZRemRangeByRank evicts regOld2 and sets timeline:home:capped:{viewer}.
+	homeMembers := make([]redis.Z, 0, HomeTimelineLimit)
+	homeMembers = append(homeMembers,
+		redis.Z{Score: float64(regOld2), Member: strconv.FormatInt(regOld2, 10)},
+		redis.Z{Score: float64(boundaryPost), Member: strconv.FormatInt(boundaryPost, 10)},
+		redis.Z{Score: float64(regNew1), Member: strconv.FormatInt(regNew1, 10)},
+	)
+	for i := int64(1); i <= HomeTimelineLimit-3; i++ {
+		fillerID := regDeleted + 1000 + i
+		homeMembers = append(homeMembers, redis.Z{
+			Score:  float64(fillerID),
+			Member: strconv.FormatInt(fillerID, 10),
+		})
+	}
+	pipe := env.rdb.Pipeline()
+	pipe.Del(ctx, homeKey, homeCapped, celebKey, celebCapped)
+	pipe.ZAdd(ctx, homeKey, homeMembers...)
+	pipe.Set(ctx, homeWarm, "1", timelineWarmTTL)
+	pipe.ZAdd(ctx, celebKey,
+		redis.Z{Score: float64(celebOld1), Member: strconv.FormatInt(celebOld1, 10)},
+		redis.Z{Score: float64(celebNew1), Member: strconv.FormatInt(celebNew1, 10)},
+	)
+	pipe.Set(ctx, celebWarm, "1", timelineWarmTTL)
+	if _, err := pipe.Exec(ctx); err != nil {
+		t.Fatalf("seed home + celeb ZSETs: %v", err)
+	}
+
+	// Enqueue regDeleted -> pushes to viewer's home ZSET, trims regOld2, and sets :capped marker.
+	svc.EnqueuePostCreated(regDeleted, regAuthor, false)
+	waitUntil(t, 3*time.Second, func() bool {
+		exists, err := env.rdb.Exists(ctx, homeCapped).Result()
+		return err == nil && exists == 1
+	}, "home capped marker set after ZRemRangeByRank trim")
+
+	// Soft-delete regDeleted in PG and remove it via ZRem -> ZCard drops to HomeTimelineLimit - 1 (799)!
+	if _, err := env.pool.Exec(ctx, `UPDATE posts SET deleted_at = NOW() WHERE id = $1`, regDeleted); err != nil {
+		t.Fatalf("soft-delete regDeleted: %v", err)
+	}
+	svc.EnqueuePostDeleted(regDeleted, regAuthor)
+	waitUntil(t, 3*time.Second, func() bool {
+		card, err := env.rdb.ZCard(ctx, homeKey).Result()
+		return err == nil && card == HomeTimelineLimit-1
+	}, "home ZSET card drops to HomeTimelineLimit-1 after ZRem")
+
+	// Paginate Following timeline starting just above regNew1:
+	// MUST reach boundaryPost, regOld2 (evicted from Redis!), celebOld1, and regOld1 in exact order!
+	wantOrder := []int64{regNew1, celebNew1, boundaryPost, regOld2, celebOld1, regOld1}
+	var gotOrder []int64
+	cursor := regNew1 + 1
+	for guard := 0; guard < 10; guard++ {
+		page, err := svc.GetFollowingTimeline(ctx, viewer, cursor, 2)
+		if err != nil {
+			t.Fatalf("GetFollowingTimeline(cursor=%d): %v", cursor, err)
+		}
+		assertStrictlyDesc(t, page.Items)
+		for _, p := range page.Items {
+			gotOrder = append(gotOrder, p.ID)
+		}
+		if !page.HasMore {
+			break
+		}
+		nextCur, err := strconv.ParseInt(page.NextCursor, 10, 64)
+		if err != nil {
+			t.Fatalf("parse NextCursor %q: %v", page.NextCursor, err)
+		}
+		cursor = nextCur
+	}
+	if len(gotOrder) != len(wantOrder) {
+		t.Fatalf("Following after ZRem got %d items (%v), want %d (%v)", len(gotOrder), gotOrder, len(wantOrder), wantOrder)
+	}
+	for i := range wantOrder {
+		if gotOrder[i] != wantOrder[i] {
+			t.Fatalf("Following after ZRem[%d] = %d, want %d (got=%v want=%v)", i, gotOrder[i], wantOrder[i], gotOrder, wantOrder)
+		}
+	}
+
+	// Verify OnUnfollow clears the :capped marker as well.
+	if err := svc.OnUnfollow(ctx, viewer, regAuthor); err != nil {
+		t.Fatalf("OnUnfollow: %v", err)
+	}
+	if exists, _ := env.rdb.Exists(ctx, homeCapped).Result(); exists != 0 {
+		t.Fatalf("expected OnUnfollow to clear %s", homeCapped)
+	}
+
+	// 2. Global Latest timeline: simulate capped ZSET followed by ZRem (card = GlobalTimelineLimit - 1)
+	//    where regOld2 and regOld1 are evicted from timeline:global but remain live in PG.
+	globalMembers := make([]redis.Z, 0, GlobalTimelineLimit-1)
+	globalMembers = append(globalMembers,
+		redis.Z{Score: float64(boundaryPost), Member: strconv.FormatInt(boundaryPost, 10)},
+		redis.Z{Score: float64(celebNew1), Member: strconv.FormatInt(celebNew1, 10)},
+		redis.Z{Score: float64(regNew1), Member: strconv.FormatInt(regNew1, 10)},
+	)
+	for i := int64(1); i <= GlobalTimelineLimit-4; i++ {
+		fillerID := regDeleted + 10000 + i
+		globalMembers = append(globalMembers, redis.Z{
+			Score:  float64(fillerID),
+			Member: strconv.FormatInt(fillerID, 10),
+		})
+	}
+	gpipe := env.rdb.Pipeline()
+	gpipe.Del(ctx, globalTimelineKey, globalTimelineCapped)
+	gpipe.ZAdd(ctx, globalTimelineKey, globalMembers...)
+	gpipe.Set(ctx, globalTimelineWarm, "1", timelineWarmTTL)
+	if _, err := gpipe.Exec(ctx); err != nil {
+		t.Fatalf("seed global ZSET at limit-1: %v", err)
+	}
+
+	// Paginate Latest starting just above regNew1: must cross from Redis into PG and recover regOld2, celebOld1, regOld1!
+	seenLatest := map[int64]bool{}
+	latCursor := regNew1 + 1
+	for guard := 0; guard < 10; guard++ {
+		page, err := svc.GetLatestTimeline(ctx, nil, latCursor, 2)
+		if err != nil {
+			t.Fatalf("GetLatestTimeline(cursor=%d): %v", latCursor, err)
+		}
+		assertStrictlyDesc(t, page.Items)
+		for _, p := range page.Items {
+			seenLatest[p.ID] = true
+		}
+		if seenLatest[regOld1] || !page.HasMore {
+			break
+		}
+		nextCur, err := strconv.ParseInt(page.NextCursor, 10, 64)
+		if err != nil {
+			t.Fatalf("parse latest NextCursor %q: %v", page.NextCursor, err)
+		}
+		latCursor = nextCur
+	}
+	for _, wantID := range wantOrder {
+		if !seenLatest[wantID] {
+			t.Fatalf("GetLatestTimeline after ZRem missed older PG post %d (seen=%v)", wantID, seenLatest)
+		}
+	}
+
+	// Full RebuildGlobalTimeline with < GlobalTimelineLimit posts clears globalTimelineCapped.
+	_ = env.rdb.Set(ctx, globalTimelineCapped, "1", timelineWarmTTL).Err()
+	count, err := svc.RebuildGlobalTimeline(ctx)
+	if err != nil {
+		t.Fatalf("RebuildGlobalTimeline: %v", err)
+	}
+	if count < GlobalTimelineLimit {
+		if exists, _ := env.rdb.Exists(ctx, globalTimelineCapped).Result(); exists != 0 {
+			t.Fatalf("expected RebuildGlobalTimeline (< limit) to clear %s", globalTimelineCapped)
+		}
+	}
+}
+
+

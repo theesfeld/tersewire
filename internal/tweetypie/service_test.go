@@ -719,6 +719,13 @@ func TestRepliesAndThreadPagination(t *testing.T) {
 
 	// Bidirectional block prevents replying
 	env.graph.setBlock(alice.ID, bob.ID)
+	if _, err := env.db.Exec(env.ctx, `
+		INSERT INTO flock_edges (source_id, destination_id, edge_type, state, position)
+		VALUES ($1, $2, 'BLOCK', 1, 1000)
+		ON CONFLICT (source_id, edge_type, destination_id) DO UPDATE SET state = 1
+	`, alice.ID, bob.ID); err != nil {
+		t.Fatalf("insert block edge: %v", err)
+	}
 	_, err = env.svc.CreatePost(env.ctx, bob.ID, tweetypie.CreatePostInput{
 		Body:            "blocked reply",
 		InReplyToPostID: &root.ID,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -106,6 +107,28 @@ func (s *Service) invalidatePostCaches(ctx context.Context, postIDs ...int64) {
 	_, _ = pipe.Exec(ctx)
 }
 
+// isBlockedEitherWayTx checks bidirectional BLOCK edges directly on an open pgx.Tx
+// so transactional write paths never acquire a second connection from s.db.
+func isBlockedEitherWayTx(ctx context.Context, tx pgx.Tx, a, b int64) (bool, error) {
+	if a == b || a <= 0 || b <= 0 {
+		return false, nil
+	}
+	var blocked bool
+	err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM flock_edges
+			WHERE edge_type = $3
+			  AND state = $4
+			  AND (
+				(source_id = $1 AND destination_id = $2)
+				OR (source_id = $2 AND destination_id = $1)
+			  )
+		)
+	`, a, b, string(model.EdgeBlock), model.EdgeStateNormal).Scan(&blocked)
+	return blocked, err
+}
+
 // Like idempotently records a like for (userID, postID), increments posts.like_count,
 // invalidates the post Redis cache, and fires a LIKE notification on new likes.
 func (s *Service) Like(ctx context.Context, userID, postID int64) (liked bool, count int, err error) {
@@ -135,8 +158,8 @@ func (s *Service) Like(ctx context.Context, userID, postID int64) (liked bool, c
 		return false, 0, fmt.Errorf("lookup post for like: %w", err)
 	}
 
-	if s.graph != nil && authorID != userID {
-		blocked, err := s.graph.IsBlockedEitherWay(ctx, userID, authorID)
+	if authorID != userID {
+		blocked, err := isBlockedEitherWayTx(ctx, tx, userID, authorID)
 		if err != nil {
 			return false, 0, fmt.Errorf("check like block: %w", err)
 		}
@@ -286,8 +309,8 @@ func (s *Service) Bookmark(ctx context.Context, userID, postID int64) (bookmarke
 		return false, 0, fmt.Errorf("lookup post for bookmark: %w", err)
 	}
 
-	if s.graph != nil && authorID != userID {
-		blocked, err := s.graph.IsBlockedEitherWay(ctx, userID, authorID)
+	if authorID != userID {
+		blocked, err := isBlockedEitherWayTx(ctx, tx, userID, authorID)
 		if err != nil {
 			return false, 0, fmt.Errorf("check bookmark block: %w", err)
 		}
@@ -405,7 +428,8 @@ func (s *Service) Unbookmark(ctx context.Context, userID, postID int64) (bookmar
 }
 
 // ClearBookmarks atomically deletes all bookmarks for userID, decrements
-// bookmark_count on all affected posts in one SQL statement, and invalidates Redis caches.
+// bookmark_count on all affected posts in strict post_id ASC lock order,
+// and invalidates Redis caches.
 func (s *Service) ClearBookmarks(ctx context.Context, userID int64) error {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
@@ -414,19 +438,12 @@ func (s *Service) ClearBookmarks(ctx context.Context, userID int64) error {
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	rows, err := tx.Query(ctx, `
-		WITH deleted AS (
-			DELETE FROM bookmarks
-			WHERE user_id = $1
-			RETURNING post_id
-		)
-		UPDATE posts p
-		SET bookmark_count = GREATEST(p.bookmark_count - 1, 0)
-		FROM deleted d
-		WHERE p.id = d.post_id
-		RETURNING p.id
+		DELETE FROM bookmarks
+		WHERE user_id = $1
+		RETURNING post_id
 	`, userID)
 	if err != nil {
-		return fmt.Errorf("clear bookmarks and decrement counts: %w", err)
+		return fmt.Errorf("clear bookmarks: %w", err)
 	}
 
 	var affectedIDs []int64
@@ -443,6 +460,26 @@ func (s *Service) ClearBookmarks(ctx context.Context, userID int64) error {
 		return fmt.Errorf("iterate cleared bookmark post ids: %w", err)
 	}
 	rows.Close()
+
+	if len(affectedIDs) > 0 {
+		// Sort post IDs strictly ASC so posts row locks follow global id ASC order.
+		slices.Sort(affectedIDs)
+		if _, err := tx.Exec(ctx, `
+			WITH locked AS (
+				SELECT id
+				FROM posts
+				WHERE id = ANY($1::bigint[])
+				ORDER BY id ASC
+				FOR NO KEY UPDATE
+			)
+			UPDATE posts p
+			SET bookmark_count = GREATEST(p.bookmark_count - 1, 0)
+			FROM locked l
+			WHERE p.id = l.id
+		`, affectedIDs); err != nil {
+			return fmt.Errorf("decrement cleared bookmark counts: %w", err)
+		}
+	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit clear bookmarks tx: %w", err)

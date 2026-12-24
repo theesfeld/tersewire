@@ -21,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/rivo/uniseg"
+	"golang.org/x/image/vp8"
 	"golang.org/x/image/webp"
 
 	"github.com/theesfeld/tersewire/internal/model"
@@ -416,10 +417,11 @@ func sanitizeImage(raw []byte) (out []byte, mimeType string, ext string, width i
 				fmt.Sprintf("GIF dimensions %dx%d exceed maximum %dx%d", cfg.Width, cfg.Height, MaxGIFDimension, MaxGIFDimension),
 			)
 		}
-		if err := validateGIFPreDecode(raw); err != nil {
+		cleanGIF, err := validateGIFPreDecode(raw)
+		if err != nil {
 			return nil, "", "", 0, 0, err
 		}
-		anim, err := gif.DecodeAll(bytes.NewReader(raw))
+		anim, err := gif.DecodeAll(bytes.NewReader(cleanGIF))
 		if err != nil || len(anim.Image) == 0 {
 			return nil, "", "", 0, 0, model.ErrValidation("failed to decode GIF image")
 		}
@@ -434,52 +436,272 @@ func sanitizeImage(raw []byte) (out []byte, mimeType string, ext string, width i
 				return nil, "", "", 0, 0, model.ErrValidation("GIF frame dimensions exceed maximum allowed size")
 			}
 		}
-		// Preserve validated GIF bytes intact so animated GIFs stay animated.
-		return raw, "image/gif", "gif", cfg.Width, cfg.Height, nil
+		// Preserve validated, metadata-stripped GIF frames intact so animated GIFs stay animated.
+		return cleanGIF, "image/gif", "gif", cfg.Width, cfg.Height, nil
 
 	case "image/webp":
 		if format != "webp" {
 			return nil, "", "", 0, 0, model.ErrValidation("image header does not match WebP content")
 		}
-		img, err := webp.Decode(bytes.NewReader(raw))
+		cleanWebP, webpW, webpH, err := validateWebPPreDecode(raw)
+		if err != nil {
+			return nil, "", "", 0, 0, err
+		}
+		img, err := webp.Decode(bytes.NewReader(cleanWebP))
 		if err != nil {
 			return nil, "", "", 0, 0, model.ErrValidation("failed to decode WebP image")
 		}
 		bounds := img.Bounds()
+		if bounds.Dx() != webpW || bounds.Dy() != webpH {
+			return nil, "", "", 0, 0, model.ErrValidation("WebP decoded dimensions do not match header")
+		}
 		if bounds.Dx() > MaxDimension || bounds.Dy() > MaxDimension || int64(bounds.Dx())*int64(bounds.Dy()) > MaxTotalPixels {
 			return nil, "", "", 0, 0, model.ErrValidation("WebP dimensions exceed maximum allowed size")
 		}
-		// Preserve validated WebP bytes intact after decoding & bounds check.
-		return raw, "image/webp", "webp", bounds.Dx(), bounds.Dy(), nil
+		// Return minimal re-emitted RIFF WebP with EXIF/XMP/ICCP and trailing polyglot bytes stripped.
+		return cleanWebP, "image/webp", "webp", bounds.Dx(), bounds.Dy(), nil
 	}
 
 	return nil, "", "", 0, 0, model.ErrValidation("unsupported media type")
 }
 
+// validateWebPPreDecode strictly parses a RIFF WEBP container before webp.Decode allocates
+// pixel buffers. It rejects malformed/truncated chunks, animated WebP (ANIM/ANMF),
+// oversized VP8/VP8L bitstreams, and VP8X canvas-vs-frame dimension mismatches (preventing
+// 1x1 VP8X + 16384x16384 VP8L OOM bombs), and re-emits a minimal clean RIFF WEBP containing
+// only the verified image chunks (stripping EXIF, XMP, ICCP, ancillary chunks, and trailing bytes).
+func validateWebPPreDecode(raw []byte) (clean []byte, width int, height int, err error) {
+	if len(raw) < 12 {
+		return nil, 0, 0, model.ErrValidation("invalid or truncated WebP image")
+	}
+	if string(raw[0:4]) != "RIFF" || string(raw[8:12]) != "WEBP" {
+		return nil, 0, 0, model.ErrValidation("invalid WebP header")
+	}
+
+	riffSize := binary.LittleEndian.Uint32(raw[4:8])
+	if riffSize < 4 {
+		return nil, 0, 0, model.ErrValidation("invalid WebP container size")
+	}
+	riffEnd := uint64(8) + uint64(riffSize)
+	if riffEnd > uint64(len(raw)) {
+		return nil, 0, 0, model.ErrValidation("truncated WebP image")
+	}
+
+	var (
+		hasVP8X     bool
+		vp8xW       int
+		vp8xH       int
+		hasALPH     bool
+		alphPayload []byte
+		hasVP8      bool
+		vp8Payload  []byte
+		hasVP8L     bool
+		vp8lPayload []byte
+		frameW      int
+		frameH      int
+		chunkIdx    int
+	)
+
+	pos := uint64(12)
+	for pos < riffEnd {
+		if pos+8 > riffEnd {
+			return nil, 0, 0, model.ErrValidation("truncated WebP chunk header")
+		}
+		fourCC := string(raw[pos : pos+4])
+		chunkLen := uint64(binary.LittleEndian.Uint32(raw[pos+4 : pos+8]))
+		dataStart := pos + 8
+		dataEnd := dataStart + chunkLen
+		if dataEnd > riffEnd {
+			return nil, 0, 0, model.ErrValidation("truncated WebP chunk payload")
+		}
+		payload := raw[dataStart:dataEnd]
+		pos = dataEnd
+		if chunkLen%2 == 1 {
+			if pos+1 > riffEnd {
+				return nil, 0, 0, model.ErrValidation("truncated WebP chunk padding")
+			}
+			pos++
+		}
+
+		switch fourCC {
+		case "VP8X":
+			if chunkIdx != 0 || hasVP8X || len(payload) != 10 {
+				return nil, 0, 0, model.ErrValidation("invalid WebP VP8X header")
+			}
+			flags := payload[0]
+			if flags&0x02 != 0 {
+				return nil, 0, 0, model.ErrValidation("animated WebP images are not supported")
+			}
+			vp8xW = int(uint32(payload[4])|uint32(payload[5])<<8|uint32(payload[6])<<16) + 1
+			vp8xH = int(uint32(payload[7])|uint32(payload[8])<<8|uint32(payload[9])<<16) + 1
+			if vp8xW <= 0 || vp8xH <= 0 || vp8xW > MaxDimension || vp8xH > MaxDimension {
+				return nil, 0, 0, model.ErrValidation(
+					fmt.Sprintf("WebP dimensions %dx%d exceed maximum %dx%d", vp8xW, vp8xH, MaxDimension, MaxDimension),
+				)
+			}
+			if int64(vp8xW)*int64(vp8xH) > MaxTotalPixels {
+				return nil, 0, 0, model.ErrValidation(
+					fmt.Sprintf("WebP pixel count %dx%d exceeds maximum %d pixels", vp8xW, vp8xH, MaxTotalPixels),
+				)
+			}
+			hasVP8X = true
+
+		case "ANIM", "ANMF":
+			return nil, 0, 0, model.ErrValidation("animated WebP images are not supported")
+
+		case "ALPH":
+			if !hasVP8X || hasALPH || hasVP8 || hasVP8L {
+				return nil, 0, 0, model.ErrValidation("invalid WebP ALPH chunk placement")
+			}
+			if len(payload) < 1 || (payload[0]&0x03) > 1 {
+				return nil, 0, 0, model.ErrValidation("invalid WebP ALPH chunk header")
+			}
+			hasALPH = true
+			alphPayload = payload
+
+		case "VP8 ":
+			if hasVP8 || hasVP8L {
+				return nil, 0, 0, model.ErrValidation("WebP image contains multiple image chunks")
+			}
+			dec := vp8.NewDecoder()
+			dec.Init(bytes.NewReader(payload), len(payload))
+			fh, decErr := dec.DecodeFrameHeader()
+			if decErr != nil || !fh.KeyFrame || fh.Width <= 0 || fh.Height <= 0 {
+				return nil, 0, 0, model.ErrValidation("invalid WebP VP8 bitstream header")
+			}
+			if fh.Width > MaxDimension || fh.Height > MaxDimension {
+				return nil, 0, 0, model.ErrValidation(
+					fmt.Sprintf("WebP dimensions %dx%d exceed maximum %dx%d", fh.Width, fh.Height, MaxDimension, MaxDimension),
+				)
+			}
+			if int64(fh.Width)*int64(fh.Height) > MaxTotalPixels {
+				return nil, 0, 0, model.ErrValidation(
+					fmt.Sprintf("WebP pixel count %dx%d exceeds maximum %d pixels", fh.Width, fh.Height, MaxTotalPixels),
+				)
+			}
+			hasVP8 = true
+			vp8Payload = payload
+			frameW = fh.Width
+			frameH = fh.Height
+
+		case "VP8L":
+			if hasVP8 || hasVP8L || hasALPH {
+				return nil, 0, 0, model.ErrValidation("WebP image contains incompatible image chunks")
+			}
+			if len(payload) < 5 || payload[0] != 0x2F {
+				return nil, 0, 0, model.ErrValidation("invalid WebP VP8L bitstream header")
+			}
+			bits := binary.LittleEndian.Uint32(payload[1:5])
+			if (bits>>29)&0x7 != 0 {
+				return nil, 0, 0, model.ErrValidation("unsupported WebP VP8L version")
+			}
+			w := int(bits&0x3FFF) + 1
+			h := int((bits>>14)&0x3FFF) + 1
+			if w <= 0 || h <= 0 || w > MaxDimension || h > MaxDimension {
+				return nil, 0, 0, model.ErrValidation(
+					fmt.Sprintf("WebP dimensions %dx%d exceed maximum %dx%d", w, h, MaxDimension, MaxDimension),
+				)
+			}
+			if int64(w)*int64(h) > MaxTotalPixels {
+				return nil, 0, 0, model.ErrValidation(
+					fmt.Sprintf("WebP pixel count %dx%d exceeds maximum %d pixels", w, h, MaxTotalPixels),
+				)
+			}
+			hasVP8L = true
+			vp8lPayload = payload
+			frameW = w
+			frameH = h
+
+		default:
+			// Strip EXIF, XMP, ICCP, and any other metadata/ancillary chunks.
+		}
+		chunkIdx++
+	}
+
+	if !hasVP8 && !hasVP8L {
+		return nil, 0, 0, model.ErrValidation("WebP image contains no VP8 or VP8L bitstream")
+	}
+	if hasVP8X && (vp8xW != frameW || vp8xH != frameH) {
+		return nil, 0, 0, model.ErrValidation("WebP VP8X canvas dimensions do not match bitstream dimensions")
+	}
+
+	var body bytes.Buffer
+	body.WriteString("WEBP")
+	if hasVP8L {
+		writeRIFFChunk(&body, "VP8L", vp8lPayload)
+	} else {
+		if hasALPH {
+			var vp8x [10]byte
+			vp8x[0] = 0x10 // Alpha flag only; EXIF, XMP, ICCP, and Animation flags cleared.
+			wMinus1 := uint32(frameW - 1)
+			hMinus1 := uint32(frameH - 1)
+			vp8x[4] = byte(wMinus1)
+			vp8x[5] = byte(wMinus1 >> 8)
+			vp8x[6] = byte(wMinus1 >> 16)
+			vp8x[7] = byte(hMinus1)
+			vp8x[8] = byte(hMinus1 >> 8)
+			vp8x[9] = byte(hMinus1 >> 16)
+			writeRIFFChunk(&body, "VP8X", vp8x[:])
+			writeRIFFChunk(&body, "ALPH", alphPayload)
+		}
+		writeRIFFChunk(&body, "VP8 ", vp8Payload)
+	}
+
+	out := make([]byte, 8+body.Len())
+	copy(out[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(out[4:8], uint32(body.Len()))
+	copy(out[8:], body.Bytes())
+	return out, frameW, frameH, nil
+}
+
+func writeRIFFChunk(buf *bytes.Buffer, fourCC string, payload []byte) {
+	buf.WriteString(fourCC)
+	var lenBuf [4]byte
+	binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(payload)))
+	buf.Write(lenBuf[:])
+	buf.Write(payload)
+	if len(payload)%2 == 1 {
+		buf.WriteByte(0)
+	}
+}
+
 // validateGIFPreDecode scans GIF87a/GIF89a block headers without decompressing
 // pixel buffers so oversized frames and excessive frame counts are rejected
-// before gif.DecodeAll allocates memory.
-func validateGIFPreDecode(raw []byte) error {
+// before gif.DecodeAll allocates memory. It simultaneously strips Comment (0x21 0xFE),
+// XMP / non-animation Application (0x21 0xFF), and other non-graphic metadata extensions,
+// and truncates any trailing polyglot bytes after the 0x3B trailer.
+func validateGIFPreDecode(raw []byte) ([]byte, error) {
 	if len(raw) < 13 {
-		return model.ErrValidation("invalid or truncated GIF image")
+		return nil, model.ErrValidation("invalid or truncated GIF image")
 	}
 	if string(raw[:6]) != "GIF87a" && string(raw[:6]) != "GIF89a" {
-		return model.ErrValidation("invalid GIF header")
+		return nil, model.ErrValidation("invalid GIF header")
 	}
 
 	pos := 6
 	// Logical Screen Descriptor (7 bytes): width(2), height(2), packed(1), bg(1), aspect(1).
+	lsW := int(binary.LittleEndian.Uint16(raw[pos : pos+2]))
+	lsH := int(binary.LittleEndian.Uint16(raw[pos+2 : pos+4]))
 	packed := raw[pos+4]
 	pos += 7
+	if lsW <= 0 || lsH <= 0 || lsW > MaxGIFDimension || lsH > MaxGIFDimension || int64(lsW)*int64(lsH) > MaxTotalPixels {
+		return nil, model.ErrValidation(
+			fmt.Sprintf("GIF dimensions %dx%d exceed maximum %dx%d", lsW, lsH, MaxGIFDimension, MaxGIFDimension),
+		)
+	}
 
 	// Optional Global Color Table.
 	if packed&0x80 != 0 {
 		gctSize := 3 * (1 << ((packed & 0x07) + 1))
 		if pos+gctSize > len(raw) {
-			return model.ErrValidation("truncated GIF global color table")
+			return nil, model.ErrValidation("truncated GIF global color table")
 		}
 		pos += gctSize
 	}
+
+	var clean bytes.Buffer
+	clean.Grow(len(raw))
+	clean.Write(raw[:pos])
 
 	skipSubBlocks := func() error {
 		for {
@@ -501,34 +723,59 @@ func validateGIFPreDecode(raw []byte) error {
 	frames := 0
 	var totalPixels int64
 	for pos < len(raw) {
+		blockStart := pos
 		introducer := raw[pos]
 		pos++
 
 		switch introducer {
 		case 0x3B: // Trailer
 			if frames == 0 {
-				return model.ErrValidation("GIF image contains no frames")
+				return nil, model.ErrValidation("GIF image contains no frames")
 			}
-			return nil
+			clean.WriteByte(0x3B)
+			// Truncate any trailing bytes after the GIF trailer.
+			return clean.Bytes(), nil
 
 		case 0x21: // Extension block
 			if pos >= len(raw) {
-				return model.ErrValidation("truncated GIF extension block")
+				return nil, model.ErrValidation("truncated GIF extension block")
 			}
+			label := raw[pos]
 			pos++ // extension label
+
+			keep := false
+			switch label {
+			case 0xF9: // Graphic Control Extension (frame delay, disposal, transparency)
+				keep = true
+			case 0xFE: // Comment Extension — strip metadata
+				keep = false
+			case 0xFF: // Application Extension — preserve only animation loop extensions, strip XMP/metadata
+				if pos < len(raw) && int(raw[pos]) == 11 && pos+12 <= len(raw) {
+					appID := string(raw[pos+1 : pos+12])
+					if appID == "NETSCAPE2.0" || appID == "ANIMEXTS1.0" {
+						keep = true
+					}
+				}
+			default:
+				keep = false
+			}
+
 			if err := skipSubBlocks(); err != nil {
-				return err
+				return nil, err
+			}
+			if keep {
+				clean.Write(raw[blockStart:pos])
 			}
 
 		case 0x2C: // Image Descriptor (one frame)
 			frames++
 			if frames > MaxGIFFrames {
-				return model.ErrValidation(
+				return nil, model.ErrValidation(
 					fmt.Sprintf("GIF frame count exceeds maximum %d frames", MaxGIFFrames),
 				)
 			}
 			if pos+9 > len(raw) {
-				return model.ErrValidation("truncated GIF image descriptor")
+				return nil, model.ErrValidation("truncated GIF image descriptor")
 			}
 			frameW := int(binary.LittleEndian.Uint16(raw[pos+4 : pos+6]))
 			frameH := int(binary.LittleEndian.Uint16(raw[pos+6 : pos+8]))
@@ -536,17 +783,17 @@ func validateGIFPreDecode(raw []byte) error {
 			pos += 9
 
 			if frameW <= 0 || frameH <= 0 || frameW > MaxGIFDimension || frameH > MaxGIFDimension {
-				return model.ErrValidation(
+				return nil, model.ErrValidation(
 					fmt.Sprintf("GIF frame dimensions %dx%d exceed maximum %dx%d", frameW, frameH, MaxGIFDimension, MaxGIFDimension),
 				)
 			}
 			framePixels := int64(frameW) * int64(frameH)
 			if framePixels > MaxTotalPixels {
-				return model.ErrValidation("GIF frame pixel count exceeds maximum allowed size")
+				return nil, model.ErrValidation("GIF frame pixel count exceeds maximum allowed size")
 			}
 			totalPixels += framePixels
 			if totalPixels > MaxTotalPixels {
-				return model.ErrValidation(
+				return nil, model.ErrValidation(
 					fmt.Sprintf("GIF cumulative pixel count %d exceeds maximum %d pixels", totalPixels, MaxTotalPixels),
 				)
 			}
@@ -555,32 +802,34 @@ func validateGIFPreDecode(raw []byte) error {
 			if framePacked&0x80 != 0 {
 				lctSize := 3 * (1 << ((framePacked & 0x07) + 1))
 				if pos+lctSize > len(raw) {
-					return model.ErrValidation("truncated GIF local color table")
+					return nil, model.ErrValidation("truncated GIF local color table")
 				}
 				pos += lctSize
 			}
 
 			// LZW minimum code size (1 byte) + image data sub-blocks.
 			if pos >= len(raw) {
-				return model.ErrValidation("truncated GIF image data")
+				return nil, model.ErrValidation("truncated GIF image data")
 			}
 			pos++
 			if err := skipSubBlocks(); err != nil {
-				return err
+				return nil, err
 			}
+			clean.Write(raw[blockStart:pos])
 
 		case 0x00:
 			continue
 
 		default:
-			return model.ErrValidation("malformed GIF block")
+			return nil, model.ErrValidation("malformed GIF block")
 		}
 	}
 
 	if frames == 0 {
-		return model.ErrValidation("GIF image contains no frames")
+		return nil, model.ErrValidation("GIF image contains no frames")
 	}
-	return nil
+	clean.WriteByte(0x3B)
+	return clean.Bytes(), nil
 }
 
 func writeFileAtomic(dir, destPath string, data []byte) error {

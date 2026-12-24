@@ -238,7 +238,8 @@ function AppContent() {
     config.allow_guest_browsing === false &&
     !isGuestAllowedPath(normalizedPath)
   ) {
-    return <Navigate to="/" replace />;
+    const invite = new URLSearchParams(location.search).get('invite')?.trim();
+    return <Navigate to={invite ? `/?invite=${encodeURIComponent(invite)}` : '/'} replace />;
   }
 
   // Root `/` renders standalone full-bleed WelcomePage when logged out, or /home when logged in

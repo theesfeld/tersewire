@@ -351,7 +351,7 @@ func (s *Service) PinList(ctx context.Context, userID, listID int64) error {
 
 	var listOwnerID int64
 	var isPrivate bool
-	err = tx.QueryRow(ctx, `SELECT owner_id, is_private FROM lists WHERE id = $1`, listID).Scan(&listOwnerID, &isPrivate)
+	err = tx.QueryRow(ctx, `SELECT owner_id, is_private FROM lists WHERE id = $1 FOR SHARE`, listID).Scan(&listOwnerID, &isPrivate)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return model.ErrNotFound("List not found")
@@ -376,9 +376,11 @@ func (s *Service) PinList(ctx context.Context, userID, listID int64) error {
 	var pinnedCount int
 	var maxPos int16
 	if err := tx.QueryRow(ctx, `
-		SELECT COUNT(*)::int, COALESCE(MAX(position), -1)::smallint
-		FROM user_pinned_lists
-		WHERE user_id = $1
+		SELECT COUNT(*)::int, COALESCE(MAX(upl.position), -1)::smallint
+		FROM user_pinned_lists upl
+		JOIN lists l ON l.id = upl.list_id
+		WHERE upl.user_id = $1
+		  AND (l.is_private = FALSE OR l.owner_id = $1)
 	`, userID).Scan(&pinnedCount, &maxPos); err != nil {
 		return fmt.Errorf("count pinned lists: %w", err)
 	}

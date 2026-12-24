@@ -95,6 +95,7 @@ func NewBootstrapHandler(opts BootstrapOptions) http.Handler {
 
 	r.Route("/api/v1", func(api chi.Router) {
 		api.Get("/health", bg.handleHealth)
+		api.Head("/health", bg.handleHealth)
 		api.Get("/config", bg.handleConfig)
 		api.Get("/auth/me", func(w http.ResponseWriter, _ *http.Request) {
 			writeJSON(w, http.StatusOK, userResponse{User: nil})
@@ -140,7 +141,12 @@ func (b *bootstrapGateway) validateToken(candidate string) bool {
 	return subtle.ConstantTimeCompare([]byte(c), []byte(b.setupToken)) == 1
 }
 
-func (b *bootstrapGateway) handleHealth(w http.ResponseWriter, _ *http.Request) {
+func (b *bootstrapGateway) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	writeJSON(w, http.StatusOK, bootstrapHealthResponse{
 		Status:        "bootstrap",
 		Postgres:      "unconfigured",

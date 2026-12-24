@@ -24,7 +24,7 @@ var (
 	reWWW = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}])www\.[\p{L}\p{N}]`)
 
 	// Punycode internationalized domain labels.
-	rePunycode = regexp.MustCompile(`(?i)(?:^|[^a-z0-9-])xn--[a-z0-9-]+`)
+	rePunycode = regexp.MustCompile(`(?i)xn--[a-z0-9-]+`)
 
 	// Obfuscated bracketed/parenthesized dots: example [dot] com, example(dot)com, example[.]com.
 	reObfuscatedDot = regexp.MustCompile(`(?i)\s*[\[\(\{]\s*(?:dot|\.)\s*[\]\)\}]\s*`)
@@ -104,7 +104,7 @@ func containsBioLink(bio string) bool {
 		return false
 	}
 
-	if reScheme.MatchString(cleaned) || reWWW.MatchString(cleaned) || rePunycode.MatchString(cleaned) {
+	if reScheme.MatchString(cleaned) || reWWW.MatchString(cleaned) {
 		return true
 	}
 
@@ -114,6 +114,10 @@ func containsBioLink(bio string) bool {
 
 	lower := strings.ToLower(cleaned)
 
+	if hasPunycodeLabel(lower) {
+		return true
+	}
+
 	if hasSpokenDomain(lower) {
 		return true
 	}
@@ -121,15 +125,17 @@ func containsBioLink(bio string) bool {
 	return hasBareDomain(lower)
 }
 
-// normalizeForLinkDetection strips invisible Unicode Format (Cf), CGJ (U+034F), and
-// Mongolian Vowel Separator (U+180E) characters, applies NFKC compatibility folding
-// (catching fullwidth Latin/punctuation and U+2024 one-dot leader), folds additional
-// dot homoglyphs, and collapses bracketed "[dot]" / "(dot)" obfuscations.
+// normalizeForLinkDetection strips invisible Unicode Format (Cf), CGJ (U+034F),
+// Mongolian Vowel Separator (U+180E), and Unicode Variation Selectors (U+FE00..U+FE0F,
+// U+E0100..U+E01EF), applies NFKC compatibility folding (catching fullwidth
+// Latin/punctuation and U+2024 one-dot leader), folds additional dot homoglyphs,
+// and collapses bracketed "[dot]" / "(dot)" obfuscations.
 func normalizeForLinkDetection(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	for _, r := range s {
-		if unicode.Is(unicode.Cf, r) || r == '\u034F' || r == '\u180E' {
+		if unicode.Is(unicode.Cf, r) || r == '\u034F' || r == '\u180E' ||
+			(r >= 0xFE00 && r <= 0xFE0F) || (r >= 0xE0100 && r <= 0xE01EF) {
 			continue
 		}
 		b.WriteRune(r)
@@ -168,6 +174,38 @@ func isASCIIAlphaNum(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }
 
+// isPrecededByDomainLabel reports whether index start in s is immediately preceded
+// by an alphanumeric rune or by a hyphen that itself follows an alphanumeric rune.
+// Leading or standalone hyphens (e.g. "-example.com/shop", "check -linktr.ee/spam",
+// or "--example.com") are NOT treated as domain-label continuations.
+func isPrecededByDomainLabel(s string, start int) bool {
+	if start <= 0 {
+		return false
+	}
+	prev, prevSize := utf8.DecodeLastRuneInString(s[:start])
+	if isAlphaNumRune(prev) {
+		return true
+	}
+	if prev == '-' && start > prevSize {
+		prevPrev, _ := utf8.DecodeLastRuneInString(s[:start-prevSize])
+		if isAlphaNumRune(prevPrev) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasPunycodeLabel(lower string) bool {
+	matches := rePunycode.FindAllStringIndex(lower, -1)
+	for _, m := range matches {
+		if isPrecededByDomainLabel(lower, m[0]) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 func hasIPv4Address(s string) bool {
 	matches := reIPv4.FindAllStringSubmatchIndex(s, -1)
 	for _, m := range matches {
@@ -197,11 +235,8 @@ func hasSpokenDomain(lower string) bool {
 	matches := reSpokenDot.FindAllStringSubmatchIndex(lower, -1)
 	for _, m := range matches {
 		start, end := m[0], m[1]
-		if start > 0 {
-			prev, _ := utf8.DecodeLastRuneInString(lower[:start])
-			if isAlphaNumRune(prev) || prev == '-' {
-				continue
-			}
+		if isPrecededByDomainLabel(lower, start) {
+			continue
 		}
 		if end < len(lower) {
 			next, _ := utf8.DecodeRuneInString(lower[end:])
@@ -221,11 +256,8 @@ func hasBareDomain(lower string) bool {
 	matches := reDomainCandidate.FindAllStringSubmatchIndex(lower, -1)
 	for _, m := range matches {
 		start, end := m[0], m[1]
-		if start > 0 {
-			prev, _ := utf8.DecodeLastRuneInString(lower[:start])
-			if isAlphaNumRune(prev) || prev == '-' {
-				continue
-			}
+		if isPrecededByDomainLabel(lower, start) {
+			continue
 		}
 
 		tld := lower[m[4]:m[5]]

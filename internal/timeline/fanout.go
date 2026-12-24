@@ -41,6 +41,7 @@ const (
 	workerJobTimeout      = 15 * time.Second
 	globalTimelineKey     = "timeline:global"
 	globalTimelineWarm    = "timeline:global:warm"
+	globalTimelineCapped  = "timeline:global:capped"
 	globalSSEChannel      = "sse:global"
 )
 
@@ -198,9 +199,12 @@ func (f *Fanout) OnFollow(ctx context.Context, followerID, targetID int64) error
 	homeKey := homeTimelineKey(followerID)
 	pipe := f.rdb.Pipeline()
 	pipe.ZAdd(ctx, homeKey, members...)
-	pipe.ZRemRangeByRank(ctx, homeKey, 0, -(HomeTimelineLimit + 1))
+	trimCmd := pipe.ZRemRangeByRank(ctx, homeKey, 0, -(HomeTimelineLimit + 1))
 	if _, err := pipe.Exec(ctx); err != nil {
 		return fmt.Errorf("timeline on-follow backfill: %w", err)
+	}
+	if trimCmd.Val() > 0 {
+		_ = f.rdb.Set(ctx, homeTimelineCappedKey(followerID), "1", timelineWarmTTL).Err()
 	}
 	return nil
 }
@@ -211,7 +215,7 @@ func (f *Fanout) OnUnfollow(ctx context.Context, followerID, targetID int64) err
 	if f.rdb == nil || followerID <= 0 {
 		return nil
 	}
-	if err := f.rdb.Del(ctx, homeTimelineKey(followerID), homeTimelineWarmKey(followerID)).Err(); err != nil {
+	if err := f.rdb.Del(ctx, homeTimelineKey(followerID), homeTimelineWarmKey(followerID), homeTimelineCappedKey(followerID)).Err(); err != nil {
 		return fmt.Errorf("timeline on-unfollow invalidate: %w", err)
 	}
 	return nil
@@ -278,22 +282,41 @@ func (f *Fanout) applyImmediatePostCreated(ctx context.Context, postID, authorID
 
 	pipe := f.rdb.Pipeline()
 	pipe.ZAdd(ctx, userKey, z)
-	pipe.ZRemRangeByRank(ctx, userKey, 0, -(UserTimelineLimit + 1))
+	userTrimCmd := pipe.ZRemRangeByRank(ctx, userKey, 0, -(UserTimelineLimit + 1))
 
+	var globalTrimCmd *redis.IntCmd
 	if !protected {
 		pipe.ZAdd(ctx, globalTimelineKey, z)
-		pipe.ZRemRangeByRank(ctx, globalTimelineKey, 0, -(GlobalTimelineLimit + 1))
+		globalTrimCmd = pipe.ZRemRangeByRank(ctx, globalTimelineKey, 0, -(GlobalTimelineLimit + 1))
 	}
 
 	// Always include the author's own non-reply posts in their Following timeline.
 	pipe.ZAdd(ctx, homeKey, z)
-	pipe.ZRemRangeByRank(ctx, homeKey, 0, -(HomeTimelineLimit + 1))
+	homeTrimCmd := pipe.ZRemRangeByRank(ctx, homeKey, 0, -(HomeTimelineLimit + 1))
 
 	if !protected {
 		pipe.Publish(ctx, globalSSEChannel, payload)
 	}
 	pipe.Publish(ctx, userSSEChannel(authorID), payload)
 	_, _ = pipe.Exec(ctx)
+
+	var cappedKeys []string
+	if userTrimCmd.Val() > 0 {
+		cappedKeys = append(cappedKeys, userTimelineCappedKey(authorID))
+	}
+	if globalTrimCmd != nil && globalTrimCmd.Val() > 0 {
+		cappedKeys = append(cappedKeys, globalTimelineCapped)
+	}
+	if homeTrimCmd.Val() > 0 {
+		cappedKeys = append(cappedKeys, homeTimelineCappedKey(authorID))
+	}
+	if len(cappedKeys) > 0 {
+		cpipe := f.rdb.Pipeline()
+		for _, ck := range cappedKeys {
+			cpipe.Set(ctx, ck, "1", timelineWarmTTL)
+		}
+		_, _ = cpipe.Exec(ctx)
+	}
 }
 
 func (f *Fanout) applyImmediatePostDeleted(ctx context.Context, postID, authorID int64) {
@@ -345,6 +368,11 @@ func (f *Fanout) processPostCreated(ctx context.Context, job fanoutJob) {
 		AuthorID: model.Int64Ptr(job.authorID),
 	})
 
+	type trimTrack struct {
+		fid int64
+		cmd *redis.IntCmd
+	}
+
 	for start := 0; start < len(followerIDs); start += FanoutChunkSize {
 		end := start + FanoutChunkSize
 		if end > len(followerIDs) {
@@ -352,6 +380,7 @@ func (f *Fanout) processPostCreated(ctx context.Context, job fanoutJob) {
 		}
 		chunk := followerIDs[start:end]
 
+		tracked := make([]trimTrack, 0, len(chunk))
 		pipe := f.rdb.Pipeline()
 		for _, fid := range chunk {
 			if fid == job.authorID {
@@ -359,10 +388,25 @@ func (f *Fanout) processPostCreated(ctx context.Context, job fanoutJob) {
 			}
 			hk := homeTimelineKey(fid)
 			pipe.ZAdd(ctx, hk, z)
-			pipe.ZRemRangeByRank(ctx, hk, 0, -(HomeTimelineLimit + 1))
+			cmd := pipe.ZRemRangeByRank(ctx, hk, 0, -(HomeTimelineLimit + 1))
+			tracked = append(tracked, trimTrack{fid: fid, cmd: cmd})
 			pipe.Publish(ctx, userSSEChannel(fid), payload)
 		}
 		_, _ = pipe.Exec(ctx)
+
+		var capped []int64
+		for _, tr := range tracked {
+			if tr.cmd.Val() > 0 {
+				capped = append(capped, tr.fid)
+			}
+		}
+		if len(capped) > 0 {
+			cpipe := f.rdb.Pipeline()
+			for _, fid := range capped {
+				cpipe.Set(ctx, homeTimelineCappedKey(fid), "1", timelineWarmTTL)
+			}
+			_, _ = cpipe.Exec(ctx)
+		}
 	}
 }
 
@@ -470,12 +514,20 @@ func homeTimelineWarmKey(userID int64) string {
 	return "timeline:home:warm:" + strconv.FormatInt(userID, 10)
 }
 
+func homeTimelineCappedKey(userID int64) string {
+	return "timeline:home:capped:" + strconv.FormatInt(userID, 10)
+}
+
 func userTimelineKey(userID int64) string {
 	return "timeline:user:" + strconv.FormatInt(userID, 10)
 }
 
 func userTimelineWarmKey(userID int64) string {
 	return "timeline:user:warm:" + strconv.FormatInt(userID, 10)
+}
+
+func userTimelineCappedKey(userID int64) string {
+	return "timeline:user:capped:" + strconv.FormatInt(userID, 10)
 }
 
 func userSSEChannel(userID int64) string {

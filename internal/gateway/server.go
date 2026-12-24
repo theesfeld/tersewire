@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -117,6 +118,7 @@ func New(svc Services) http.Handler {
 	r.Use(g.recoverMiddleware)
 	r.Use(securityHeadersMiddleware)
 	r.Use(g.dynamicCORSMiddleware)
+	r.Use(g.csrfProtectionMiddleware)
 	r.Use(gzipMiddleware)
 	r.Use(g.optionalAuthMiddleware)
 	r.Use(g.geoBlockMiddleware)
@@ -127,6 +129,7 @@ func New(svc Services) http.Handler {
 	r.Route("/api/v1", func(api chi.Router) {
 		// Health, Config & Public Instance Rules
 		api.Get("/health", g.handleHealth)
+		api.Head("/health", g.handleHealth)
 		api.Get("/config", g.handleConfig)
 		api.Get("/rules", g.handleRules)
 
@@ -501,30 +504,121 @@ func (g *gateway) ipBlockMiddleware(next http.Handler) http.Handler {
 func (g *gateway) dynamicCORSMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := strings.TrimSpace(r.Header.Get("Origin"))
-		if origin != "" && g.svc.Instance != nil {
-			normOrigin := strings.TrimRight(origin, "/")
-			allowed := g.svc.Instance.Policies().AllowedCORSOrigins
-			matched := false
-			for _, candidate := range allowed {
-				if strings.EqualFold(strings.TrimRight(strings.TrimSpace(candidate), "/"), normOrigin) {
-					matched = true
-					break
-				}
-			}
-			if matched {
-				h := w.Header()
-				h.Set("Access-Control-Allow-Origin", origin)
-				h.Set("Access-Control-Allow-Credentials", "true")
-				h.Add("Vary", "Origin")
-				if r.Method == http.MethodOptions {
-					h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD")
-					h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Setup-Token, Accept, X-Requested-With")
-					h.Set("Access-Control-Max-Age", "600")
-					w.WriteHeader(http.StatusNoContent)
-					return
-				}
+		if origin != "" && g.isAllowedCORSOrigin(origin) {
+			h := w.Header()
+			h.Set("Access-Control-Allow-Origin", origin)
+			h.Set("Access-Control-Allow-Credentials", "true")
+			h.Add("Vary", "Origin")
+			if r.Method == http.MethodOptions {
+				h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD")
+				h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Setup-Token, Accept, X-Requested-With")
+				h.Set("Access-Control-Max-Age", "600")
+				w.WriteHeader(http.StatusNoContent)
+				return
 			}
 		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isUnsafeMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
+func hasBearerAuth(r *http.Request) bool {
+	authz := strings.TrimSpace(r.Header.Get("Authorization"))
+	return len(authz) > 7 && strings.EqualFold(authz[:7], "Bearer ") && strings.TrimSpace(authz[7:]) != ""
+}
+
+func hasSessionCookie(r *http.Request) bool {
+	if c, err := r.Cookie(SessionCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
+		return true
+	}
+	if c, err := r.Cookie(AltSessionCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
+		return true
+	}
+	return false
+}
+
+func normalizeOrigin(raw string) string {
+	s := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if s == "" || strings.EqualFold(s, "null") {
+		return strings.ToLower(s)
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return strings.ToLower(s)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port != "" {
+		return scheme + "://" + host + ":" + port
+	}
+	return scheme + "://" + host
+}
+
+func (g *gateway) isAllowedCORSOrigin(origin string) bool {
+	if origin == "" || strings.EqualFold(origin, "null") || g.svc.Instance == nil {
+		return false
+	}
+	normOrigin := normalizeOrigin(origin)
+	for _, candidate := range g.svc.Instance.Policies().AllowedCORSOrigins {
+		c := strings.TrimSpace(candidate)
+		if c == "" || strings.EqualFold(c, "null") {
+			continue
+		}
+		if normalizeOrigin(c) == normOrigin {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *gateway) csrfProtectionMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isUnsafeMethod(r.Method) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		// Skip requests that are not cookie-authenticated (e.g., Bearer-token API clients
+		// or unauthenticated requests carrying no session cookie).
+		if hasBearerAuth(r) || !hasSessionCookie(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		if origin != "" {
+			if g.isAllowedCORSOrigin(origin) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			effectiveOrigin, _ := detectOriginAndHost(r, g.isTrustedProxyRequest(r))
+			if effectiveOrigin != "" && normalizeOrigin(origin) == normalizeOrigin(effectiveOrigin) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			writeError(w, model.ErrForbidden("Cross-origin request blocked"))
+			return
+		}
+
+		if secFetchSite := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); strings.EqualFold(secFetchSite, "cross-site") {
+			writeError(w, model.ErrForbidden("Cross-origin request blocked"))
+			return
+		}
+
 		next.ServeHTTP(w, r)
 	})
 }

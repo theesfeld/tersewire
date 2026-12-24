@@ -129,6 +129,11 @@ func (s *Service) RebuildGlobalTimeline(ctx context.Context) (int64, error) {
 			pipe.ZAdd(ctx, globalTimelineKey, members...)
 		}
 		pipe.Set(ctx, globalTimelineWarm, "1", timelineWarmTTL)
+		if int64(len(members)) >= GlobalTimelineLimit {
+			pipe.Set(ctx, globalTimelineCapped, "1", timelineWarmTTL)
+		} else {
+			pipe.Del(ctx, globalTimelineCapped)
+		}
 		if _, err := pipe.Exec(ctx); err != nil {
 			return 0, fmt.Errorf("write rebuilt global timeline to redis: %w", err)
 		}
@@ -239,19 +244,23 @@ func (s *Service) readFollowingFromRedis(
 ) (*model.CursorPage[model.Post], bool, error) {
 	homeKey := homeTimelineKey(viewerID)
 	homeWarmKey := homeTimelineWarmKey(viewerID)
+	homeCappedKey := homeTimelineCappedKey(viewerID)
 
-	// Check warm state, ZSET cardinalities, and oldest member IDs in one Redis round-trip.
+	// Check warm state, ZSET cardinalities, capped markers, and oldest member IDs in one Redis round-trip.
 	pipe := s.rdb.Pipeline()
 	homeWarmCmd := pipe.Exists(ctx, homeWarmKey)
 	homeCardCmd := pipe.ZCard(ctx, homeKey)
+	homeCappedCmd := pipe.Exists(ctx, homeCappedKey)
 	homeOldestCmd := pipe.ZRange(ctx, homeKey, 0, 0)
 	celebWarmCmds := make([]*redis.IntCmd, len(celebrityIDs))
 	celebCardCmds := make([]*redis.IntCmd, len(celebrityIDs))
+	celebCappedCmds := make([]*redis.IntCmd, len(celebrityIDs))
 	celebOldestCmds := make([]*redis.StringSliceCmd, len(celebrityIDs))
 	for i, cid := range celebrityIDs {
 		ckey := userTimelineKey(cid)
 		celebWarmCmds[i] = pipe.Exists(ctx, userTimelineWarmKey(cid))
 		celebCardCmds[i] = pipe.ZCard(ctx, ckey)
+		celebCappedCmds[i] = pipe.Exists(ctx, userTimelineCappedKey(cid))
 		celebOldestCmds[i] = pipe.ZRange(ctx, ckey, 0, 0)
 	}
 	if _, err := pipe.Exec(ctx); err != nil {
@@ -261,13 +270,15 @@ func (s *Service) readFollowingFromRedis(
 
 	homeCard := homeCardCmd.Val()
 	homeOldest := parseOldestZSetID(homeOldestCmd.Val())
+	homeCapped := homeCard >= HomeTimelineLimit || homeCappedCmd.Val() > 0
 	if homeWarmCmd.Val() == 0 {
-		warmedCount, err := s.warmHomeTimeline(ctx, viewerID, regularAuthorIDs)
+		warmedCount, warmedCapped, err := s.warmHomeTimeline(ctx, viewerID, regularAuthorIDs)
 		if err == nil {
 			if warmedCount > homeCard {
 				homeCard = warmedCount
 			}
-			if homeCard >= HomeTimelineLimit {
+			homeCapped = warmedCapped || homeCard >= HomeTimelineLimit
+			if homeCapped {
 				if members, rerr := s.rdb.ZRange(ctx, homeKey, 0, 0).Result(); rerr == nil {
 					homeOldest = parseOldestZSetID(members)
 				}
@@ -277,16 +288,19 @@ func (s *Service) readFollowingFromRedis(
 
 	celebCards := make([]int64, len(celebrityIDs))
 	celebOldests := make([]int64, len(celebrityIDs))
+	celebCapped := make([]bool, len(celebrityIDs))
 	for i, cid := range celebrityIDs {
 		celebCards[i] = celebCardCmds[i].Val()
 		celebOldests[i] = parseOldestZSetID(celebOldestCmds[i].Val())
+		celebCapped[i] = celebCards[i] >= UserTimelineLimit || celebCappedCmds[i].Val() > 0
 		if celebWarmCmds[i].Val() == 0 {
-			warmedCount, err := s.warmUserTimeline(ctx, cid)
+			warmedCount, warmedCapped, err := s.warmUserTimeline(ctx, cid)
 			if err == nil {
 				if warmedCount > celebCards[i] {
 					celebCards[i] = warmedCount
 				}
-				if celebCards[i] >= UserTimelineLimit {
+				celebCapped[i] = warmedCapped || celebCards[i] >= UserTimelineLimit
+				if celebCapped[i] {
 					if members, rerr := s.rdb.ZRange(ctx, userTimelineKey(cid), 0, 0).Result(); rerr == nil {
 						celebOldests[i] = parseOldestZSetID(members)
 					}
@@ -295,19 +309,32 @@ func (s *Service) readFollowingFromRedis(
 		}
 	}
 
-	// Compute capBoundary = max(oldestID of every ZSET whose card >= its limit).
-	// Any ID <= capBoundary may be missing older posts evicted from a capped ZSET,
-	// so Redis may only emit IDs strictly > capBoundary before delegating to PostgreSQL.
+	viewerPtr := model.Int64Ptr(viewerID)
+
+	// If any ZSET is marked capped but became empty (e.g. via ZRem), delegate directly to PostgreSQL
+	// so evicted older posts cannot be skipped ahead of uncapped ZSETs.
+	if homeCapped && homeOldest == 0 && s.db != nil {
+		return s.completeFollowingFromPostgres(ctx, nil, allAuthorIDs, viewerPtr, cursor, limit)
+	}
+	for i := range celebrityIDs {
+		if celebCapped[i] && celebOldests[i] == 0 && s.db != nil {
+			return s.completeFollowingFromPostgres(ctx, nil, allAuthorIDs, viewerPtr, cursor, limit)
+		}
+	}
+
+	// Compute capBoundary = max(oldestID of every ZSET whose card >= limit or :capped marker is set).
+	// Any ID <= capBoundary may be missing older posts evicted from a capped ZSET (even after ZRem
+	// drops card below limit), so Redis may only emit IDs strictly > capBoundary before delegating to PG.
 	var capBoundary int64
 	anyAtCap := false
-	if homeCard >= HomeTimelineLimit {
+	if homeCapped {
 		anyAtCap = true
 		if homeOldest > capBoundary {
 			capBoundary = homeOldest
 		}
 	}
-	for i, c := range celebCards {
-		if c >= UserTimelineLimit {
+	for i := range celebrityIDs {
+		if celebCapped[i] {
 			anyAtCap = true
 			if celebOldests[i] > capBoundary {
 				capBoundary = celebOldests[i]
@@ -315,7 +342,6 @@ func (s *Service) readFollowingFromRedis(
 		}
 	}
 
-	viewerPtr := model.Int64Ptr(viewerID)
 	collected := make([]model.Post, 0, limit+1)
 	scanCursor := cursor
 	fetchPerSource := max((limit+1)*2, 40)
@@ -350,8 +376,8 @@ func (s *Service) readFollowingFromRedis(
 
 		merged := kWayMergeDesc(lists, fetchPerSource)
 		if len(merged) == 0 {
-			if anyAtCap && s.db != nil {
-				// Scrolled past the cached 800-item Redis window; seamlessly complete from PG.
+			if s.db != nil {
+				// Redis ran dry; seamlessly check PostgreSQL for older posts.
 				return s.completeFollowingFromPostgres(ctx, collected, allAuthorIDs, viewerPtr, scanCursor, limit)
 			}
 			break
@@ -399,8 +425,8 @@ func (s *Service) readFollowingFromRedis(
 			break
 		}
 		if len(merged) < fetchPerSource {
-			// Reached the end of all Redis ZSETs.
-			if len(collected) < limit+1 && anyAtCap && s.db != nil {
+			// Reached the end of all Redis ZSETs; always try PG completion if we need more items.
+			if len(collected) < limit+1 && s.db != nil {
 				return s.completeFollowingFromPostgres(ctx, collected, allAuthorIDs, viewerPtr, scanCursor, limit)
 			}
 			break
@@ -550,22 +576,14 @@ func (s *Service) GetLatestTimeline(ctx context.Context, viewerID *int64, cursor
 }
 
 func (s *Service) readLatestFromRedis(ctx context.Context, viewerID *int64, cursor int64, limit int) (*model.CursorPage[model.Post], bool, error) {
-	pipe := s.rdb.Pipeline()
-	warmCmd := pipe.Exists(ctx, globalTimelineWarm)
-	cardCmd := pipe.ZCard(ctx, globalTimelineKey)
-	if _, err := pipe.Exec(ctx); err != nil {
+	warm, err := s.rdb.Exists(ctx, globalTimelineWarm).Result()
+	if err != nil {
 		return nil, false, nil
 	}
-
-	card := cardCmd.Val()
-	if warmCmd.Val() == 0 {
-		warmed, err := s.warmGlobalTimeline(ctx)
-		if err == nil && warmed > card {
-			card = warmed
-		}
+	if warm == 0 {
+		_, _, _ = s.warmGlobalTimeline(ctx)
 	}
 
-	atCap := card >= GlobalTimelineLimit
 	collected := make([]model.Post, 0, limit+1)
 	scanCursor := cursor
 	fetchBatch := max((limit+1)*2, 40)
@@ -576,7 +594,7 @@ func (s *Service) readLatestFromRedis(ctx context.Context, viewerID *int64, curs
 			return nil, false, nil
 		}
 		if len(ids) == 0 {
-			if atCap && s.db != nil {
+			if s.db != nil {
 				return s.completeLatestFromPostgres(ctx, collected, viewerID, scanCursor, limit)
 			}
 			break
@@ -598,7 +616,7 @@ func (s *Service) readLatestFromRedis(ctx context.Context, viewerID *int64, curs
 
 		scanCursor = ids[len(ids)-1]
 		if len(ids) < fetchBatch {
-			if len(collected) < limit+1 && atCap && s.db != nil {
+			if len(collected) < limit+1 && s.db != nil {
 				return s.completeLatestFromPostgres(ctx, collected, viewerID, scanCursor, limit)
 			}
 			break
@@ -972,9 +990,9 @@ func (s *Service) identifyCelebrities(ctx context.Context, userIDs []int64) (map
 	return celebs, rows.Err()
 }
 
-func (s *Service) warmHomeTimeline(ctx context.Context, viewerID int64, regularAuthorIDs []int64) (int64, error) {
+func (s *Service) warmHomeTimeline(ctx context.Context, viewerID int64, regularAuthorIDs []int64) (int64, bool, error) {
 	if s.db == nil || s.rdb == nil {
-		return 0, nil
+		return 0, false, nil
 	}
 
 	var ids []int64
@@ -989,42 +1007,50 @@ func (s *Service) warmHomeTimeline(ctx context.Context, viewerID int64, regularA
 			LIMIT $2
 		`, regularAuthorIDs, HomeTimelineLimit)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		for rows.Next() {
 			var id int64
 			if err := rows.Scan(&id); err != nil {
 				rows.Close()
-				return 0, err
+				return 0, false, err
 			}
 			ids = append(ids, id)
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
-			return 0, err
+			return 0, false, err
 		}
 	}
 
 	homeKey := homeTimelineKey(viewerID)
+	cappedKey := homeTimelineCappedKey(viewerID)
 	pipe := s.rdb.Pipeline()
+	var trimCmd *redis.IntCmd
 	if len(ids) > 0 {
 		members := make([]redis.Z, len(ids))
 		for i, id := range ids {
 			members[i] = redis.Z{Score: float64(id), Member: strconv.FormatInt(id, 10)}
 		}
 		pipe.ZAdd(ctx, homeKey, members...)
-		pipe.ZRemRangeByRank(ctx, homeKey, 0, -(HomeTimelineLimit + 1))
+		trimCmd = pipe.ZRemRangeByRank(ctx, homeKey, 0, -(HomeTimelineLimit + 1))
 	}
 	pipe.Set(ctx, homeTimelineWarmKey(viewerID), "1", timelineWarmTTL)
 	if _, err := pipe.Exec(ctx); err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	return int64(len(ids)), nil
+	capped := int64(len(ids)) >= HomeTimelineLimit || (trimCmd != nil && trimCmd.Val() > 0)
+	if capped {
+		_ = s.rdb.Set(ctx, cappedKey, "1", timelineWarmTTL).Err()
+	} else {
+		_ = s.rdb.Del(ctx, cappedKey).Err()
+	}
+	return int64(len(ids)), capped, nil
 }
 
-func (s *Service) warmUserTimeline(ctx context.Context, userID int64) (int64, error) {
+func (s *Service) warmUserTimeline(ctx context.Context, userID int64) (int64, bool, error) {
 	if s.db == nil || s.rdb == nil {
-		return 0, nil
+		return 0, false, nil
 	}
 
 	rows, err := s.db.Query(ctx, `
@@ -1037,42 +1063,50 @@ func (s *Service) warmUserTimeline(ctx context.Context, userID int64) (int64, er
 		LIMIT $2
 	`, userID, UserTimelineLimit)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	var ids []int64
 	for rows.Next() {
 		var id int64
 		if err := rows.Scan(&id); err != nil {
 			rows.Close()
-			return 0, err
+			return 0, false, err
 		}
 		ids = append(ids, id)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 
 	userKey := userTimelineKey(userID)
+	cappedKey := userTimelineCappedKey(userID)
 	pipe := s.rdb.Pipeline()
+	var trimCmd *redis.IntCmd
 	if len(ids) > 0 {
 		members := make([]redis.Z, len(ids))
 		for i, id := range ids {
 			members[i] = redis.Z{Score: float64(id), Member: strconv.FormatInt(id, 10)}
 		}
 		pipe.ZAdd(ctx, userKey, members...)
-		pipe.ZRemRangeByRank(ctx, userKey, 0, -(UserTimelineLimit + 1))
+		trimCmd = pipe.ZRemRangeByRank(ctx, userKey, 0, -(UserTimelineLimit + 1))
 	}
 	pipe.Set(ctx, userTimelineWarmKey(userID), "1", timelineWarmTTL)
 	if _, err := pipe.Exec(ctx); err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	return int64(len(ids)), nil
+	capped := int64(len(ids)) >= UserTimelineLimit || (trimCmd != nil && trimCmd.Val() > 0)
+	if capped {
+		_ = s.rdb.Set(ctx, cappedKey, "1", timelineWarmTTL).Err()
+	} else {
+		_ = s.rdb.Del(ctx, cappedKey).Err()
+	}
+	return int64(len(ids)), capped, nil
 }
 
-func (s *Service) warmGlobalTimeline(ctx context.Context) (int64, error) {
+func (s *Service) warmGlobalTimeline(ctx context.Context) (int64, bool, error) {
 	if s.db == nil || s.rdb == nil {
-		return 0, nil
+		return 0, false, nil
 	}
 
 	rows, err := s.db.Query(ctx, `
@@ -1087,36 +1121,43 @@ func (s *Service) warmGlobalTimeline(ctx context.Context) (int64, error) {
 		LIMIT $1
 	`, GlobalTimelineLimit)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	var ids []int64
 	for rows.Next() {
 		var id int64
 		if err := rows.Scan(&id); err != nil {
 			rows.Close()
-			return 0, err
+			return 0, false, err
 		}
 		ids = append(ids, id)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 
 	pipe := s.rdb.Pipeline()
+	var trimCmd *redis.IntCmd
 	if len(ids) > 0 {
 		members := make([]redis.Z, len(ids))
 		for i, id := range ids {
 			members[i] = redis.Z{Score: float64(id), Member: strconv.FormatInt(id, 10)}
 		}
 		pipe.ZAdd(ctx, globalTimelineKey, members...)
-		pipe.ZRemRangeByRank(ctx, globalTimelineKey, 0, -(GlobalTimelineLimit + 1))
+		trimCmd = pipe.ZRemRangeByRank(ctx, globalTimelineKey, 0, -(GlobalTimelineLimit + 1))
 	}
 	pipe.Set(ctx, globalTimelineWarm, "1", timelineWarmTTL)
 	if _, err := pipe.Exec(ctx); err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	return int64(len(ids)), nil
+	capped := int64(len(ids)) >= GlobalTimelineLimit || (trimCmd != nil && trimCmd.Val() > 0)
+	if capped {
+		_ = s.rdb.Set(ctx, globalTimelineCapped, "1", timelineWarmTTL).Err()
+	} else {
+		_ = s.rdb.Del(ctx, globalTimelineCapped).Err()
+	}
+	return int64(len(ids)), capped, nil
 }
 
 func (s *Service) isBlockedEitherWay(ctx context.Context, userA, userB int64) (bool, error) {
