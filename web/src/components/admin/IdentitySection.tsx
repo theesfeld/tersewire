@@ -86,6 +86,9 @@ export function IdentitySection({ settings, onSaved }: IdentitySectionProps) {
       return;
     }
 
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (!expectedUserId) return;
+
     setSaving(true);
     setError(null);
     try {
@@ -102,12 +105,16 @@ export function IdentitySection({ settings, onSaved }: IdentitySectionProps) {
           rules_markdown: rulesMarkdown,
         },
       });
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       onSaved(res);
       addToast('Identity & welcome settings saved');
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setError(isAPIError(err) ? err.message : 'Could not save identity settings.');
     } finally {
-      setSaving(false);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setSaving(false);
+      }
     }
   }
 

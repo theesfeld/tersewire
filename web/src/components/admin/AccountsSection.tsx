@@ -31,6 +31,12 @@ export function AccountsSection({ onAccountMutated }: AccountsSectionProps) {
   const [confirmDeleteHandle, setConfirmDeleteHandle] = useState<string | null>(null);
 
   useEffect(() => {
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (!expectedUserId) {
+      setUsers([]);
+      setLoading(false);
+      return;
+    }
     const controller = new AbortController();
     setLoading(true);
     setError(null);
@@ -39,17 +45,26 @@ export function AccountsSection({ onAccountMutated }: AccountsSectionProps) {
       api
         .listAdminUsers(query.trim() || undefined, 50, controller.signal)
         .then((res) => {
-          if (!controller.signal.aborted) {
+          if (
+            !controller.signal.aborted &&
+            (useAppStore.getState().currentUser?.id ?? null) === expectedUserId
+          ) {
             setUsers(Array.isArray(res.users) ? res.users : []);
           }
         })
         .catch((err) => {
-          if (!controller.signal.aborted) {
+          if (
+            !controller.signal.aborted &&
+            (useAppStore.getState().currentUser?.id ?? null) === expectedUserId
+          ) {
             setError(isAPIError(err) ? err.message : 'Could not load accounts.');
           }
         })
         .finally(() => {
-          if (!controller.signal.aborted) {
+          if (
+            !controller.signal.aborted &&
+            (useAppStore.getState().currentUser?.id ?? null) === expectedUserId
+          ) {
             setLoading(false);
           }
         });
@@ -62,42 +77,53 @@ export function AccountsSection({ onAccountMutated }: AccountsSectionProps) {
   }, [query]);
 
   async function handleRoleChange(user: User, nextRole: UserRole) {
-    if (mutatingHandle) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (mutatingHandle || !expectedUserId) return;
     setMutatingHandle(user.handle);
     setError(null);
     try {
       const { user: updated } = await api.setUserRole(user.handle, nextRole);
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setUsers((prev) => prev.map((u) => (u.id === user.id ? updated : u)));
       addToast(`Updated @${user.handle} role to ${nextRole}`);
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       const msg = isAPIError(err) ? err.message : `Could not change role for @${user.handle}.`;
       setError(msg);
       addToast(msg, 'error');
     } finally {
-      setMutatingHandle(null);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setMutatingHandle(null);
+      }
     }
   }
 
   async function handleForceLogout(user: User) {
-    if (mutatingHandle) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (mutatingHandle || !expectedUserId) return;
     setMutatingHandle(user.handle);
     setError(null);
     try {
       const res = await api.forceLogoutUser(user.handle);
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       addToast(
         `Revoked ${res.revoked_sessions} active session${res.revoked_sessions === 1 ? '' : 's'} for @${user.handle}`,
       );
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       const msg = isAPIError(err) ? err.message : `Could not force logout @${user.handle}.`;
       setError(msg);
       addToast(msg, 'error');
     } finally {
-      setMutatingHandle(null);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setMutatingHandle(null);
+      }
     }
   }
 
   async function handleToggleSuspend(user: User) {
-    if (mutatingHandle || user.role === 'superadmin') return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (mutatingHandle || user.role === 'superadmin' || !expectedUserId) return;
     const isSuspended = Boolean(user.suspended_at);
     setMutatingHandle(user.handle);
     setError(null);
@@ -105,35 +131,44 @@ export function AccountsSection({ onAccountMutated }: AccountsSectionProps) {
       const { user: updated } = isSuspended
         ? await api.restoreUser(user.handle)
         : await api.suspendUser(user.handle);
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setUsers((prev) => prev.map((u) => (u.id === user.id ? updated : u)));
       addToast(isSuspended ? `Restored @${user.handle}` : `Suspended @${user.handle}`);
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       const msg = isAPIError(err)
         ? err.message
         : `Could not ${isSuspended ? 'restore' : 'suspend'} @${user.handle}.`;
       setError(msg);
       addToast(msg, 'error');
     } finally {
-      setMutatingHandle(null);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setMutatingHandle(null);
+      }
     }
   }
 
   async function handleDeleteAccount(user: User) {
-    if (mutatingHandle) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (mutatingHandle || !expectedUserId) return;
     setMutatingHandle(user.handle);
     setError(null);
     try {
       await api.deleteAdminUser(user.handle);
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setUsers((prev) => prev.filter((u) => u.id !== user.id));
       setConfirmDeleteHandle(null);
       addToast(`Deleted account @${user.handle}`);
       onAccountMutated?.();
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       const msg = isAPIError(err) ? err.message : `Could not delete @${user.handle}.`;
       setError(msg);
       addToast(msg, 'error');
     } finally {
-      setMutatingHandle(null);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setMutatingHandle(null);
+      }
     }
   }
 

@@ -96,12 +96,14 @@ function ListsIndexView() {
 
   const myListsReqIdRef = useRef(0);
   const myListsAbortRef = useRef<AbortController | null>(null);
+  const discoverAbortRef = useRef<AbortController | null>(null);
 
   const pinnedIdSet = new Set(pinnedLists.map((l) => l.id));
 
   const loadMyLists = useCallback(async () => {
     myListsAbortRef.current?.abort();
-    if (!useAppStore.getState().currentUser) {
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (!expectedUserId) {
       myListsAbortRef.current = null;
       myListsReqIdRef.current += 1;
       setMyLists([]);
@@ -116,23 +118,42 @@ function ListsIndexView() {
     setMyListsError(null);
     try {
       const { lists } = await api.listLists(undefined, controller.signal);
-      if (controller.signal.aborted || reqId !== myListsReqIdRef.current) return;
+      if (
+        controller.signal.aborted ||
+        reqId !== myListsReqIdRef.current ||
+        (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+      ) {
+        return;
+      }
       setMyLists(Array.isArray(lists) ? lists : []);
       void fetchPinnedLists();
     } catch (err) {
-      if (controller.signal.aborted || reqId !== myListsReqIdRef.current) return;
+      if (
+        controller.signal.aborted ||
+        reqId !== myListsReqIdRef.current ||
+        (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+      ) {
+        return;
+      }
       setMyListsError(isAPIError(err) ? err.message : 'Could not load your lists.');
     } finally {
       if (myListsAbortRef.current === controller) {
         myListsAbortRef.current = null;
       }
-      if (!controller.signal.aborted && reqId === myListsReqIdRef.current) {
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId && !controller.signal.aborted && reqId === myListsReqIdRef.current) {
         setLoadingMyLists(false);
       }
     }
   }, [fetchPinnedLists]);
 
   const currentUserId = currentUser?.id ?? null;
+
+  useEffect(() => {
+    return () => {
+      discoverAbortRef.current?.abort();
+      discoverAbortRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (!authChecked) return;
@@ -176,17 +197,26 @@ function ListsIndexView() {
       setPeopleSuggestions([]);
       return;
     }
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
       api
         .searchPeople(clean, undefined, 5, controller.signal)
         .then((page) => {
-          if (!controller.signal.aborted) {
+          if (
+            !controller.signal.aborted &&
+            (useAppStore.getState().currentUser?.id ?? null) === expectedUserId
+          ) {
             setPeopleSuggestions(page.items ?? []);
           }
         })
         .catch(() => {
-          if (!controller.signal.aborted) setPeopleSuggestions([]);
+          if (
+            !controller.signal.aborted &&
+            (useAppStore.getState().currentUser?.id ?? null) === expectedUserId
+          ) {
+            setPeopleSuggestions([]);
+          }
         });
     }, 200);
     return () => {
@@ -198,27 +228,49 @@ function ListsIndexView() {
   async function handleDiscoverByHandle(rawHandle: string) {
     const clean = rawHandle.trim().replace(/^@+/, '');
     if (!clean) return;
+    discoverAbortRef.current?.abort();
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    const controller = new AbortController();
+    discoverAbortRef.current = controller;
     setDiscoverHandle(clean);
     setPeopleSuggestions([]);
     setDiscoverLoading(true);
     setDiscoverError(null);
     try {
-      const { lists } = await api.listLists(clean);
+      const { lists } = await api.listLists(clean, controller.signal);
+      if (
+        controller.signal.aborted ||
+        (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+      ) {
+        return;
+      }
       setDiscoveredOwner(clean);
       setDiscoveredLists(Array.isArray(lists) ? lists : []);
     } catch (err) {
+      if (
+        controller.signal.aborted ||
+        (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+      ) {
+        return;
+      }
       setDiscoveredOwner(clean);
       setDiscoveredLists([]);
       setDiscoverError(
         isAPIError(err) ? err.message : `Could not find public lists for @${clean}.`,
       );
     } finally {
-      setDiscoverLoading(false);
+      if (discoverAbortRef.current === controller) {
+        discoverAbortRef.current = null;
+      }
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId && !controller.signal.aborted) {
+        setDiscoverLoading(false);
+      }
     }
   }
 
   async function handleTogglePin(list: UserList) {
-    if (!currentUser) {
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (!expectedUserId) {
       openAuthModal('login');
       return;
     }
@@ -228,12 +280,15 @@ function ListsIndexView() {
     try {
       if (isPinned) {
         await api.unpinList(list.id);
+        if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
         addToast(`Unpinned "${list.name}"`);
       } else {
         await api.pinList(list.id);
+        if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
         addToast(`Pinned "${list.name}" to Home`);
       }
       await fetchPinnedLists();
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setMyLists((prev) =>
         prev.map((item) => (item.id === list.id ? { ...item, is_pinned: !isPinned } : item)),
       );
@@ -241,19 +296,23 @@ function ListsIndexView() {
         prev.map((item) => (item.id === list.id ? { ...item, is_pinned: !isPinned } : item)),
       );
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       addToast(
         isAPIError(err) ? err.message : 'Could not update pinned lists (max 5 pinned).',
         'error',
       );
     } finally {
-      setTogglingPinId(null);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setTogglingPinId(null);
+      }
     }
   }
 
   async function handleCreateList(event: FormEvent) {
     event.preventDefault();
     const trimmedName = newName.trim();
-    if (!trimmedName || creating) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (!trimmedName || creating || !expectedUserId) return;
     setCreating(true);
     try {
       const { list } = await api.createList({
@@ -261,6 +320,7 @@ function ListsIndexView() {
         description: newDescription.trim(),
         is_private: newIsPrivate,
       });
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setMyLists((prev) => [list, ...prev]);
       setCreateOpen(false);
       setNewName('');
@@ -269,9 +329,12 @@ function ListsIndexView() {
       addToast(`Created list "${list.name}"`);
       navigate(`/lists/${encodeURIComponent(list.id)}`);
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       addToast(isAPIError(err) ? err.message : 'Could not create list.', 'error');
     } finally {
-      setCreating(false);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setCreating(false);
+      }
     }
   }
 
@@ -811,6 +874,7 @@ function ListDetailView({ listId }: { listId: string }) {
 
   const loadListMeta = useCallback(async () => {
     metaAbortRef.current?.abort();
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
     const controller = new AbortController();
     metaAbortRef.current = controller;
     const reqId = ++metaReqIdRef.current;
@@ -821,7 +885,13 @@ function ListDetailView({ listId }: { listId: string }) {
     setMetaError(null);
     try {
       const res = await api.getList(listId, controller.signal);
-      if (controller.signal.aborted || reqId !== metaReqIdRef.current) return;
+      if (
+        controller.signal.aborted ||
+        reqId !== metaReqIdRef.current ||
+        (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+      ) {
+        return;
+      }
       setList(res.list);
       const listMembers = Array.isArray(res.members) ? res.members : [];
       setMembers(listMembers);
@@ -832,13 +902,19 @@ function ListDetailView({ listId }: { listId: string }) {
         upsertUsers([res.list.owner]);
       }
     } catch (err) {
-      if (controller.signal.aborted || reqId !== metaReqIdRef.current) return;
+      if (
+        controller.signal.aborted ||
+        reqId !== metaReqIdRef.current ||
+        (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+      ) {
+        return;
+      }
       setMetaError(isAPIError(err) ? err.message : 'Could not load list.');
     } finally {
       if (metaAbortRef.current === controller) {
         metaAbortRef.current = null;
       }
-      if (!controller.signal.aborted && reqId === metaReqIdRef.current) {
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId && !controller.signal.aborted && reqId === metaReqIdRef.current) {
         setLoadingMeta(false);
       }
     }
@@ -847,6 +923,7 @@ function ListDetailView({ listId }: { listId: string }) {
   const loadTimeline = useCallback(
     async (mode: 'initial' | 'more', cursor?: string) => {
       timelineAbortRef.current?.abort();
+      const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
       const controller = new AbortController();
       timelineAbortRef.current = controller;
       const reqId = ++timelineReqIdRef.current;
@@ -863,7 +940,13 @@ function ListDetailView({ listId }: { listId: string }) {
       }
       try {
         const page = await api.getListTimeline(listId, cursor, 20, controller.signal);
-        if (controller.signal.aborted || reqId !== timelineReqIdRef.current) return;
+        if (
+          controller.signal.aborted ||
+          reqId !== timelineReqIdRef.current ||
+          (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+        ) {
+          return;
+        }
         const items = page.items ?? [];
         upsertPosts(items);
         const ids = items.map((p) => p.id);
@@ -876,13 +959,19 @@ function ListDetailView({ listId }: { listId: string }) {
         setHasMore(Boolean(page.has_more && page.next_cursor));
         setPostsError(null);
       } catch (err) {
-        if (controller.signal.aborted || reqId !== timelineReqIdRef.current) return;
+        if (
+          controller.signal.aborted ||
+          reqId !== timelineReqIdRef.current ||
+          (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+        ) {
+          return;
+        }
         setPostsError(isAPIError(err) ? err.message : 'Could not load list timeline.');
       } finally {
         if (timelineAbortRef.current === controller) {
           timelineAbortRef.current = null;
         }
-        if (!controller.signal.aborted && reqId === timelineReqIdRef.current) {
+        if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId && !controller.signal.aborted && reqId === timelineReqIdRef.current) {
           setLoadingPosts(false);
           setLoadingMore(false);
         }
@@ -965,18 +1054,27 @@ function ListDetailView({ listId }: { listId: string }) {
       setMemberSuggestions([]);
       return;
     }
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
       api
         .searchPeople(clean, undefined, 5, controller.signal)
         .then((page) => {
-          if (!controller.signal.aborted) {
+          if (
+            !controller.signal.aborted &&
+            (useAppStore.getState().currentUser?.id ?? null) === expectedUserId
+          ) {
             const existingIds = new Set(members.map((m) => m.id));
             setMemberSuggestions((page.items ?? []).filter((u) => !existingIds.has(u.id)));
           }
         })
         .catch(() => {
-          if (!controller.signal.aborted) setMemberSuggestions([]);
+          if (
+            !controller.signal.aborted &&
+            (useAppStore.getState().currentUser?.id ?? null) === expectedUserId
+          ) {
+            setMemberSuggestions([]);
+          }
         });
     }, 180);
     return () => {
@@ -987,7 +1085,8 @@ function ListDetailView({ listId }: { listId: string }) {
 
   async function handleTogglePin() {
     if (!list) return;
-    if (!currentUser) {
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (!expectedUserId) {
       openAuthModal('login');
       return;
     }
@@ -996,20 +1095,26 @@ function ListDetailView({ listId }: { listId: string }) {
     try {
       if (isPinned) {
         await api.unpinList(list.id);
+        if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
         addToast(`Unpinned "${list.name}"`);
       } else {
         await api.pinList(list.id);
+        if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
         addToast(`Pinned "${list.name}" to Home`);
       }
       await fetchPinnedLists();
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setList((prev) => (prev ? { ...prev, is_pinned: !isPinned } : prev));
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       addToast(
         isAPIError(err) ? err.message : 'Could not update pin state (max 5 pinned lists).',
         'error',
       );
     } finally {
-      setTogglingPin(false);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setTogglingPin(false);
+      }
     }
   }
 
@@ -1023,7 +1128,8 @@ function ListDetailView({ listId }: { listId: string }) {
 
   async function handleSaveEdit(event: FormEvent) {
     event.preventDefault();
-    if (!list || savingEdit) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (!list || savingEdit || !expectedUserId) return;
     const trimmed = editName.trim();
     if (!trimmed) return;
     setSavingEdit(true);
@@ -1033,60 +1139,80 @@ function ListDetailView({ listId }: { listId: string }) {
         description: editDescription.trim(),
         is_private: editIsPrivate,
       });
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setList(updated);
       setEditOpen(false);
       void fetchPinnedLists();
       addToast('List updated');
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       addToast(isAPIError(err) ? err.message : 'Could not update list.', 'error');
     } finally {
-      setSavingEdit(false);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setSavingEdit(false);
+      }
     }
   }
 
   async function handleAddMember(rawHandle: string) {
-    if (!list) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (!list || !expectedUserId) return;
     const clean = rawHandle.trim().replace(/^@+/, '');
     if (!clean || mutatingMember) return;
     setMutatingMember(`add:${clean}`);
     try {
       await api.addListMember(list.id, clean);
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setMemberHandleInput('');
       setMemberSuggestions([]);
       addToast(`Added @${clean} to ${list.name}`);
       await loadListMeta();
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       void loadTimeline('initial');
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       addToast(isAPIError(err) ? err.message : `Could not add @${clean}.`, 'error');
     } finally {
-      setMutatingMember(null);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setMutatingMember(null);
+      }
     }
   }
 
   async function handleRemoveMember(handle: string) {
-    if (!list || mutatingMember) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (!list || mutatingMember || !expectedUserId) return;
     setMutatingMember(`rem:${handle}`);
     try {
       await api.removeListMember(list.id, handle);
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       addToast(`Removed @${handle} from ${list.name}`);
       await loadListMeta();
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       void loadTimeline('initial');
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       addToast(isAPIError(err) ? err.message : `Could not remove @${handle}.`, 'error');
     } finally {
-      setMutatingMember(null);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setMutatingMember(null);
+      }
     }
   }
 
   async function handleConfirmDelete() {
-    if (!list || deleting) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (!list || deleting || !expectedUserId) return;
     setDeleting(true);
     try {
       await api.deleteList(list.id);
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       await fetchPinnedLists();
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       addToast(`Deleted list "${list.name}"`);
       navigate('/lists', { replace: true });
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       addToast(isAPIError(err) ? err.message : 'Could not delete list.', 'error');
       setDeleting(false);
     }

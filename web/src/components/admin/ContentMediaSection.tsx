@@ -117,6 +117,9 @@ export function ContentMediaSection({ settings, onSaved }: ContentMediaSectionPr
       return;
     }
 
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (!expectedUserId) return;
+
     setSaving(true);
     setError(null);
     try {
@@ -139,12 +142,16 @@ export function ContentMediaSection({ settings, onSaved }: ContentMediaSectionPr
           blocked_post_domains: parseListInput(blockedDomainsText),
         },
       });
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       onSaved(res);
       addToast('Content & media policies saved');
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setError(isAPIError(err) ? err.message : 'Could not save content & media policies.');
     } finally {
-      setSaving(false);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setSaving(false);
+      }
     }
   }
 

@@ -115,7 +115,8 @@ function BookmarksPageContent() {
 
   const fetchFolders = useCallback(async () => {
     foldersAbortRef.current?.abort();
-    if (!useAppStore.getState().currentUser) {
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (!expectedUserId) {
       foldersAbortRef.current = null;
       setFolders([]);
       return;
@@ -124,9 +125,15 @@ function BookmarksPageContent() {
     foldersAbortRef.current = controller;
     try {
       const { folders: list } = await api.listBookmarkFolders(controller.signal);
-      if (controller.signal.aborted) return;
+      if (
+        controller.signal.aborted ||
+        (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+      ) {
+        return;
+      }
       setFolders(Array.isArray(list) ? list : []);
     } catch {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       // Non-critical; keep existing folder state
     } finally {
       if (foldersAbortRef.current === controller) {
@@ -143,7 +150,8 @@ function BookmarksPageContent() {
       cursor?: string,
     ) => {
       bookmarksAbortRef.current?.abort();
-      if (!useAppStore.getState().currentUser) {
+      const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+      if (!expectedUserId) {
         bookmarksAbortRef.current = null;
         reqIdRef.current += 1;
         setPostIds([]);
@@ -182,7 +190,13 @@ function BookmarksPageContent() {
           query || undefined,
           controller.signal,
         );
-        if (controller.signal.aborted || reqId !== reqIdRef.current) return;
+        if (
+          controller.signal.aborted ||
+          reqId !== reqIdRef.current ||
+          (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+        ) {
+          return;
+        }
 
         const items = page.items ?? [];
         upsertPosts(items);
@@ -197,13 +211,19 @@ function BookmarksPageContent() {
         setHasMore(Boolean(page.has_more && page.next_cursor));
         setError(null);
       } catch (err) {
-        if (controller.signal.aborted || reqId !== reqIdRef.current) return;
+        if (
+          controller.signal.aborted ||
+          reqId !== reqIdRef.current ||
+          (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+        ) {
+          return;
+        }
         setError(isAPIError(err) ? err.message : 'Could not load bookmarks.');
       } finally {
         if (bookmarksAbortRef.current === controller) {
           bookmarksAbortRef.current = null;
         }
-        if (!controller.signal.aborted && reqId === reqIdRef.current) {
+        if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId && !controller.signal.aborted && reqId === reqIdRef.current) {
           setLoading(false);
           setLoadingMore(false);
         }
@@ -299,46 +319,58 @@ function BookmarksPageContent() {
   async function handleCreateFolder(event: FormEvent) {
     event.preventDefault();
     const trimmed = newFolderName.trim();
-    if (!trimmed || savingFolder) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (!trimmed || savingFolder || !expectedUserId) return;
     setSavingFolder(true);
     try {
       const { folder } = await api.createBookmarkFolder(trimmed);
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setFolders((prev) => [...prev, folder]);
       setNewFolderName('');
       setCreatingFolder(false);
       setSelectedFolder(folder.id);
       addToast(`Created folder "${folder.name}"`);
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       addToast(isAPIError(err) ? err.message : 'Could not create folder', 'error');
     } finally {
-      setSavingFolder(false);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setSavingFolder(false);
+      }
     }
   }
 
   async function handleRenameFolder(event: FormEvent) {
     event.preventDefault();
-    if (!renamingFolderId || savingFolder) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (!renamingFolderId || savingFolder || !expectedUserId) return;
     const trimmed = renameFolderName.trim();
     if (!trimmed) return;
     setSavingFolder(true);
     try {
       const { folder } = await api.renameBookmarkFolder(renamingFolderId, trimmed);
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setFolders((prev) => prev.map((f) => (f.id === folder.id ? { ...f, name: folder.name } : f)));
       setRenamingFolderId(null);
       setRenameFolderName('');
       addToast(`Renamed folder to "${folder.name}"`);
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       addToast(isAPIError(err) ? err.message : 'Could not rename folder', 'error');
     } finally {
-      setSavingFolder(false);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setSavingFolder(false);
+      }
     }
   }
 
   async function handleDeleteFolder(folder: BookmarkFolder) {
-    if (savingFolder) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (savingFolder || !expectedUserId) return;
     setSavingFolder(true);
     try {
       await api.deleteBookmarkFolder(folder.id);
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setFolders((prev) => prev.filter((f) => f.id !== folder.id));
       const clearedFromDeletedFolder = visiblePosts
         .filter((p) => {
@@ -363,20 +395,25 @@ function BookmarksPageContent() {
       setRenamingFolderId(null);
       addToast(`Deleted folder "${folder.name}"`);
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       addToast(isAPIError(err) ? err.message : 'Could not delete folder', 'error');
     } finally {
-      setSavingFolder(false);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setSavingFolder(false);
+      }
     }
   }
 
   async function handleAssignFolder(post: Post, rawFolderId: string) {
     const target = post.repost_of ?? post;
     const targetId = target.id;
-    if (movingPostId) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (movingPostId || !expectedUserId) return;
     const targetFolderId = rawFolderId === '' ? null : rawFolderId;
     setMovingPostId(targetId);
     try {
       await api.assignBookmarkFolder(targetId, targetFolderId);
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       const targetName = targetFolderId
         ? (folders.find((f) => f.id === targetFolderId)?.name ?? 'folder')
         : 'Unfiled';
@@ -410,17 +447,22 @@ function BookmarksPageContent() {
       }
       void fetchFolders();
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       addToast(isAPIError(err) ? err.message : 'Could not move bookmark', 'error');
     } finally {
-      setMovingPostId(null);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setMovingPostId(null);
+      }
     }
   }
 
   async function handleConfirmClearAll() {
-    if (clearing) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (clearing || !expectedUserId) return;
     setClearing(true);
     try {
       await api.clearBookmarks();
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       const clearedPosts = visiblePosts.map((p) => {
         const target = p.repost_of ?? p;
         return {
@@ -439,9 +481,12 @@ function BookmarksPageContent() {
       void fetchFolders();
       addToast('Cleared all Bookmarks');
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       addToast(isAPIError(err) ? err.message : 'Could not clear bookmarks', 'error');
     } finally {
-      setClearing(false);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setClearing(false);
+      }
     }
   }
 

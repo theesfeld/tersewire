@@ -79,6 +79,12 @@ export function SmtpAuditSection({ settings, onSaved }: SmtpAuditSectionProps) {
 
   const loadAuditLogs = useCallback(
     async (action: string, mode: 'initial' | 'more', cursor?: string, signal?: AbortSignal) => {
+      const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+      if (!expectedUserId) {
+        setLoadingAudit(false);
+        setLoadingMoreAudit(false);
+        return;
+      }
       if (mode === 'initial') {
         setLoadingAudit(true);
         setAuditError(null);
@@ -88,7 +94,12 @@ export function SmtpAuditSection({ settings, onSaved }: SmtpAuditSectionProps) {
 
       try {
         const page = await api.listAuditLogs(action || undefined, cursor, 30, signal);
-        if (signal?.aborted) return;
+        if (
+          signal?.aborted ||
+          (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+        ) {
+          return;
+        }
         const items = page.items ?? [];
         if (mode === 'initial') {
           setAuditEntries(items);
@@ -101,11 +112,15 @@ export function SmtpAuditSection({ settings, onSaved }: SmtpAuditSectionProps) {
         setAuditCursor(page.next_cursor);
         setAuditHasMore(Boolean(page.has_more && page.next_cursor));
       } catch (err) {
-        if (!signal?.aborted) {
-          setAuditError(isAPIError(err) ? err.message : 'Could not load audit log.');
+        if (
+          signal?.aborted ||
+          (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+        ) {
+          return;
         }
+        setAuditError(isAPIError(err) ? err.message : 'Could not load audit log.');
       } finally {
-        if (!signal?.aborted) {
+        if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId && !signal?.aborted) {
           setLoadingAudit(false);
           setLoadingMoreAudit(false);
         }
@@ -122,7 +137,8 @@ export function SmtpAuditSection({ settings, onSaved }: SmtpAuditSectionProps) {
 
   async function handleSaveSmtp(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (savingSmtp) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (savingSmtp || !expectedUserId) return;
 
     const portNum = Number.parseInt(smtpPort, 10);
     if (Number.isNaN(portNum) || portNum < 1 || portNum > 65535) {
@@ -149,19 +165,24 @@ export function SmtpAuditSection({ settings, onSaved }: SmtpAuditSectionProps) {
           smtp_tls: smtpTls,
         },
       });
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       onSaved(res);
       setPasswordEdited(false);
       addToast('Self-hosted SMTP settings saved');
       void loadAuditLogs(actionFilter, 'initial');
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setSmtpError(isAPIError(err) ? err.message : 'Could not save SMTP settings.');
     } finally {
-      setSavingSmtp(false);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setSavingSmtp(false);
+      }
     }
   }
 
   async function handleTestSmtp() {
-    if (testingSmtp) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (testingSmtp || !expectedUserId) return;
     const portNum = Number.parseInt(smtpPort, 10);
     if (Number.isNaN(portNum) || portNum < 1 || portNum > 65535) {
       setSmtpError('Enter a valid SMTP port (1–65535) before testing.');
@@ -180,6 +201,7 @@ export function SmtpAuditSection({ settings, onSaved }: SmtpAuditSectionProps) {
           passwordEdited && smtpPassword !== MASKED_SENTINEL ? smtpPassword : undefined,
         tls: smtpTls,
       });
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setSmtpTestResult(res);
       if (res.ok) {
         addToast(`SMTP verified (${res.latency_ms}ms)`);
@@ -187,11 +209,14 @@ export function SmtpAuditSection({ settings, onSaved }: SmtpAuditSectionProps) {
         addToast(res.error || 'SMTP connection failed', 'error');
       }
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       const msg = isAPIError(err) ? err.message : 'Could not test SMTP connection.';
       setSmtpError(msg);
       addToast(msg, 'error');
     } finally {
-      setTestingSmtp(false);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setTestingSmtp(false);
+      }
     }
   }
 

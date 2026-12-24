@@ -47,6 +47,11 @@ const MAX_DETAILS_CHARS = 500;
  * Allows authenticated users to report a specific post or account to instance staff.
  */
 export function ReportModal() {
+  const currentUserId = useAppStore((s) => s.currentUser?.id ?? null);
+  return <ReportModalContent key={currentUserId ?? 'guest'} />;
+}
+
+function ReportModalContent() {
   const reportModal = useAppStore((s) => s.reportModal);
   const closeReportModal = useAppStore((s) => s.closeReportModal);
   const addToast = useAppStore((s) => s.addToast);
@@ -61,12 +66,14 @@ export function ReportModal() {
   const titleId = useId();
   const detailsId = useId();
 
-  // Reset fields whenever modal opens for a new target
+  // Reset fields whenever modal opens for a new target or closes
   useEffect(() => {
     if (open) {
       setReason('spam');
       setDetails('');
       setErrorMessage(null);
+      setSubmitting(false);
+    } else {
       setSubmitting(false);
     }
   }, [open, targetPost?.id, targetUser?.id]);
@@ -105,6 +112,8 @@ export function ReportModal() {
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (submitting) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id;
+    if (!expectedUserId) return;
 
     setSubmitting(true);
     setErrorMessage(null);
@@ -116,9 +125,11 @@ export function ReportModal() {
         reason,
         details: details.trim(),
       });
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       addToast('Report submitted for review');
       closeReportModal();
     } catch (err) {
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       if (isAPIError(err) && err.message) {
         setErrorMessage(err.message);
       } else if (err instanceof Error && err.message) {
@@ -127,7 +138,9 @@ export function ReportModal() {
         setErrorMessage('Could not submit report. Please try again.');
       }
     } finally {
-      setSubmitting(false);
+      if (useAppStore.getState().currentUser?.id === expectedUserId) {
+        setSubmitting(false);
+      }
     }
   }
 

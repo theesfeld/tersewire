@@ -123,12 +123,21 @@ function MessagesPageContent() {
   const conversationsRef = useRef<DMConversation[]>(conversations);
   const lastMarkedReadByConvRef = useRef<Map<string, string>>(new Map());
   const convsReqIdRef = useRef(0);
+  const convsAbortRef = useRef<AbortController | null>(null);
   const threadReqIdRef = useRef(0);
+  const threadControllersRef = useRef<Set<AbortController>>(new Set());
   const shouldScrollBottomRef = useRef(false);
   const preserveScrollRef = useRef<{ prevHeight: number; prevTop: number } | null>(null);
   const handledWithParamRef = useRef<string | null>(null);
 
   const currentUserId = currentUser?.id ?? null;
+
+  const abortThreadRequests = useCallback(() => {
+    for (const c of threadControllersRef.current) {
+      c.abort();
+    }
+    threadControllersRef.current.clear();
+  }, []);
 
   const selectConversation = useCallback((convId: string | null) => {
     activeConvIdRef.current = convId;
@@ -149,9 +158,12 @@ function MessagesPageContent() {
       activeConvIdRef.current = null;
       convsReqIdRef.current += 1;
       threadReqIdRef.current += 1;
+      convsAbortRef.current?.abort();
+      convsAbortRef.current = null;
+      abortThreadRequests();
       markedReadByConv.clear();
     };
-  }, []);
+  }, [abortThreadRequests]);
 
   // Keep global unread DM badge synced outside state updaters (avoids cross-component setState during render)
   useEffect(() => {
@@ -162,8 +174,11 @@ function MessagesPageContent() {
   const activeConversation = conversations.find((c) => c.id === activeConvId) ?? null;
 
   const markConversationRead = useCallback(async (convId: string, latestMsgId?: string) => {
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (!expectedUserId) return;
     try {
       await api.markDMRead(convId, latestMsgId ?? '');
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       const prevRead = lastMarkedReadByConvRef.current.get(convId);
       if (latestMsgId) {
         if (!prevRead || compareSnowflakeAsc(latestMsgId, prevRead) > 0) {
@@ -176,13 +191,17 @@ function MessagesPageContent() {
         prev.map((c) => (c.id === convId ? { ...c, unread_count: 0 } : c)),
       );
     } catch {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       // Non-critical read cursor error
     }
   }, []);
 
   const loadConversations = useCallback(
     async (silent = false) => {
-      if (!useAppStore.getState().currentUser || !dmsEnabled) {
+      convsAbortRef.current?.abort();
+      const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+      if (!expectedUserId || !dmsEnabled) {
+        convsAbortRef.current = null;
         convsReqIdRef.current += 1;
         setConversations([]);
         setHasLoadedConvs(false);
@@ -190,6 +209,8 @@ function MessagesPageContent() {
         return;
       }
 
+      const controller = new AbortController();
+      convsAbortRef.current = controller;
       const reqId = ++convsReqIdRef.current;
 
       if (!silent) {
@@ -198,8 +219,14 @@ function MessagesPageContent() {
       }
 
       try {
-        const res = await api.listDMConversations();
-        if (reqId !== convsReqIdRef.current) return;
+        const res = await api.listDMConversations(controller.signal);
+        if (
+          controller.signal.aborted ||
+          reqId !== convsReqIdRef.current ||
+          (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+        ) {
+          return;
+        }
 
         const convs = Array.isArray(res.conversations) ? res.conversations : [];
         const users: User[] = [];
@@ -257,14 +284,23 @@ function MessagesPageContent() {
         setConvsError(null);
         setLoadingConvs(false);
       } catch (err) {
-        if (reqId !== convsReqIdRef.current) return;
+        if (
+          controller.signal.aborted ||
+          reqId !== convsReqIdRef.current ||
+          (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+        ) {
+          return;
+        }
         if (!silent) {
           setConvsError(
             isAPIError(err) ? err.message : 'Could not load conversations.',
           );
         }
       } finally {
-        if (!silent && reqId === convsReqIdRef.current) {
+        if (convsAbortRef.current === controller) {
+          convsAbortRef.current = null;
+        }
+        if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId && !silent && !controller.signal.aborted && reqId === convsReqIdRef.current) {
           setLoadingConvs(false);
         }
       }
@@ -274,6 +310,14 @@ function MessagesPageContent() {
 
   const loadMessages = useCallback(
     async (convId: string, mode: 'initial' | 'older' | 'refresh', cursor?: string) => {
+      const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+      if (!expectedUserId || !dmsEnabled) return;
+
+      if (mode === 'initial') {
+        abortThreadRequests();
+      }
+      const controller = new AbortController();
+      threadControllersRef.current.add(controller);
       const reqId = mode === 'initial' ? ++threadReqIdRef.current : threadReqIdRef.current;
 
       if (mode === 'initial') {
@@ -296,9 +340,15 @@ function MessagesPageContent() {
       }
 
       try {
-        const page = await api.listDMMessages(convId, cursor, 50);
-        if (reqId !== threadReqIdRef.current) return;
-        if (activeConvIdRef.current !== convId) return;
+        const page = await api.listDMMessages(convId, cursor, 50, controller.signal);
+        if (
+          controller.signal.aborted ||
+          reqId !== threadReqIdRef.current ||
+          activeConvIdRef.current !== convId ||
+          (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+        ) {
+          return;
+        }
 
         const batch = Array.isArray(page.items) ? page.items : [];
         const chronological = [...batch].sort((a, b) => compareSnowflakeAsc(a.id, b.id));
@@ -349,8 +399,14 @@ function MessagesPageContent() {
           }
         }
       } catch (err) {
-        if (reqId !== threadReqIdRef.current) return;
-        if (activeConvIdRef.current !== convId) return;
+        if (
+          controller.signal.aborted ||
+          reqId !== threadReqIdRef.current ||
+          activeConvIdRef.current !== convId ||
+          (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+        ) {
+          return;
+        }
         const msg = isAPIError(err) ? err.message : 'Could not load messages.';
         if (mode === 'initial') {
           setThreadError(msg);
@@ -358,24 +414,33 @@ function MessagesPageContent() {
           addToast(msg, 'error');
         }
       } finally {
-        if (mode === 'initial' && reqId === threadReqIdRef.current) {
-          setLoadingMsgs(false);
-        } else if (
-          mode === 'older' &&
-          reqId === threadReqIdRef.current &&
-          activeConvIdRef.current === convId
+        threadControllersRef.current.delete(controller);
+        if (
+          !controller.signal.aborted &&
+          (useAppStore.getState().currentUser?.id ?? null) === expectedUserId
         ) {
-          setLoadingOlder(false);
+          if (mode === 'initial' && reqId === threadReqIdRef.current) {
+            setLoadingMsgs(false);
+          } else if (
+            mode === 'older' &&
+            reqId === threadReqIdRef.current &&
+            activeConvIdRef.current === convId
+          ) {
+            setLoadingOlder(false);
+          }
         }
       }
     },
-    [addToast, markConversationRead],
+    [abortThreadRequests, addToast, dmsEnabled, markConversationRead],
   );
 
   // Initial conversations load
   useEffect(() => {
     if (!authChecked) return;
     if (!currentUserId || !dmsEnabled) {
+      convsAbortRef.current?.abort();
+      convsAbortRef.current = null;
+      abortThreadRequests();
       convsReqIdRef.current += 1;
       threadReqIdRef.current += 1;
       activeConvIdRef.current = null;
@@ -392,7 +457,12 @@ function MessagesPageContent() {
       return;
     }
     void loadConversations(false);
-  }, [authChecked, currentUserId, dmsEnabled, loadConversations]);
+    return () => {
+      convsAbortRef.current?.abort();
+      convsAbortRef.current = null;
+      convsReqIdRef.current += 1;
+    };
+  }, [authChecked, currentUserId, dmsEnabled, loadConversations, abortThreadRequests]);
 
   // Handle `?with=<handle>` query parameter to open or start a conversation
   const withHandleParam = searchParams.get('with')?.trim() ?? '';
@@ -410,12 +480,17 @@ function MessagesPageContent() {
     if (handledWithParamRef.current === lowerHandle) return;
     handledWithParamRef.current = lowerHandle;
 
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (!expectedUserId) return;
+
     let cancelled = false;
     let settled = false;
     api
       .openDMWith(cleanHandle)
       .then(({ conversation }) => {
-        if (cancelled) return;
+        if (cancelled || (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) {
+          return;
+        }
         settled = true;
         if (!conversation) return;
         if (conversation.other_user) {
@@ -426,7 +501,9 @@ function MessagesPageContent() {
         setSearchParams({}, { replace: true });
       })
       .catch((err) => {
-        if (cancelled) return;
+        if (cancelled || (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) {
+          return;
+        }
         settled = true;
         const msg = isAPIError(err)
           ? err.message
@@ -455,6 +532,7 @@ function MessagesPageContent() {
   // Load active thread whenever activeConvId changes
   useEffect(() => {
     if (!activeConvId || !currentUserId || !dmsEnabled) {
+      abortThreadRequests();
       setMessages([]);
       setOlderCursor(undefined);
       setHasOlder(false);
@@ -462,7 +540,11 @@ function MessagesPageContent() {
       return;
     }
     void loadMessages(activeConvId, 'initial');
-  }, [activeConvId, currentUserId, dmsEnabled, loadMessages]);
+    return () => {
+      abortThreadRequests();
+      threadReqIdRef.current += 1;
+    };
+  }, [activeConvId, currentUserId, dmsEnabled, loadMessages, abortThreadRequests]);
 
   // Auto-scroll to bottom on initial load / new message, or preserve scroll position when loading older
   useLayoutEffect(() => {
@@ -488,6 +570,9 @@ function MessagesPageContent() {
     if (!currentUserId || !dmsEnabled) return;
 
     function handleIncomingDM(event: Event) {
+      const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+      if (!expectedUserId) return;
+
       const custom = event as CustomEvent<TimelineEvent | undefined>;
       const detail = custom.detail;
       const openConvId = activeConvIdRef.current;
@@ -498,6 +583,7 @@ function MessagesPageContent() {
         if (!detail?.author_id || !peerId || detail.author_id === peerId) {
           void (async () => {
             await loadMessages(openConvId, 'refresh');
+            if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
             await loadConversations(true);
           })();
           return;
@@ -527,6 +613,7 @@ function MessagesPageContent() {
       return;
     }
 
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
     const controller = new AbortController();
     setSearchingPeople(true);
 
@@ -534,14 +621,20 @@ function MessagesPageContent() {
       api
         .searchPeople(clean, undefined, 6, controller.signal)
         .then((page) => {
-          if (!controller.signal.aborted) {
+          if (
+            !controller.signal.aborted &&
+            (useAppStore.getState().currentUser?.id ?? null) === expectedUserId
+          ) {
             const filtered = (page.items ?? []).filter((u) => u.id !== currentUserId);
             setPeopleSuggestions(filtered);
             setSearchingPeople(false);
           }
         })
         .catch(() => {
-          if (!controller.signal.aborted) {
+          if (
+            !controller.signal.aborted &&
+            (useAppStore.getState().currentUser?.id ?? null) === expectedUserId
+          ) {
             setPeopleSuggestions([]);
             setSearchingPeople(false);
           }
@@ -569,12 +662,13 @@ function MessagesPageContent() {
 
   async function handleStartConversationWith(rawHandle: string) {
     const clean = rawHandle.trim().replace(/^@+/, '');
-    if (!clean || startingConv || !currentUserId) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (!clean || startingConv || !expectedUserId) return;
     setStartingConv(true);
     setNewMsgError(null);
     try {
       const { conversation } = await api.openDMWith(clean);
-      if (useAppStore.getState().currentUser?.id !== currentUserId) return;
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       if (conversation.other_user) {
         upsertUsers([conversation.other_user]);
       }
@@ -585,11 +679,11 @@ function MessagesPageContent() {
       setPeopleSuggestions([]);
       window.setTimeout(() => composerRef.current?.focus(), 60);
     } catch (err) {
-      if (useAppStore.getState().currentUser?.id !== currentUserId) return;
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       const msg = isAPIError(err) ? err.message : `Could not message @${clean}.`;
       setNewMsgError(msg);
     } finally {
-      if (useAppStore.getState().currentUser?.id === currentUserId) {
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
         setStartingConv(false);
       }
     }
@@ -603,7 +697,8 @@ function MessagesPageContent() {
   async function handleSendMessage(event?: FormEvent) {
     event?.preventDefault();
     const targetConvId = activeConvId;
-    if (!targetConvId || sending || !currentUserId) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (!targetConvId || sending || !expectedUserId) return;
     const trimmed = draftBody.trim();
     if (!trimmed) return;
     if (trimmed.length > MAX_DM_CHARS) {
@@ -615,7 +710,7 @@ function MessagesPageContent() {
     setSendError(null);
     try {
       const { message } = await api.sendDMMessage(targetConvId, trimmed);
-      if (useAppStore.getState().currentUser?.id !== currentUserId) return;
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       const prevRead = lastMarkedReadByConvRef.current.get(targetConvId);
       if (!prevRead || compareSnowflakeAsc(message.id, prevRead) > 0) {
         lastMarkedReadByConvRef.current.set(targetConvId, message.id);
@@ -640,7 +735,7 @@ function MessagesPageContent() {
         return upsertConversationAtTop(prev, updated);
       });
     } catch (err) {
-      if (useAppStore.getState().currentUser?.id !== currentUserId) return;
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       let msg = 'Could not send message.';
       if (isAPIError(err)) {
         if (err.code === 'DM_DISABLED') {
@@ -656,7 +751,7 @@ function MessagesPageContent() {
       }
       addToast(msg, 'error');
     } finally {
-      if (useAppStore.getState().currentUser?.id === currentUserId) {
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
         setSending(false);
       }
     }

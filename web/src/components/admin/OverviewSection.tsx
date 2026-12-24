@@ -44,42 +44,52 @@ export function OverviewSection({
   const openReports = overview?.open_reports_count ?? 0;
 
   async function handleRunMaintenance(action: MaintenanceAction) {
-    if (runningAction) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (runningAction || !expectedUserId) return;
     setRunningAction(action);
     setMaintenanceError(null);
     setMaintenanceNotice(null);
     try {
       const res = await api.runMaintenance(action);
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       const msg = res.message || `Completed ${action} (${res.affected} affected)`;
       setMaintenanceNotice(msg);
       addToast(msg);
       onRefresh();
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       const msg = isAPIError(err) ? err.message : `Maintenance action ${action} failed.`;
       setMaintenanceError(msg);
       addToast(msg, 'error');
     } finally {
-      setRunningAction(null);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setRunningAction(null);
+      }
     }
   }
 
   async function handleExportConfig() {
-    if (runningAction) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (runningAction || !expectedUserId) return;
     setRunningAction('export');
     setMaintenanceError(null);
     try {
       const payload = await api.exportAdminConfig();
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       const stamp = new Date().toISOString().slice(0, 10);
       triggerJsonDownload(payload, `tersewire-config-${stamp}.json`);
       const msg = 'Exported sanitized tersewire-config.json';
       setMaintenanceNotice(msg);
       addToast(msg);
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       const msg = isAPIError(err) ? err.message : 'Could not export instance configuration.';
       setMaintenanceError(msg);
       addToast(msg, 'error');
     } finally {
-      setRunningAction(null);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setRunningAction(null);
+      }
     }
   }
 

@@ -135,18 +135,22 @@ export function NetworkSection({ settings, config, onSaved }: NetworkSectionProp
   }, [snippetTab, effectiveDomain, effectivePublicUrl, basePath, maxUploadMB, trustProxy, autoTls]);
 
   async function handleCopySnippet() {
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
     const meta = SNIPPET_TABS.find((t) => t.id === snippetTab);
     try {
       await navigator.clipboard.writeText(snippetContent);
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       addToast(`Copied ${meta?.label ?? 'snippet'} config`);
     } catch {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       addToast('Clipboard unavailable in this browser', 'error');
     }
   }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (saving) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (saving || !expectedUserId) return;
 
     const trimmedUrl = publicUrl.trim();
     if (trimmedUrl !== '') {
@@ -176,12 +180,16 @@ export function NetworkSection({ settings, config, onSaved }: NetworkSectionProp
           force_https_cookies: forceHttpsCookies,
         },
       });
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       onSaved(res);
       addToast('Domain, network & TLS settings saved');
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setError(isAPIError(err) ? err.message : 'Could not save network settings.');
     } finally {
-      setSaving(false);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setSaving(false);
+      }
     }
   }
 

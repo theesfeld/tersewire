@@ -210,21 +210,34 @@ export function GeoIPFeaturesSection({
   }, [settings, syncFromSettings]);
 
   const loadGeoStatus = useCallback(async (signal?: AbortSignal) => {
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (!expectedUserId) {
+      setLoadingGeoStatus(false);
+      return;
+    }
     setLoadingGeoStatus(true);
     setGeoStatusError(null);
     try {
       const res = await api.getGeoIPStatus(signal);
-      if (!signal?.aborted) {
-        setGeoStatus(res);
+      if (
+        signal?.aborted ||
+        (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+      ) {
+        return;
       }
+      setGeoStatus(res);
     } catch (err) {
-      if (!signal?.aborted) {
-        setGeoStatusError(
-          isAPIError(err) ? err.message : 'Could not load offline GeoIP status.',
-        );
+      if (
+        signal?.aborted ||
+        (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+      ) {
+        return;
       }
+      setGeoStatusError(
+        isAPIError(err) ? err.message : 'Could not load offline GeoIP status.',
+      );
     } finally {
-      if (!signal?.aborted) {
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId && !signal?.aborted) {
         setLoadingGeoStatus(false);
       }
     }
@@ -317,20 +330,25 @@ export function GeoIPFeaturesSection({
     const file = event.target.files?.[0];
     // Reset input value so selecting the same filename again still fires onChange
     event.target.value = '';
-    if (!file || uploadingMMDB) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (!file || uploadingMMDB || !expectedUserId) return;
 
     setUploadingMMDB(true);
     setUploadError(null);
     try {
       const updated = await api.uploadGeoIPMMDB(file);
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setGeoStatus(updated);
       addToast('Offline GeoIP MMDB database uploaded and loaded');
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       const msg = isAPIError(err) ? err.message : 'Could not upload GeoIP MMDB database.';
       setUploadError(msg);
       addToast(msg, 'error');
     } finally {
-      setUploadingMMDB(false);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setUploadingMMDB(false);
+      }
     }
   }
 
@@ -340,18 +358,23 @@ export function GeoIPFeaturesSection({
       setTestIPError('Enter an IPv4 or IPv6 address to test.');
       return;
     }
-    if (testingIP) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (testingIP || !expectedUserId) return;
 
     setTestingIP(true);
     setTestIPError(null);
     setTestResult(null);
     try {
       const res = await api.testGeoIPIP(trimmed);
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setTestResult(res);
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setTestIPError(isAPIError(err) ? err.message : 'Could not test IP address.');
     } finally {
-      setTestingIP(false);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setTestingIP(false);
+      }
     }
   }
 
@@ -364,7 +387,8 @@ export function GeoIPFeaturesSection({
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (saving) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (saving || !expectedUserId) return;
 
     const editWin = Number.parseInt(postEditWindowMin, 10);
     if (Number.isNaN(editWin) || editWin < 1 || editWin > 60) {
@@ -393,13 +417,17 @@ export function GeoIPFeaturesSection({
           enable_dms: enableDMs,
         },
       });
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       onSaved(res);
       addToast('GeoIP & feature policies saved');
       void loadGeoStatus();
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setSaveError(isAPIError(err) ? err.message : 'Could not save GeoIP & feature settings.');
     } finally {
-      setSaving(false);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setSaving(false);
+      }
     }
   }
 

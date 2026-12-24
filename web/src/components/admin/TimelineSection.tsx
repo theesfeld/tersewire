@@ -85,6 +85,9 @@ export function TimelineSection({ settings, onSaved }: TimelineSectionProps) {
       return;
     }
 
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (!expectedUserId) return;
+
     setSaving(true);
     setError(null);
     try {
@@ -99,12 +102,16 @@ export function TimelineSection({ settings, onSaved }: TimelineSectionProps) {
           view_flush_interval_sec: flushSec,
         },
       });
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       onSaved(res);
       addToast('Timeline & fan-out settings saved');
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setError(isAPIError(err) ? err.message : 'Could not save timeline settings.');
     } finally {
-      setSaving(false);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setSaving(false);
+      }
     }
   }
 

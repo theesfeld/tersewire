@@ -92,19 +92,32 @@ export function RegistrationInvitesSection({
   }, [settings]);
 
   const loadInvites = useCallback(async (signal?: AbortSignal) => {
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (!expectedUserId) {
+      setLoadingInvites(false);
+      return;
+    }
     setLoadingInvites(true);
     setInvitesError(null);
     try {
       const res = await api.listInvites(signal);
-      if (!signal?.aborted) {
-        setInvites(Array.isArray(res.invites) ? res.invites : []);
+      if (
+        signal?.aborted ||
+        (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+      ) {
+        return;
       }
+      setInvites(Array.isArray(res.invites) ? res.invites : []);
     } catch (err) {
-      if (!signal?.aborted) {
-        setInvitesError(isAPIError(err) ? err.message : 'Could not load invite codes.');
+      if (
+        signal?.aborted ||
+        (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+      ) {
+        return;
       }
+      setInvitesError(isAPIError(err) ? err.message : 'Could not load invite codes.');
     } finally {
-      if (!signal?.aborted) {
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId && !signal?.aborted) {
         setLoadingInvites(false);
       }
     }
@@ -137,17 +150,21 @@ export function RegistrationInvitesSection({
   }, [config.public_url, config.base_path]);
 
   async function handleCopy(text: string, label: string) {
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
     try {
       await navigator.clipboard.writeText(text);
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       addToast(`Copied ${label}`);
     } catch {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       addToast('Clipboard unavailable in this browser', 'error');
     }
   }
 
   async function handleSavePolicies(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (saving) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (saving || !expectedUserId) return;
 
     const minHandle = Number.parseInt(minHandleLength, 10);
     const minPass = Number.parseInt(minPasswordLength, 10);
@@ -175,18 +192,23 @@ export function RegistrationInvitesSection({
           default_follow_handles: parseListInput(defaultFollowsText),
         },
       });
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       onSaved(res);
       addToast('Registration & onboarding policies saved');
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setPolicyError(isAPIError(err) ? err.message : 'Could not save registration settings.');
     } finally {
-      setSaving(false);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setSaving(false);
+      }
     }
   }
 
   async function handleCreateInvite(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (creatingInvite) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (creatingInvite || !expectedUserId) return;
 
     const maxUsesNum = Number.parseInt(inviteMaxUses, 10);
     const ttlHoursNum = Number.parseInt(inviteTtlHours, 10);
@@ -207,33 +229,42 @@ export function RegistrationInvitesSection({
         max_uses: maxUsesNum,
         ttl_hours: ttlHoursNum,
       });
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setInvites((prev) => [res.invite, ...prev]);
       setInviteNote('');
       setInviteMaxUses('1');
       setInviteTtlHours('0');
       addToast(`Created invite code ${res.invite.code}`);
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setInvitesError(isAPIError(err) ? err.message : 'Could not create invite code.');
     } finally {
-      setCreatingInvite(false);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setCreatingInvite(false);
+      }
     }
   }
 
   async function handleRevokeInvite(code: string) {
-    if (revokingCode) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (revokingCode || !expectedUserId) return;
     setRevokingCode(code);
     setInvitesError(null);
     try {
       await api.revokeInvite(code);
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       const nowIso = new Date().toISOString();
       setInvites((prev) =>
         prev.map((inv) => (inv.code === code ? { ...inv, revoked_at: nowIso } : inv)),
       );
       addToast(`Revoked invite ${code}`);
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setInvitesError(isAPIError(err) ? err.message : 'Could not revoke invite code.');
     } finally {
-      setRevokingCode(null);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setRevokingCode(null);
+      }
     }
   }
 

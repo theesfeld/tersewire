@@ -190,6 +190,7 @@ export function AppShell({ children }: AppShellProps) {
       return;
     }
 
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
     const controller = new AbortController();
     setSearchingPeople(true);
 
@@ -203,13 +204,19 @@ export function AppShell({ children }: AppShellProps) {
       api
         .searchPeople(cleanQuery, undefined, 5, controller.signal)
         .then((page) => {
-          if (!controller.signal.aborted) {
+          if (
+            !controller.signal.aborted &&
+            (useAppStore.getState().currentUser?.id ?? null) === expectedUserId
+          ) {
             setPeopleResults(page.items ?? []);
             setSearchingPeople(false);
           }
         })
         .catch(() => {
-          if (!controller.signal.aborted) {
+          if (
+            !controller.signal.aborted &&
+            (useAppStore.getState().currentUser?.id ?? null) === expectedUserId
+          ) {
             setPeopleResults([]);
             setSearchingPeople(false);
           }
@@ -220,7 +227,7 @@ export function AppShell({ children }: AppShellProps) {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [searchQuery, searchFocused, hideRightSearch, guestBrowsingBlocked]);
+  }, [searchQuery, searchFocused, hideRightSearch, guestBrowsingBlocked, currentUserId]);
 
   // Matching hashtags from store activeTags for right-rail typeahead
   const matchingTags = useMemo(() => {

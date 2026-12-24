@@ -79,7 +79,8 @@ function DraftsPageContent() {
 
   const loadDrafts = useCallback(async () => {
     abortRef.current?.abort();
-    if (!useAppStore.getState().currentUser) {
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (!expectedUserId) {
       abortRef.current = null;
       reqIdRef.current += 1;
       setDrafts([]);
@@ -95,19 +96,31 @@ function DraftsPageContent() {
     setError(null);
     try {
       const { drafts: list } = await api.listDrafts(controller.signal);
-      if (controller.signal.aborted || reqId !== reqIdRef.current) return;
+      if (
+        controller.signal.aborted ||
+        reqId !== reqIdRef.current ||
+        (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+      ) {
+        return;
+      }
       const unpublished = (Array.isArray(list) ? list : []).filter(
         (d) => !d.published_post_id,
       );
       setDrafts(unpublished);
     } catch (err) {
-      if (controller.signal.aborted || reqId !== reqIdRef.current) return;
+      if (
+        controller.signal.aborted ||
+        reqId !== reqIdRef.current ||
+        (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+      ) {
+        return;
+      }
       setError(isAPIError(err) ? err.message : 'Could not load drafts.');
     } finally {
       if (abortRef.current === controller) {
         abortRef.current = null;
       }
-      if (!controller.signal.aborted && reqId === reqIdRef.current) {
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId && !controller.signal.aborted && reqId === reqIdRef.current) {
         setLoading(false);
       }
     }
@@ -166,7 +179,8 @@ function DraftsPageContent() {
 
   async function handleCreateDraft(event: FormEvent) {
     event.preventDefault();
-    if (savingNew) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (savingNew || !expectedUserId) return;
     const trimmed = newBody.trim();
     if (!trimmed) {
       addToast('Draft body cannot be empty.', 'error');
@@ -193,6 +207,7 @@ function DraftsPageContent() {
         body: newBody,
         scheduled_at: scheduledISO,
       });
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setDrafts((prev) => [draft, ...prev]);
       setNewBody('');
       setNewScheduleLocal('');
@@ -200,15 +215,19 @@ function DraftsPageContent() {
       setActiveTab(draft.scheduled_at ? 'scheduled' : 'drafts');
       addToast(draft.scheduled_at ? 'Post scheduled' : 'Saved to Drafts');
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       addToast(isAPIError(err) ? err.message : 'Could not save draft.', 'error');
     } finally {
-      setSavingNew(false);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setSavingNew(false);
+      }
     }
   }
 
   async function handleSaveEdit(draft: PostDraft, event: FormEvent) {
     event.preventDefault();
-    if (savingEdit) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (savingEdit || !expectedUserId) return;
     const hasMedia = Array.isArray(draft.media_ids) && draft.media_ids.length > 0;
     if (editBody.trim().length === 0 && !hasMedia) {
       addToast('Draft cannot be empty.', 'error');
@@ -240,18 +259,23 @@ function DraftsPageContent() {
         poll_duration_min: draft.poll_duration_min ?? 0,
         scheduled_at: scheduledISO,
       });
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setDrafts((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
       cancelEditing();
       addToast(updated.scheduled_at ? 'Scheduled post updated' : 'Draft updated');
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       addToast(isAPIError(err) ? err.message : 'Could not update draft.', 'error');
     } finally {
-      setSavingEdit(false);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setSavingEdit(false);
+      }
     }
   }
 
   async function handlePublishNow(draft: PostDraft) {
-    if (busyId) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (busyId || !expectedUserId) return;
     setBusyId(draft.id);
     try {
       const hasPoll = Array.isArray(draft.poll_options) && draft.poll_options.length >= 2;
@@ -267,35 +291,45 @@ function DraftsPageContent() {
             }
           : undefined,
       });
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       // Clean up the draft row before upserting the post so no concurrent reload can re-insert it
       try {
         await api.deleteDraft(draft.id);
       } catch {
         // Post is already published even if draft cleanup fails transiently
       }
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       upsertPosts([post]);
       setDrafts((prev) => prev.filter((d) => d.id !== draft.id));
       if (editingId === draft.id) cancelEditing();
       addToast('Published post');
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       addToast(isAPIError(err) ? err.message : 'Could not publish draft.', 'error');
     } finally {
-      setBusyId(null);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setBusyId(null);
+      }
     }
   }
 
   async function handleDeleteDraft(draft: PostDraft) {
-    if (busyId) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (busyId || !expectedUserId) return;
     setBusyId(draft.id);
     try {
       await api.deleteDraft(draft.id);
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setDrafts((prev) => prev.filter((d) => d.id !== draft.id));
       if (editingId === draft.id) cancelEditing();
       addToast(draft.scheduled_at ? 'Scheduled post deleted' : 'Draft deleted');
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       addToast(isAPIError(err) ? err.message : 'Could not delete draft.', 'error');
     } finally {
-      setBusyId(null);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setBusyId(null);
+      }
     }
   }
 

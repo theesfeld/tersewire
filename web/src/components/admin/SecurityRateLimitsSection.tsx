@@ -110,6 +110,9 @@ export function SecurityRateLimitsSection({ settings, onSaved }: SecurityRateLim
       return;
     }
 
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (!expectedUserId) return;
+
     setSaving(true);
     setError(null);
     try {
@@ -127,12 +130,16 @@ export function SecurityRateLimitsSection({ settings, onSaved }: SecurityRateLim
           allowed_ips: parseListInput(allowedIpsText),
         },
       });
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       onSaved(res);
       addToast('Rate limits & security policies saved (hot-reloaded)');
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setError(isAPIError(err) ? err.message : 'Could not save security settings.');
     } finally {
-      setSaving(false);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setSaving(false);
+      }
     }
   }
 

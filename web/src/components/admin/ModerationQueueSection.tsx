@@ -34,6 +34,12 @@ export function ModerationQueueSection({ onReportResolved }: ModerationQueueSect
 
   const fetchReports = useCallback(
     async (filter: ReportFilter, mode: 'initial' | 'more', cursor?: string, signal?: AbortSignal) => {
+      const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+      if (!expectedUserId) {
+        setLoading(false);
+        setLoadingMore(false);
+        return;
+      }
       if (mode === 'initial') {
         setLoading(true);
         setError(null);
@@ -43,7 +49,12 @@ export function ModerationQueueSection({ onReportResolved }: ModerationQueueSect
 
       try {
         const page = await api.listAdminReports(filter, cursor, 30, signal);
-        if (signal?.aborted) return;
+        if (
+          signal?.aborted ||
+          (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+        ) {
+          return;
+        }
         const items = page.items ?? [];
         if (mode === 'initial') {
           setReports(items);
@@ -56,11 +67,15 @@ export function ModerationQueueSection({ onReportResolved }: ModerationQueueSect
         setNextCursor(page.next_cursor);
         setHasMore(Boolean(page.has_more && page.next_cursor));
       } catch (err) {
-        if (!signal?.aborted) {
-          setError(isAPIError(err) ? err.message : 'Could not load moderation queue.');
+        if (
+          signal?.aborted ||
+          (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+        ) {
+          return;
         }
+        setError(isAPIError(err) ? err.message : 'Could not load moderation queue.');
       } finally {
-        if (!signal?.aborted) {
+        if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId && !signal?.aborted) {
           setLoading(false);
           setLoadingMore(false);
         }
@@ -76,7 +91,8 @@ export function ModerationQueueSection({ onReportResolved }: ModerationQueueSect
   }, [statusFilter, fetchReports]);
 
   async function handleResolve(report: Report, action: ResolveReportAction) {
-    if (resolvingId) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    if (resolvingId || !expectedUserId) return;
     setResolvingId(report.id);
     setError(null);
     const note = (notesById[report.id] ?? '').trim();
@@ -86,6 +102,7 @@ export function ModerationQueueSection({ onReportResolved }: ModerationQueueSect
         action,
         resolution_note: note,
       });
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
 
       setReports((prev) => {
         if (statusFilter === 'open') {
@@ -106,11 +123,14 @@ export function ModerationQueueSection({ onReportResolved }: ModerationQueueSect
       addToast(actionLabel);
       onReportResolved?.();
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       const msg = isAPIError(err) ? err.message : 'Could not resolve report.';
       setError(msg);
       addToast(msg, 'error');
     } finally {
-      setResolvingId(null);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setResolvingId(null);
+      }
     }
   }
 
