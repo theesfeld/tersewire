@@ -143,7 +143,11 @@ export function Composer({
   const addToast = useAppStore((s) => s.addToast);
 
   const maxChars = config.max_post_chars > 0 ? config.max_post_chars : 256;
-  const maxMedia = config.max_media_per_post > 0 ? config.max_media_per_post : 4;
+  const maxMedia =
+    typeof config.max_media_per_post === 'number' && config.max_media_per_post >= 0
+      ? config.max_media_per_post
+      : 4;
+  const mediaEnabled = maxMedia > 0;
   const pollsEnabled = config.enable_polls !== false;
 
   const [body, setBody] = useState('');
@@ -287,6 +291,7 @@ export function Composer({
 
   const handleFilesSelected = useCallback(
     async (incomingFiles: File[]) => {
+      if (!mediaEnabled) return;
       if (!requireAuth()) return;
       if (incomingFiles.length === 0) return;
 
@@ -368,7 +373,7 @@ export function Composer({
         }),
       );
     },
-    [addToast, attachments.length, maxMedia, openAuthModal, requireAuth],
+    [addToast, attachments.length, maxMedia, mediaEnabled, openAuthModal, requireAuth],
   );
 
   function handleRemoveAttachment(localId: string) {
@@ -442,12 +447,13 @@ export function Composer({
   function handleFileInputChange(event: ChangeEvent<HTMLInputElement>) {
     const files = event.target.files ? Array.from(event.target.files) : [];
     event.target.value = '';
-    if (files.length > 0) {
+    if (mediaEnabled && files.length > 0) {
       void handleFilesSelected(files);
     }
   }
 
   function handlePaste(event: ClipboardEvent<HTMLTextAreaElement>) {
+    if (!mediaEnabled) return;
     const clipboardFiles: File[] = [];
     const items = event.clipboardData?.items;
     if (items) {
@@ -472,20 +478,20 @@ export function Composer({
   }
 
   function handleDragEnter(event: DragEvent<HTMLFormElement>) {
-    if (!event.dataTransfer?.types?.includes('Files')) return;
+    if (!mediaEnabled || !event.dataTransfer?.types?.includes('Files')) return;
     event.preventDefault();
     dragDepthRef.current += 1;
     setIsDragging(true);
   }
 
   function handleDragOver(event: DragEvent<HTMLFormElement>) {
-    if (!event.dataTransfer?.types?.includes('Files')) return;
+    if (!mediaEnabled || !event.dataTransfer?.types?.includes('Files')) return;
     event.preventDefault();
     event.dataTransfer.dropEffect = 'copy';
   }
 
   function handleDragLeave(event: DragEvent<HTMLFormElement>) {
-    if (!event.dataTransfer?.types?.includes('Files')) return;
+    if (!mediaEnabled || !event.dataTransfer?.types?.includes('Files')) return;
     event.preventDefault();
     dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
     if (dragDepthRef.current === 0) {
@@ -494,9 +500,15 @@ export function Composer({
   }
 
   function handleDrop(event: DragEvent<HTMLFormElement>) {
-    event.preventDefault();
     dragDepthRef.current = 0;
     setIsDragging(false);
+    if (!mediaEnabled) {
+      if (event.dataTransfer?.types?.includes('Files')) {
+        event.preventDefault();
+      }
+      return;
+    }
+    event.preventDefault();
     const files = event.dataTransfer?.files
       ? Array.from(event.dataTransfer.files)
       : [];
@@ -870,7 +882,7 @@ export function Composer({
         className={`relative ${
           isModal ? 'px-4 pb-3 pt-2' : 'px-4 py-3'
         } ${
-          isDragging
+          isDragging && mediaEnabled
             ? 'rounded-[12px] bg-[var(--accent-tint)] outline-2 outline-dashed outline-[var(--accent)] -outline-offset-2'
             : ''
         } ${className}`}
@@ -1185,33 +1197,37 @@ export function Composer({
             <div className="mt-3 flex items-center justify-between border-t border-[var(--border-primary)] pt-3">
               {/* Left Toolbar: Media + Poll + Emoji + Schedule + Save Draft */}
               <div className="relative -ml-2 flex items-center gap-1">
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept="image/jpeg,image/png,image/gif,image/webp"
-                  multiple
-                  onChange={handleFileInputChange}
-                  className="hidden"
-                />
+                {mediaEnabled && (
+                  <>
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept="image/jpeg,image/png,image/gif,image/webp"
+                      multiple
+                      onChange={handleFileInputChange}
+                      className="hidden"
+                    />
 
-                <button
-                  type="button"
-                  disabled={attachments.length >= maxMedia}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    if (!requireAuth()) return;
-                    fileInputRef.current?.click();
-                  }}
-                  aria-label="Add photos"
-                  title={
-                    attachments.length >= maxMedia
-                      ? `Maximum ${maxMedia} images attached`
-                      : 'Media'
-                  }
-                  className="flex h-[34px] w-[34px] items-center justify-center rounded-full text-[var(--accent)] transition-colors hover:bg-[var(--accent-tint)] disabled:cursor-not-allowed disabled:opacity-40"
-                >
-                  <ImageIcon size={20} />
-                </button>
+                    <button
+                      type="button"
+                      disabled={attachments.length >= maxMedia}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        if (!requireAuth()) return;
+                        fileInputRef.current?.click();
+                      }}
+                      aria-label="Add photos"
+                      title={
+                        attachments.length >= maxMedia
+                          ? `Maximum ${maxMedia} images attached`
+                          : 'Media'
+                      }
+                      className="flex h-[34px] w-[34px] items-center justify-center rounded-full text-[var(--accent)] transition-colors hover:bg-[var(--accent-tint)] disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      <ImageIcon size={20} />
+                    </button>
+                  </>
+                )}
 
                 {pollsEnabled && (
                   <button

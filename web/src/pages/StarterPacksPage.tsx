@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api, isAPIError } from '../api/client';
@@ -44,7 +44,7 @@ function parseMemberHandles(raw: string): string[] {
 export function StarterPacksPage() {
   const { slug } = useParams<{ slug?: string }>();
   if (slug) {
-    return <StarterPackDetailView slug={slug} />;
+    return <StarterPackDetailView key={slug} slug={slug} />;
   }
   return <StarterPacksIndexView />;
 }
@@ -516,11 +516,20 @@ function StarterPackDetailView({ slug }: { slug: string }) {
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
+  const packReqIdRef = useRef(0);
+  const packAbortRef = useRef<AbortController | null>(null);
+
   const loadPack = useCallback(async () => {
+    packAbortRef.current?.abort();
+    const controller = new AbortController();
+    packAbortRef.current = controller;
+    const reqId = ++packReqIdRef.current;
+
     setLoading(true);
     setError(null);
     try {
-      const { starter_pack } = await api.getStarterPack(slug);
+      const { starter_pack } = await api.getStarterPack(slug, controller.signal);
+      if (controller.signal.aborted || reqId !== packReqIdRef.current) return;
       setPack(starter_pack);
       if (starter_pack.owner) {
         upsertUsers([starter_pack.owner], false);
@@ -529,14 +538,25 @@ function StarterPackDetailView({ slug }: { slug: string }) {
         upsertUsers(starter_pack.members, true);
       }
     } catch (err) {
+      if (controller.signal.aborted || reqId !== packReqIdRef.current) return;
       setError(isAPIError(err) ? err.message : 'Starter Pack not found.');
     } finally {
-      setLoading(false);
+      if (packAbortRef.current === controller) {
+        packAbortRef.current = null;
+      }
+      if (!controller.signal.aborted && reqId === packReqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [slug, upsertUsers]);
 
   useEffect(() => {
     void loadPack();
+    return () => {
+      packAbortRef.current?.abort();
+      packAbortRef.current = null;
+      packReqIdRef.current += 1;
+    };
   }, [loadPack]);
 
   // Escape handler for Delete confirmation modal
@@ -585,7 +605,16 @@ function StarterPackDetailView({ slug }: { slug: string }) {
       addToast(summary);
 
       // Refresh hydrated member states so every row reflects updated following/requested flags
-      const { starter_pack: refreshed } = await api.getStarterPack(pack.slug);
+      packAbortRef.current?.abort();
+      const refreshController = new AbortController();
+      packAbortRef.current = refreshController;
+      const refreshReqId = ++packReqIdRef.current;
+
+      const { starter_pack: refreshed } = await api.getStarterPack(
+        pack.slug,
+        refreshController.signal,
+      );
+      if (refreshController.signal.aborted || refreshReqId !== packReqIdRef.current) return;
       setPack(refreshed);
       if (refreshed.owner) {
         upsertUsers([refreshed.owner], false);
@@ -594,6 +623,7 @@ function StarterPackDetailView({ slug }: { slug: string }) {
         upsertUsers(refreshed.members, true);
       }
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       addToast(
         isAPIError(err) ? err.message : 'Could not follow accounts in this Starter Pack.',
         'error',

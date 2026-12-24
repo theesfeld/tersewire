@@ -697,10 +697,11 @@ func (s *Service) SuspendUser(ctx context.Context, actorID, targetID int64) erro
 
 	s.invalidateUserCache(ctx, targetID)
 	s.invalidateSessionCaches(ctx, sessionHashes)
+	s.invalidateSuspendedUserTimelineCaches(ctx, targetID)
 	return nil
 }
 
-// RestoreUser clears suspended_at on targetID and invalidates the cached profile.
+// RestoreUser clears suspended_at on targetID and invalidates the cached profile and timeline caches.
 func (s *Service) RestoreUser(ctx context.Context, targetID int64) error {
 	if targetID <= 0 {
 		return model.ErrNotFound("User not found")
@@ -715,6 +716,7 @@ func (s *Service) RestoreUser(ctx context.Context, targetID int64) error {
 	}
 
 	s.invalidateUserCache(ctx, targetID)
+	s.invalidateRestoredUserTimelineCaches(ctx, targetID)
 	return nil
 }
 
@@ -1016,6 +1018,40 @@ func (s *Service) DeleteUserAccount(ctx context.Context, actorID, targetID int64
 		`, reposterIDs, counts); err != nil {
 			return fmt.Errorf("decrement reposters post_count before delete: %w", err)
 		}
+	}
+
+	// 6. Reconcile v2 ON DELETE CASCADE counters for polls, surviving lists, and surviving starter packs.
+	if _, err := tx.Exec(ctx, `
+		UPDATE poll_options po
+		SET vote_count = GREATEST(po.vote_count - 1, 0)
+		FROM poll_votes pv
+		WHERE pv.user_id = $1
+		  AND po.poll_id = pv.poll_id
+		  AND po.position = pv.option_position
+	`, targetID); err != nil {
+		return fmt.Errorf("reconcile poll_options vote_count before delete: %w", err)
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE lists l
+		SET member_count = GREATEST(l.member_count - 1, 0)
+		FROM list_members lm
+		WHERE lm.user_id = $1
+		  AND l.id = lm.list_id
+		  AND l.owner_id <> $1
+	`, targetID); err != nil {
+		return fmt.Errorf("reconcile lists member_count before delete: %w", err)
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE starter_packs sp
+		SET member_count = GREATEST(sp.member_count - 1, 0)
+		FROM starter_pack_members spm
+		WHERE spm.user_id = $1
+		  AND sp.id = spm.pack_id
+		  AND sp.owner_id <> $1
+	`, targetID); err != nil {
+		return fmt.Errorf("reconcile starter_packs member_count before delete: %w", err)
 	}
 
 	sessionHashes, err := deleteUserSessionsTx(ctx, tx, targetID)
@@ -1359,6 +1395,59 @@ func (s *Service) invalidateSessionCaches(ctx context.Context, hashes [][]byte) 
 	if len(keys) > 0 {
 		_ = rdb.Del(ctx, keys...).Err()
 	}
+}
+
+func (s *Service) invalidateSuspendedUserTimelineCaches(ctx context.Context, targetID int64) {
+	s.mu.RLock()
+	rdb := s.rdb
+	s.mu.RUnlock()
+	if rdb == nil || targetID <= 0 {
+		return
+	}
+
+	if rows, err := s.db.Query(ctx, `SELECT id FROM posts WHERE author_id = $1`, targetID); err == nil {
+		var members []any
+		for rows.Next() {
+			var pid int64
+			if scanErr := rows.Scan(&pid); scanErr == nil && pid > 0 {
+				members = append(members, strconv.FormatInt(pid, 10))
+			}
+		}
+		rows.Close()
+
+		const chunkSize = 500
+		for start := 0; start < len(members); start += chunkSize {
+			end := start + chunkSize
+			if end > len(members) {
+				end = len(members)
+			}
+			_ = rdb.ZRem(ctx, "timeline:global", members[start:end]...).Err()
+		}
+	}
+
+	uid := strconv.FormatInt(targetID, 10)
+	_ = rdb.Del(ctx,
+		"timeline:global:warm",
+		"timeline:user:"+uid,
+		"timeline:user:warm:"+uid,
+		"explore:active_tags",
+	).Err()
+}
+
+func (s *Service) invalidateRestoredUserTimelineCaches(ctx context.Context, targetID int64) {
+	s.mu.RLock()
+	rdb := s.rdb
+	s.mu.RUnlock()
+	if rdb == nil || targetID <= 0 {
+		return
+	}
+
+	uid := strconv.FormatInt(targetID, 10)
+	_ = rdb.Del(ctx,
+		"timeline:global:warm",
+		"timeline:user:warm:"+uid,
+		"explore:active_tags",
+	).Err()
 }
 
 func (s *Service) invalidateDeletedUserCaches(ctx context.Context, st deletedUserCacheState) {

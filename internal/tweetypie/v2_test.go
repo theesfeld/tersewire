@@ -744,5 +744,200 @@ func TestSuspendedAuthorBlockedAcrossVisibilityAndRepost(t *testing.T) {
 	}
 }
 
+type publicOnlyUserStore struct {
+	inner *gizmoduck.Service
+}
+
+func (p *publicOnlyUserStore) GetByID(ctx context.Context, id int64) (*model.User, error) {
+	u, err := p.inner.GetByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return u.PublicCopy(), nil
+}
+
+func (p *publicOnlyUserStore) BatchGetByIDs(ctx context.Context, ids []int64) (map[int64]*model.User, error) {
+	return p.inner.BatchGetByIDs(ctx, ids)
+}
+
+func (p *publicOnlyUserStore) BatchGetByHandles(ctx context.Context, handles []string) (map[string]*model.User, error) {
+	return p.inner.BatchGetByHandles(ctx, handles)
+}
+
+func TestHydratePostsFiltersSuspendedAuthorsAndBareReposts(t *testing.T) {
+	env := setupTweetypieEnv(t)
+	ctx := env.ctx
+
+	userSvc := gizmoduck.New(env.db, env.rdb, env.sf, &config.Config{SessionTTL: time.Hour})
+	flockSvc := flock.New(env.db, env.rdb)
+	postSvc := tweetypie.New(env.db, env.rdb, env.sf, &config.Config{PostMaxChars: 256, MaxMediaPerPost: 4}, userSvc, flockSvc, nil, nil, nil)
+
+	suf := time.Now().UnixNano() % 1_000_000_000
+	var seq atomic.Int64
+	reg := func(prefix string) *model.User {
+		n := seq.Add(1)
+		h := fmt.Sprintf("susph_%s_%d_%d", prefix, suf, n)
+		u, _, err := userSvc.Register(ctx, h, h+"@tersewire.local", "password1234", prefix)
+		if err != nil {
+			t.Fatalf("Register %s: %v", prefix, err)
+		}
+		env.mu.Lock()
+		env.userIDs = append(env.userIDs, u.ID)
+		env.mu.Unlock()
+		return u
+	}
+
+	suspAuthor := reg("susp")
+	reposter := reg("repost")
+	quoter := reg("quote")
+	viewer := reg("view")
+
+	origPost, err := postSvc.CreatePost(ctx, suspAuthor.ID, tweetypie.CreatePostInput{
+		Body: "Post from soon-to-be-suspended author",
+	})
+	if err != nil {
+		t.Fatalf("CreatePost origPost: %v", err)
+	}
+	bareRepost, err := postSvc.Repost(ctx, reposter.ID, origPost.ID)
+	if err != nil {
+		t.Fatalf("Repost origPost: %v", err)
+	}
+	quotePost, err := postSvc.CreatePost(ctx, quoter.ID, tweetypie.CreatePostInput{
+		Body:      "Quoting soon-to-be-suspended author",
+		QuoteOfID: &origPost.ID,
+	})
+	if err != nil {
+		t.Fatalf("CreatePost quotePost: %v", err)
+	}
+	normalPost, err := postSvc.CreatePost(ctx, quoter.ID, tweetypie.CreatePostInput{
+		Body: "Surviving root post",
+	})
+	if err != nil {
+		t.Fatalf("CreatePost normalPost: %v", err)
+	}
+	suspReply, err := postSvc.CreatePost(ctx, suspAuthor.ID, tweetypie.CreatePostInput{
+		Body:            "Reply from soon-to-be-suspended author",
+		InReplyToPostID: &normalPost.ID,
+	})
+	if err != nil {
+		t.Fatalf("CreatePost suspReply: %v", err)
+	}
+
+	// Warm post and user caches before suspending.
+	if _, err := postSvc.HydratePosts(ctx, []int64{origPost.ID, bareRepost.ID, quotePost.ID, normalPost.ID, suspReply.ID}, &viewer.ID); err != nil {
+		t.Fatalf("warm HydratePosts: %v", err)
+	}
+
+	// Suspend suspAuthor in PostgreSQL and invalidate their user cache entry.
+	if _, err := env.db.Exec(ctx, `UPDATE users SET suspended_at = NOW() WHERE id = $1`, suspAuthor.ID); err != nil {
+		t.Fatalf("suspend user: %v", err)
+	}
+	userSvc.InvalidateUserCache(ctx, suspAuthor.ID)
+
+	// 1. Gizmoduck BatchGetSuspendedIDs works on both cold cache miss (PG) and warm Redis JSON.
+	coldSusp, err := userSvc.BatchGetSuspendedIDs(ctx, []int64{suspAuthor.ID, reposter.ID, quoter.ID})
+	if err != nil {
+		t.Fatalf("BatchGetSuspendedIDs cold: %v", err)
+	}
+	if !coldSusp[suspAuthor.ID] || coldSusp[reposter.ID] || coldSusp[quoter.ID] {
+		t.Fatalf("unexpected cold BatchGetSuspendedIDs: %+v", coldSusp)
+	}
+	// Populate Redis user:{id} cache via BatchGetByIDs (stores full JSON before PublicCopy).
+	if _, err := userSvc.BatchGetByIDs(ctx, []int64{suspAuthor.ID, reposter.ID, quoter.ID}); err != nil {
+		t.Fatalf("BatchGetByIDs: %v", err)
+	}
+	warmSusp, err := userSvc.BatchGetSuspendedIDs(ctx, []int64{suspAuthor.ID, reposter.ID, quoter.ID})
+	if err != nil {
+		t.Fatalf("BatchGetSuspendedIDs warm: %v", err)
+	}
+	if !warmSusp[suspAuthor.ID] || warmSusp[reposter.ID] || warmSusp[quoter.ID] {
+		t.Fatalf("unexpected warm BatchGetSuspendedIDs: %+v", warmSusp)
+	}
+
+	// 2. HydratePosts via real Gizmoduck (suspendedBatchChecker) drops suspended posts & bare reposts.
+	hydrated, err := postSvc.HydratePosts(ctx, []int64{origPost.ID, bareRepost.ID, quotePost.ID, normalPost.ID, suspReply.ID}, &viewer.ID)
+	if err != nil {
+		t.Fatalf("HydratePosts after suspension: %v", err)
+	}
+	if _, ok := hydrated[origPost.ID]; ok {
+		t.Fatalf("expected suspended author's post %d to be dropped", origPost.ID)
+	}
+	if _, ok := hydrated[suspReply.ID]; ok {
+		t.Fatalf("expected suspended author's reply %d to be dropped", suspReply.ID)
+	}
+	if _, ok := hydrated[bareRepost.ID]; ok {
+		t.Fatalf("expected bare repost %d of suspended author's post to be dropped", bareRepost.ID)
+	}
+	qp := hydrated[quotePost.ID]
+	if qp == nil || qp.Author == nil || qp.Author.ID != quoter.ID {
+		t.Fatalf("expected quotePost by surviving author to remain hydrated, got %+v", qp)
+	}
+	if qp.QuoteOf != nil {
+		t.Fatalf("expected QuoteOf targeting suspended author to be pruned, got %+v", qp.QuoteOf)
+	}
+	if hydrated[normalPost.ID] == nil {
+		t.Fatalf("expected normalPost to remain hydrated")
+	}
+
+	// 3. GetPost and GetThread drop suspended posts and replies cleanly.
+	if _, err := postSvc.GetPost(ctx, origPost.ID, &viewer.ID); !isTweetypieAppErr(err, model.ErrCodeNotFound) {
+		t.Fatalf("expected GetPost on suspended post to return NOT_FOUND, got %v", err)
+	}
+	if _, err := postSvc.GetPost(ctx, bareRepost.ID, &viewer.ID); !isTweetypieAppErr(err, model.ErrCodeNotFound) {
+		t.Fatalf("expected GetPost on bare repost of suspended post to return NOT_FOUND, got %v", err)
+	}
+	if _, err := postSvc.GetThread(ctx, origPost.ID, &viewer.ID, 0, 20); !isTweetypieAppErr(err, model.ErrCodeNotFound) {
+		t.Fatalf("expected GetThread on suspended focal post to return NOT_FOUND, got %v", err)
+	}
+	th, err := postSvc.GetThread(ctx, normalPost.ID, &viewer.ID, 0, 20)
+	if err != nil {
+		t.Fatalf("GetThread normalPost: %v", err)
+	}
+	if len(th.Replies) != 0 {
+		t.Fatalf("expected suspended reply excluded from GetThread, got %+v", th.Replies)
+	}
+
+	// 4. Fallback path: UserStore without suspendedBatchChecker (stripping SuspendedAt) uses DB fallback.
+	fallbackStoreSvc := tweetypie.New(env.db, env.rdb, env.sf, &config.Config{PostMaxChars: 256, MaxMediaPerPost: 4}, &publicOnlyUserStore{inner: userSvc}, flockSvc, nil, nil, nil)
+	hFallback, err := fallbackStoreSvc.HydratePosts(ctx, []int64{origPost.ID, bareRepost.ID, normalPost.ID}, &viewer.ID)
+	if err != nil {
+		t.Fatalf("HydratePosts fallback store: %v", err)
+	}
+	if _, ok := hFallback[origPost.ID]; ok {
+		t.Fatalf("expected fallback store to drop suspended post %d", origPost.ID)
+	}
+	if _, ok := hFallback[bareRepost.ID]; ok {
+		t.Fatalf("expected fallback store to drop bare repost %d of suspended post", bareRepost.ID)
+	}
+	if hFallback[normalPost.ID] == nil {
+		t.Fatalf("expected fallback store to keep normalPost")
+	}
+
+	// 5. DB-only fallback (s.users == nil) also drops suspended posts & bare reposts.
+	nilUserSvc := tweetypie.New(env.db, env.rdb, env.sf, &config.Config{PostMaxChars: 256, MaxMediaPerPost: 4}, nil, flockSvc, nil, nil, nil)
+	hNilUser, err := nilUserSvc.HydratePosts(ctx, []int64{origPost.ID, bareRepost.ID, normalPost.ID}, &viewer.ID)
+	if err != nil {
+		t.Fatalf("HydratePosts nil user store: %v", err)
+	}
+	if _, ok := hNilUser[origPost.ID]; ok || hNilUser[bareRepost.ID] != nil || hNilUser[normalPost.ID] == nil {
+		t.Fatalf("unexpected nil-user-store hydration: %+v", hNilUser)
+	}
+
+	// 6. Restoring suspAuthor makes their posts and bare reposts visible again.
+	if _, err := env.db.Exec(ctx, `UPDATE users SET suspended_at = NULL WHERE id = $1`, suspAuthor.ID); err != nil {
+		t.Fatalf("restore user: %v", err)
+	}
+	userSvc.InvalidateUserCache(ctx, suspAuthor.ID)
+
+	restored, err := postSvc.HydratePosts(ctx, []int64{origPost.ID, bareRepost.ID}, &viewer.ID)
+	if err != nil {
+		t.Fatalf("HydratePosts after restore: %v", err)
+	}
+	if restored[origPost.ID] == nil || restored[bareRepost.ID] == nil {
+		t.Fatalf("expected origPost and bareRepost visible after restore, got %+v", restored)
+	}
+}
+
+
 
 

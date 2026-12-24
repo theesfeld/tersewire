@@ -47,10 +47,14 @@ export function ExplorePage() {
   const [searchParams] = useSearchParams();
   const urlQuery = (searchParams.get('q') ?? '').trim();
 
+  const config = useAppStore((s) => s.config);
+  const authChecked = useAppStore((s) => s.authChecked);
   const postsById = useAppStore((s) => s.posts);
   const storeActiveTags = useAppStore((s) => s.activeTags);
   const upsertPosts = useAppStore((s) => s.upsertPosts);
   const upsertUsers = useAppStore((s) => s.upsertUsers);
+
+  const globalLatestEnabled = config.enable_global_latest_tab !== false;
 
   const [inputValue, setInputValue] = useState(urlQuery);
   const [inputFocused, setInputFocused] = useState(false);
@@ -64,7 +68,7 @@ export function ExplorePage() {
   const [postIds, setPostIds] = useState<string[]>([]);
   const [postCursor, setPostCursor] = useState<string | undefined>(undefined);
   const [postHasMore, setPostHasMore] = useState(false);
-  const [loadingPosts, setLoadingPosts] = useState(true);
+  const [loadingPosts, setLoadingPosts] = useState(() => Boolean(urlQuery) || globalLatestEnabled);
   const [loadingMorePosts, setLoadingMorePosts] = useState(false);
   const [postError, setPostError] = useState<string | null>(null);
 
@@ -117,6 +121,17 @@ export function ExplorePage() {
 
   const fetchPosts = useCallback(
     async (query: string, mode: 'initial' | 'more', cursor?: string) => {
+      if (!query && useAppStore.getState().config.enable_global_latest_tab === false) {
+        postReqIdRef.current += 1;
+        setPostIds([]);
+        setPostCursor(undefined);
+        setPostHasMore(false);
+        setLoadingPosts(false);
+        setLoadingMorePosts(false);
+        setPostError(null);
+        return;
+      }
+
       const reqId = ++postReqIdRef.current;
       if (mode === 'initial') {
         setLoadingPosts(true);
@@ -202,6 +217,17 @@ export function ExplorePage() {
   // Trigger fetch on query or tab changes
   useEffect(() => {
     if (!urlQuery) {
+      if (!authChecked) return;
+      if (!globalLatestEnabled) {
+        postReqIdRef.current += 1;
+        setPostIds([]);
+        setPostCursor(undefined);
+        setPostHasMore(false);
+        setLoadingPosts(false);
+        setLoadingMorePosts(false);
+        setPostError(null);
+        return;
+      }
       void fetchPosts('', 'initial');
       return;
     }
@@ -211,10 +237,15 @@ export function ExplorePage() {
     } else {
       void fetchPeople(urlQuery, 'initial');
     }
-  }, [urlQuery, searchTab, fetchPosts, fetchPeople]);
+  }, [urlQuery, searchTab, authChecked, globalLatestEnabled, fetchPosts, fetchPeople]);
 
   // Infinite scroll sentinel
-  const activeHasMore = urlQuery && searchTab === 'people' ? peopleHasMore : postHasMore;
+  const activeHasMore =
+    !urlQuery && !globalLatestEnabled
+      ? false
+      : urlQuery && searchTab === 'people'
+        ? peopleHasMore
+        : postHasMore;
   const activeLoading = urlQuery && searchTab === 'people' ? loadingPeople : loadingPosts;
   const activeLoadingMore =
     urlQuery && searchTab === 'people' ? loadingMorePeople : loadingMorePosts;
@@ -460,58 +491,62 @@ export function ExplorePage() {
           </section>
 
           {/* Latest Reverse-Chronological Stream */}
-          <div className="flex items-baseline justify-between border-b border-[var(--border-primary)] px-4 py-3">
-            <h2 className="m-0 text-[20px] font-extrabold leading-6 text-[var(--text-primary)]">
-              Latest
-            </h2>
-            <span className="text-[13px] leading-4 text-[var(--text-secondary)]">
-              Reverse-chronological
-            </span>
-          </div>
+          {globalLatestEnabled && (
+            <>
+              <div className="flex items-baseline justify-between border-b border-[var(--border-primary)] px-4 py-3">
+                <h2 className="m-0 text-[20px] font-extrabold leading-6 text-[var(--text-primary)]">
+                  Latest
+                </h2>
+                <span className="text-[13px] leading-4 text-[var(--text-secondary)]">
+                  Reverse-chronological
+                </span>
+              </div>
 
-          {loadingPosts ? (
-            <PostSkeletonList count={5} />
-          ) : postError && visiblePosts.length === 0 ? (
-            <div className="mx-auto flex max-w-[380px] flex-col items-center px-6 py-12 text-center">
-              <AlertCircleIcon size={32} className="mb-3 text-[var(--danger)]" />
-              <p className="m-0 text-[15px] text-[var(--text-secondary)]">{postError}</p>
-              <button
-                type="button"
-                onClick={() => void fetchPosts('', 'initial')}
-                className="mt-4 inline-flex h-[38px] items-center justify-center rounded-full border-0 bg-[var(--accent)] px-5 text-[15px] font-bold text-[var(--accent-text-on)] transition-colors hover:bg-[var(--accent-hover)]"
-              >
-                Try again
-              </button>
-            </div>
-          ) : visiblePosts.length === 0 ? (
-            <div className="px-6 py-12 text-center text-[15px] text-[var(--text-secondary)]">
-              No posts yet.
-            </div>
-          ) : (
-            <section aria-label="Latest posts">
-              {visiblePosts.map((post) => (
-                <PostCard key={post.id} post={post} onDeleted={handlePostDeleted} />
-              ))}
-
-              {postHasMore && postCursor && (
-                <div ref={sentinelRef} className="flex flex-col items-center py-5">
-                  {loadingMorePosts ? (
-                    <span
-                      aria-label="Loading more posts"
-                      className="h-6 w-6 animate-spin rounded-full border-2 border-[var(--border-primary)] border-t-[var(--accent)]"
-                    />
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => void fetchPosts('', 'more', postCursor)}
-                      className="inline-flex h-[38px] items-center justify-center rounded-full border border-[var(--border-subtle)] bg-transparent px-5 text-[14px] font-bold text-[var(--accent)] transition-colors hover:bg-[var(--accent-tint)]"
-                    >
-                      Load more
-                    </button>
-                  )}
+              {loadingPosts ? (
+                <PostSkeletonList count={5} />
+              ) : postError && visiblePosts.length === 0 ? (
+                <div className="mx-auto flex max-w-[380px] flex-col items-center px-6 py-12 text-center">
+                  <AlertCircleIcon size={32} className="mb-3 text-[var(--danger)]" />
+                  <p className="m-0 text-[15px] text-[var(--text-secondary)]">{postError}</p>
+                  <button
+                    type="button"
+                    onClick={() => void fetchPosts('', 'initial')}
+                    className="mt-4 inline-flex h-[38px] items-center justify-center rounded-full border-0 bg-[var(--accent)] px-5 text-[15px] font-bold text-[var(--accent-text-on)] transition-colors hover:bg-[var(--accent-hover)]"
+                  >
+                    Try again
+                  </button>
                 </div>
+              ) : visiblePosts.length === 0 ? (
+                <div className="px-6 py-12 text-center text-[15px] text-[var(--text-secondary)]">
+                  No posts yet.
+                </div>
+              ) : (
+                <section aria-label="Latest posts">
+                  {visiblePosts.map((post) => (
+                    <PostCard key={post.id} post={post} onDeleted={handlePostDeleted} />
+                  ))}
+
+                  {postHasMore && postCursor && (
+                    <div ref={sentinelRef} className="flex flex-col items-center py-5">
+                      {loadingMorePosts ? (
+                        <span
+                          aria-label="Loading more posts"
+                          className="h-6 w-6 animate-spin rounded-full border-2 border-[var(--border-primary)] border-t-[var(--accent)]"
+                        />
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void fetchPosts('', 'more', postCursor)}
+                          className="inline-flex h-[38px] items-center justify-center rounded-full border border-[var(--border-subtle)] bg-transparent px-5 text-[14px] font-bold text-[var(--accent)] transition-colors hover:bg-[var(--accent-tint)]"
+                        >
+                          Load more
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </section>
               )}
-            </section>
+            </>
           )}
         </>
       ) : searchTab === 'latest' ? (

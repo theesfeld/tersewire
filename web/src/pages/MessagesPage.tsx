@@ -114,10 +114,16 @@ export function MessagesPage() {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const activeConvIdRef = useRef<string | null>(null);
+  const convsReqIdRef = useRef(0);
   const threadReqIdRef = useRef(0);
   const shouldScrollBottomRef = useRef(false);
   const preserveScrollRef = useRef<{ prevHeight: number; prevTop: number } | null>(null);
   const handledWithParamRef = useRef<string | null>(null);
+
+  const selectConversation = useCallback((convId: string | null) => {
+    activeConvIdRef.current = convId;
+    setActiveConvId(convId);
+  }, []);
 
   useEffect(() => {
     activeConvIdRef.current = activeConvId;
@@ -144,10 +150,13 @@ export function MessagesPage() {
   const loadConversations = useCallback(
     async (silent = false) => {
       if (!useAppStore.getState().currentUser || !dmsEnabled) {
+        convsReqIdRef.current += 1;
         setConversations([]);
         setLoadingConvs(false);
         return;
       }
+
+      const reqId = ++convsReqIdRef.current;
 
       if (!silent) {
         setLoadingConvs(true);
@@ -156,6 +165,8 @@ export function MessagesPage() {
 
       try {
         const res = await api.listDMConversations();
+        if (reqId !== convsReqIdRef.current) return;
+
         const convs = Array.isArray(res.conversations) ? res.conversations : [];
         const users: User[] = [];
         for (const c of convs) {
@@ -164,17 +175,51 @@ export function MessagesPage() {
         if (users.length > 0) {
           upsertUsers(users);
         }
-        setConversations(convs);
-        setUnreadDMs(computeTotalUnread(convs, res.unread_count));
+
+        let unreadTotal = computeTotalUnread(convs, res.unread_count);
+        setConversations((prev) => {
+          const prevById = new Map<string, DMConversation>();
+          for (const c of prev) {
+            prevById.set(c.id, c);
+          }
+
+          const merged = convs.map((incoming) => {
+            const existing = prevById.get(incoming.id);
+            if (
+              existing?.last_message_id &&
+              (!incoming.last_message_id ||
+                compareSnowflakeAsc(existing.last_message_id, incoming.last_message_id) > 0)
+            ) {
+              return existing;
+            }
+            return incoming;
+          });
+
+          const activeId = activeConvIdRef.current;
+          if (activeId && !merged.some((c) => c.id === activeId)) {
+            const activeLocal = prevById.get(activeId);
+            if (activeLocal) {
+              merged.unshift(activeLocal);
+            }
+          }
+
+          if (typeof res.unread_count !== 'number' || !Number.isFinite(res.unread_count)) {
+            unreadTotal = computeTotalUnread(merged);
+          }
+          return merged;
+        });
+        setUnreadDMs(unreadTotal);
         setConvsError(null);
+        setLoadingConvs(false);
       } catch (err) {
+        if (reqId !== convsReqIdRef.current) return;
         if (!silent) {
           setConvsError(
             isAPIError(err) ? err.message : 'Could not load conversations.',
           );
         }
       } finally {
-        if (!silent) {
+        if (!silent && reqId === convsReqIdRef.current) {
           setLoadingConvs(false);
         }
       }
@@ -188,6 +233,7 @@ export function MessagesPage() {
 
       if (mode === 'initial') {
         setLoadingMsgs(true);
+        setLoadingOlder(false);
         setThreadError(null);
         setSendError(null);
         setMessages([]);
@@ -235,6 +281,7 @@ export function MessagesPage() {
         }
       } catch (err) {
         if (mode === 'initial' && reqId !== threadReqIdRef.current) return;
+        if (activeConvIdRef.current !== convId) return;
         const msg = isAPIError(err) ? err.message : 'Could not load messages.';
         if (mode === 'initial') {
           setThreadError(msg);
@@ -244,7 +291,7 @@ export function MessagesPage() {
       } finally {
         if (mode === 'initial' && reqId === threadReqIdRef.current) {
           setLoadingMsgs(false);
-        } else if (mode === 'older') {
+        } else if (mode === 'older' && activeConvIdRef.current === convId) {
           setLoadingOlder(false);
         }
       }
@@ -267,28 +314,37 @@ export function MessagesPage() {
   // Handle `?with=<handle>` query parameter to open or start a conversation
   const withHandleParam = searchParams.get('with')?.trim() ?? '';
   useEffect(() => {
-    if (!authChecked || !currentUserId || !dmsEnabled || !withHandleParam) {
+    if (!withHandleParam) {
+      handledWithParamRef.current = null;
+      return;
+    }
+    if (!authChecked || !currentUserId || !dmsEnabled) {
       return;
     }
     const cleanHandle = withHandleParam.replace(/^@+/, '').trim();
     if (!cleanHandle) return;
-    if (handledWithParamRef.current === cleanHandle.toLowerCase()) return;
-    handledWithParamRef.current = cleanHandle.toLowerCase();
+    const lowerHandle = cleanHandle.toLowerCase();
+    if (handledWithParamRef.current === lowerHandle) return;
+    handledWithParamRef.current = lowerHandle;
 
     let cancelled = false;
+    let settled = false;
     api
       .openDMWith(cleanHandle)
       .then(({ conversation }) => {
-        if (cancelled || !conversation) return;
+        if (cancelled) return;
+        settled = true;
+        if (!conversation) return;
         if (conversation.other_user) {
           upsertUsers([conversation.other_user]);
         }
         setConversations((prev) => upsertConversationAtTop(prev, conversation));
-        setActiveConvId(conversation.id);
+        selectConversation(conversation.id);
         setSearchParams({}, { replace: true });
       })
       .catch((err) => {
         if (cancelled) return;
+        settled = true;
         const msg = isAPIError(err)
           ? err.message
           : `Could not open conversation with @${cleanHandle}.`;
@@ -298,8 +354,20 @@ export function MessagesPage() {
 
     return () => {
       cancelled = true;
+      if (!settled && handledWithParamRef.current === lowerHandle) {
+        handledWithParamRef.current = null;
+      }
     };
-  }, [authChecked, currentUserId, dmsEnabled, withHandleParam, setSearchParams, upsertUsers, addToast]);
+  }, [
+    authChecked,
+    currentUserId,
+    dmsEnabled,
+    withHandleParam,
+    selectConversation,
+    setSearchParams,
+    upsertUsers,
+    addToast,
+  ]);
 
   // Load active thread whenever activeConvId changes
   useEffect(() => {
@@ -425,7 +493,7 @@ export function MessagesPage() {
         upsertUsers([conversation.other_user]);
       }
       setConversations((prev) => upsertConversationAtTop(prev, conversation));
-      setActiveConvId(conversation.id);
+      selectConversation(conversation.id);
       setNewMsgOpen(false);
       setHandleInput('');
       setPeopleSuggestions([]);
@@ -445,7 +513,8 @@ export function MessagesPage() {
 
   async function handleSendMessage(event?: FormEvent) {
     event?.preventDefault();
-    if (!activeConvId || sending) return;
+    const targetConvId = activeConvId;
+    if (!targetConvId || sending) return;
     const trimmed = draftBody.trim();
     if (!trimmed) return;
     if (trimmed.length > MAX_DM_CHARS) {
@@ -456,14 +525,16 @@ export function MessagesPage() {
     setSending(true);
     setSendError(null);
     try {
-      const { message } = await api.sendDMMessage(activeConvId, trimmed);
-      shouldScrollBottomRef.current = true;
-      setMessages((prev) => mergeMessagesChronological(prev, [message]));
-      setDraftBody('');
+      const { message } = await api.sendDMMessage(targetConvId, trimmed);
+      if (activeConvIdRef.current === targetConvId) {
+        shouldScrollBottomRef.current = true;
+        setMessages((prev) => mergeMessagesChronological(prev, [message]));
+        setDraftBody('');
+      }
 
       // Update conversation preview and move to top
       setConversations((prev) => {
-        const target = prev.find((c) => c.id === activeConvId);
+        const target = prev.find((c) => c.id === targetConvId);
         if (!target) return prev;
         const updated: DMConversation = {
           ...target,
@@ -485,7 +556,9 @@ export function MessagesPage() {
           msg = err.message;
         }
       }
-      setSendError(msg);
+      if (activeConvIdRef.current === targetConvId) {
+        setSendError(msg);
+      }
       addToast(msg, 'error');
     } finally {
       setSending(false);
@@ -647,7 +720,7 @@ export function MessagesPage() {
                     <li key={conv.id}>
                       <button
                         type="button"
-                        onClick={() => setActiveConvId(conv.id)}
+                        onClick={() => selectConversation(conv.id)}
                         aria-current={isActive ? 'true' : undefined}
                         className={`flex w-full items-start gap-2.5 border-0 border-b border-[var(--border-primary)] px-3 py-3 text-left transition-colors ${
                           isActive
@@ -730,7 +803,7 @@ export function MessagesPage() {
               <div className="flex h-[53px] shrink-0 items-center gap-2.5 border-b border-[var(--border-primary)] px-3">
                 <button
                   type="button"
-                  onClick={() => setActiveConvId(null)}
+                  onClick={() => selectConversation(null)}
                   aria-label="Back to conversations"
                   className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border-0 bg-transparent text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] min-[688px]:hidden"
                 >

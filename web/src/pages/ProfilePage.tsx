@@ -190,6 +190,24 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
   const { handle: rawHandle } = useParams<{ handle: string }>();
   const handle = (rawHandle ?? '').trim();
   const handleLower = handle.toLowerCase();
+
+  return (
+    <ProfilePageContent
+      key={handleLower}
+      handle={handle}
+      handleLower={handleLower}
+      initialView={initialView}
+    />
+  );
+}
+
+interface ProfilePageContentProps {
+  handle: string;
+  handleLower: string;
+  initialView: 'profile' | 'followers' | 'following';
+}
+
+function ProfilePageContent({ handle, handleLower, initialView }: ProfilePageContentProps) {
   const navigate = useNavigate();
 
   const config = useAppStore((s) => s.config);
@@ -251,26 +269,6 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
   const isOwnProfile = Boolean(currentUserId && profileUserId && currentUserId === profileUserId);
   const isBlocking = Boolean(profileUser?.is_blocking && !isOwnProfile);
   const isSubView = initialView === 'followers' || initialView === 'following';
-
-  // Reset state when switching handles
-  useEffect(() => {
-    postReqIdRef.current += 1;
-    relationReqIdRef.current += 1;
-    setActiveTab('posts');
-    setMenuOpen(false);
-    setEditModalOpen(false);
-    setFetchedUser(null);
-    setUserNotFound(false);
-    setUserError(null);
-    setPostIds([]);
-    setPostCursor(undefined);
-    setPostHasMore(false);
-    setPostError(null);
-    setRelationUsers([]);
-    setRelationCursor(undefined);
-    setRelationHasMore(false);
-    setRelationError(null);
-  }, [handleLower]);
 
   // Outside click / Escape dismissal for ··· profile menu
   useEffect(() => {
@@ -344,18 +342,25 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
 
   // Fetch profile tab posts
   const fetchUserPosts = useCallback(
-    async (targetHandle: string, tab: ProfileTab, mode: 'initial' | 'more', cursor?: string) => {
+    async (
+      targetHandle: string,
+      tab: ProfileTab,
+      mode: 'initial' | 'more',
+      cursor?: string,
+      signal?: AbortSignal,
+    ) => {
       const reqId = ++postReqIdRef.current;
       if (mode === 'initial') {
         setLoadingPosts(true);
+        setLoadingMorePosts(false);
         setPostError(null);
       } else {
         setLoadingMorePosts(true);
       }
 
       try {
-        const page = await api.getUserPosts(targetHandle, tab, cursor, 20);
-        if (reqId !== postReqIdRef.current) return;
+        const page = await api.getUserPosts(targetHandle, tab, cursor, 20, signal);
+        if (signal?.aborted || reqId !== postReqIdRef.current) return;
 
         const items = page.items ?? [];
         upsertPosts(items);
@@ -370,10 +375,10 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
         setPostHasMore(Boolean(page.has_more && page.next_cursor));
         setPostError(null);
       } catch (err) {
-        if (reqId !== postReqIdRef.current) return;
+        if (signal?.aborted || reqId !== postReqIdRef.current) return;
         setPostError(isAPIError(err) ? err.message : 'Could not load posts.');
       } finally {
-        if (reqId === postReqIdRef.current) {
+        if (!signal?.aborted && reqId === postReqIdRef.current) {
           setLoadingPosts(false);
           setLoadingMorePosts(false);
         }
@@ -389,10 +394,12 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
       kind: 'followers' | 'following',
       mode: 'initial' | 'more',
       cursor?: string,
+      signal?: AbortSignal,
     ) => {
       const reqId = ++relationReqIdRef.current;
       if (mode === 'initial') {
         setLoadingRelations(true);
+        setLoadingMoreRelations(false);
         setRelationError(null);
       } else {
         setLoadingMoreRelations(true);
@@ -401,10 +408,10 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
       try {
         const page =
           kind === 'followers'
-            ? await api.getFollowers(targetHandle, cursor, 25)
-            : await api.getFollowing(targetHandle, cursor, 25);
+            ? await api.getFollowers(targetHandle, cursor, 25, signal)
+            : await api.getFollowing(targetHandle, cursor, 25, signal);
 
-        if (reqId !== relationReqIdRef.current) return;
+        if (signal?.aborted || reqId !== relationReqIdRef.current) return;
 
         const items = page.items ?? [];
         upsertUsers(items);
@@ -421,10 +428,10 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
         setRelationHasMore(Boolean(page.has_more && page.next_cursor));
         setRelationError(null);
       } catch (err) {
-        if (reqId !== relationReqIdRef.current) return;
+        if (signal?.aborted || reqId !== relationReqIdRef.current) return;
         setRelationError(isAPIError(err) ? err.message : `Could not load ${kind}.`);
       } finally {
-        if (reqId === relationReqIdRef.current) {
+        if (!signal?.aborted && reqId === relationReqIdRef.current) {
           setLoadingRelations(false);
           setLoadingMoreRelations(false);
         }
@@ -439,15 +446,19 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
     if (!currentUserId && config.allow_guest_browsing === false) return;
     if (!profileUserId || !profileUserHandle || userNotFound) return;
 
+    const controller = new AbortController();
     if (isSubView) {
-      void fetchRelations(profileUserHandle, initialView, 'initial');
+      void fetchRelations(profileUserHandle, initialView, 'initial', undefined, controller.signal);
     } else if (!isBlocking) {
-      void fetchUserPosts(profileUserHandle, activeTab, 'initial');
+      void fetchUserPosts(profileUserHandle, activeTab, 'initial', undefined, controller.signal);
     } else {
+      postReqIdRef.current += 1;
       setPostIds([]);
       setPostHasMore(false);
       setPostCursor(undefined);
     }
+
+    return () => controller.abort();
   }, [
     authChecked,
     currentUserId,

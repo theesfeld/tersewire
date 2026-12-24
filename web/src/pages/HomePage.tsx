@@ -61,9 +61,11 @@ export function HomePage() {
   const openAuthModal = useAppStore((s) => s.openAuthModal);
   const addToast = useAppStore((s) => s.addToast);
 
-  const showLatestTab = config.enable_global_latest_tab !== false || !currentUser;
+  const showLatestTab = config.enable_global_latest_tab !== false;
 
-  const [activeTab, setActiveTab] = useState<HomeTab>('latest');
+  const [activeTab, setActiveTab] = useState<HomeTab>(() =>
+    showLatestTab ? 'latest' : 'following',
+  );
   const [userChoseTab, setUserChoseTab] = useState(false);
 
   const [postIds, setPostIds] = useState<string[]>([]);
@@ -90,7 +92,7 @@ export function HomePage() {
     void fetchPinnedLists();
   }, [authChecked, currentUserId, fetchPinnedLists]);
 
-  // Force Following tab if global Latest tab is disabled while signed in, or if an active pinned list is removed
+  // Force Following tab if global Latest tab is disabled, or if an active pinned list is removed
   useEffect(() => {
     if (!authChecked) return;
     if (!showLatestTab && activeTab === 'latest') {
@@ -128,8 +130,14 @@ export function HomePage() {
 
   const fetchFeed = useCallback(
     async (tab: HomeTab, mode: 'initial' | 'refresh' | 'more', cursor?: string) => {
-      const signedInUser = useAppStore.getState().currentUser;
-      if ((tab === 'following' || isListTab(tab)) && !signedInUser) {
+      const state = useAppStore.getState();
+      const signedInUser = state.currentUser;
+      const latestAllowed = state.config.enable_global_latest_tab !== false;
+      if (
+        (tab === 'latest' && !latestAllowed) ||
+        ((tab === 'following' || isListTab(tab)) && !signedInUser)
+      ) {
+        requestIdRef.current += 1;
         setPostIds([]);
         setNextCursor(undefined);
         setHasMore(false);
@@ -219,8 +227,9 @@ export function HomePage() {
   // Initial load whenever activeTab or signed-in user changes
   useEffect(() => {
     if (!authChecked) return;
+    if (activeTab === 'latest' && !showLatestTab) return;
     void fetchFeed(activeTab, 'initial');
-  }, [authChecked, activeTab, currentUserId, fetchFeed]);
+  }, [authChecked, activeTab, showLatestTab, currentUserId, fetchFeed]);
 
   // Optimistically prepend newly created top-level/quote posts (inline or modal)
   const prependPost = useCallback((post: Post) => {
@@ -474,8 +483,9 @@ export function HomePage() {
             Follow people you care about
           </h1>
           <p className="mb-0 mt-2 text-[15px] leading-5 text-[var(--text-secondary)]">
-            Sign in to build your reverse-chronological Following feed, or browse the live Latest
-            stream right now.
+            {showLatestTab
+              ? 'Sign in to build your reverse-chronological Following feed, or browse the live Latest stream right now.'
+              : 'Sign in to build your reverse-chronological Following feed.'}
           </p>
           <div className="mt-6 flex flex-wrap items-center gap-3">
             <button

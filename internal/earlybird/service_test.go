@@ -641,4 +641,70 @@ func TestEarlybirdProtectedHashtagsSearchPeopleIsProtectedAndPlannerHint(t *test
 	if protFlag, ok := foundProtected[pubUser]; !ok || protFlag {
 		t.Fatalf("expected SearchPeople to return IsProtected=false for pubUser (%d), got ok=%v isProtected=%v", pubUser, ok, protFlag)
 	}
+	if _, leaked := foundProtected[suspUser]; leaked {
+		t.Fatalf("suspended user %d leaked into SearchPeople results", suspUser)
+	}
 }
+
+func TestSearchPeopleExcludesSuspendedUsersAcrossCursorPagination(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+
+	tok := fmt.Sprintf("sp%d", time.Now().UnixNano()%1_000_000)
+	suspExact := env.createUser(t, tok, "Suspended Exact")
+	active1 := env.createUser(t, tok+"_a1", "Active One")
+	suspPrefix := env.createUser(t, tok+"_s2", "Suspended Prefix")
+	active2 := env.createUser(t, tok+"_a2", "Active Two")
+	suspSubstr := env.createUser(t, "mid_"+tok+"_s3", "Suspended Substr")
+	active3 := env.createUser(t, "mid_"+tok+"_a3", "Active Three")
+
+	if _, err := env.pool.Exec(ctx, `
+		UPDATE users SET suspended_at = NOW() WHERE id = ANY($1::bigint[])
+	`, []int64{suspExact, suspPrefix, suspSubstr}); err != nil {
+		t.Fatalf("suspend users: %v", err)
+	}
+
+	svc := New(env.pool, env.rdb, newMockGraphStore(), &pgTestHydrator{db: env.pool})
+
+	// Paginate with limit=1 so both cursor == 0 and multiple cursor > 0 queries run.
+	var gotIDs []int64
+	var cursor int64
+	pages := 0
+	for {
+		page, err := svc.SearchPeople(ctx, tok, nil, cursor, 1)
+		if err != nil {
+			t.Fatalf("SearchPeople(cursor=%d): %v", cursor, err)
+		}
+		pages++
+		for _, u := range page.Items {
+			gotIDs = append(gotIDs, u.ID)
+		}
+		if !page.HasMore {
+			break
+		}
+		cursor, err = strconv.ParseInt(page.NextCursor, 10, 64)
+		if err != nil {
+			t.Fatalf("parse NextCursor: %v", err)
+		}
+		if pages > 10 {
+			t.Fatalf("pagination loop exceeded expected bound: got=%v", gotIDs)
+		}
+	}
+
+	if pages < 3 {
+		t.Fatalf("expected at least 3 pages (exercising cursor == 0 and cursor > 0), got %d", pages)
+	}
+	seen := make(map[int64]bool, len(gotIDs))
+	for _, id := range gotIDs {
+		seen[id] = true
+		if id == suspExact || id == suspPrefix || id == suspSubstr {
+			t.Fatalf("suspended user %d leaked into SearchPeople results: %v", id, gotIDs)
+		}
+	}
+	for _, want := range []int64{active1, active2, active3} {
+		if !seen[want] {
+			t.Fatalf("expected active user %d in SearchPeople results, got %v", want, gotIDs)
+		}
+	}
+}
+

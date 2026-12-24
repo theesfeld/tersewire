@@ -251,6 +251,7 @@ func (s *Service) SearchPeople(ctx context.Context, rawQuery string, viewerID *i
 					END AS match_tier
 				FROM users u
 				WHERE (u.handle_lower LIKE $3 ESCAPE '\' OR LOWER(u.display_name) LIKE $3 ESCAPE '\')
+				  AND u.suspended_at IS NULL
 				  AND (
 					$4::bigint = 0 OR NOT EXISTS (
 						SELECT 1 FROM flock_edges fe
@@ -297,6 +298,7 @@ func (s *Service) SearchPeople(ctx context.Context, rawQuery string, viewerID *i
 					END AS match_tier
 				FROM users u
 				WHERE (u.handle_lower LIKE $3 ESCAPE '\' OR LOWER(u.display_name) LIKE $3 ESCAPE '\')
+				  AND u.suspended_at IS NULL
 				  AND (
 					$4::bigint = 0 OR NOT EXISTS (
 						SELECT 1 FROM flock_edges fe

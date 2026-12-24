@@ -677,4 +677,243 @@ func TestDeleteUserAccountReconcilesCountersAndCaches(t *testing.T) {
 	}
 }
 
+func TestDeleteUserAccountReconcilesV2CascadeCounters(t *testing.T) {
+	iso := setupIsolatedDB(t)
+	ctx := context.Background()
+
+	_, err := iso.pool.Exec(ctx, `
+		INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role)
+		VALUES
+			(400, 'sa400',     'sa400',     'sa400@local.test',     'h', 'SA',      'superadmin'),
+			(401, 'doomed401', 'doomed401', 'doomed401@local.test', 'h', 'Doomed',  'user'),
+			(402, 'owner402',  'owner402',  'owner402@local.test',  'h', 'Owner',   'user')
+	`)
+	if err != nil {
+		t.Fatalf("seed users: %v", err)
+	}
+
+	const (
+		pollPostID   int64 = 600001
+		survListID   int64 = 600010
+		doomedListID int64 = 600011
+		survPackID   int64 = 600020
+		doomedPackID int64 = 600021
+	)
+
+	// Surviving poll owned by 402 with 2 options; doomed user 401 voted on option 0 (vote_count=1).
+	_, err = iso.pool.Exec(ctx, `
+		INSERT INTO posts (id, author_id, body, conversation_id)
+		VALUES ($1, 402, 'Poll question?', $1)
+	`, pollPostID)
+	if err != nil {
+		t.Fatalf("insert poll post: %v", err)
+	}
+	_, err = iso.pool.Exec(ctx, `
+		INSERT INTO polls (post_id, expires_at)
+		VALUES ($1, NOW() + INTERVAL '2 hours')
+	`, pollPostID)
+	if err != nil {
+		t.Fatalf("insert poll: %v", err)
+	}
+	_, err = iso.pool.Exec(ctx, `
+		INSERT INTO poll_options (poll_id, position, label, vote_count)
+		VALUES
+			($1, 0, 'Yes', 1),
+			($1, 1, 'No',  0)
+	`, pollPostID)
+	if err != nil {
+		t.Fatalf("insert poll_options: %v", err)
+	}
+	_, err = iso.pool.Exec(ctx, `
+		INSERT INTO poll_votes (poll_id, user_id, option_position)
+		VALUES ($1, 401, 0)
+	`, pollPostID)
+	if err != nil {
+		t.Fatalf("insert poll_vote: %v", err)
+	}
+
+	// Surviving list owned by 402 (member_count=1 with 401 as member) and doomed list owned by 401.
+	_, err = iso.pool.Exec(ctx, `
+		INSERT INTO lists (id, owner_id, name, member_count)
+		VALUES
+			($1, 402, 'Surviving List', 1),
+			($2, 401, 'Doomed List',    1)
+	`, survListID, doomedListID)
+	if err != nil {
+		t.Fatalf("insert lists: %v", err)
+	}
+	_, err = iso.pool.Exec(ctx, `
+		INSERT INTO list_members (list_id, user_id)
+		VALUES
+			($1, 401),
+			($2, 401)
+	`, survListID, doomedListID)
+	if err != nil {
+		t.Fatalf("insert list_members: %v", err)
+	}
+
+	// Surviving starter pack owned by 402 (member_count=1 with 401 as member) and doomed pack owned by 401.
+	_, err = iso.pool.Exec(ctx, `
+		INSERT INTO starter_packs (id, slug, owner_id, name, member_count)
+		VALUES
+			($1, 'surv-pack-402',   402, 'Surviving Pack', 1),
+			($2, 'doomed-pack-401', 401, 'Doomed Pack',    1)
+	`, survPackID, doomedPackID)
+	if err != nil {
+		t.Fatalf("insert starter_packs: %v", err)
+	}
+	_, err = iso.pool.Exec(ctx, `
+		INSERT INTO starter_pack_members (pack_id, user_id)
+		VALUES
+			($1, 401),
+			($2, 401)
+	`, survPackID, doomedPackID)
+	if err != nil {
+		t.Fatalf("insert starter_pack_members: %v", err)
+	}
+
+	svc, err := New(ctx, iso.pool, t.TempDir(), "", "external", "external", "", 256, false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	svc.SetRedis(iso.rdb)
+
+	if err := svc.DeleteUserAccount(ctx, 400, 401); err != nil {
+		t.Fatalf("DeleteUserAccount: %v", err)
+	}
+
+	var opt0Votes, opt1Votes int
+	if err := iso.pool.QueryRow(ctx, `
+		SELECT vote_count FROM poll_options WHERE poll_id = $1 AND position = 0
+	`, pollPostID).Scan(&opt0Votes); err != nil {
+		t.Fatalf("query poll option 0: %v", err)
+	}
+	if err := iso.pool.QueryRow(ctx, `
+		SELECT vote_count FROM poll_options WHERE poll_id = $1 AND position = 1
+	`, pollPostID).Scan(&opt1Votes); err != nil {
+		t.Fatalf("query poll option 1: %v", err)
+	}
+	if opt0Votes != 0 || opt1Votes != 0 {
+		t.Fatalf("expected poll option vote counts (0, 0) after deleting voter, got (%d, %d)", opt0Votes, opt1Votes)
+	}
+
+	var listMembers int
+	if err := iso.pool.QueryRow(ctx, `SELECT member_count FROM lists WHERE id = $1`, survListID).Scan(&listMembers); err != nil {
+		t.Fatalf("query surviving list: %v", err)
+	}
+	if listMembers != 0 {
+		t.Fatalf("expected surviving list member_count=0 after deleting member, got %d", listMembers)
+	}
+
+	var packMembers int
+	if err := iso.pool.QueryRow(ctx, `SELECT member_count FROM starter_packs WHERE id = $1`, survPackID).Scan(&packMembers); err != nil {
+		t.Fatalf("query surviving starter pack: %v", err)
+	}
+	if packMembers != 0 {
+		t.Fatalf("expected surviving starter_pack member_count=0 after deleting member, got %d", packMembers)
+	}
+}
+
+func TestSuspendAndRestoreUserEvictTimelineAndExploreCaches(t *testing.T) {
+	iso := setupIsolatedDB(t)
+	ctx := context.Background()
+
+	_, err := iso.pool.Exec(ctx, `
+		INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role)
+		VALUES
+			(450, 'sa450',   'sa450',   'sa450@local.test',   'h', 'SA',     'superadmin'),
+			(451, 'susp451', 'susp451', 'susp451@local.test', 'h', 'Susp',   'user'),
+			(452, 'keep452', 'keep452', 'keep452@local.test', 'h', 'Keeper', 'user')
+	`)
+	if err != nil {
+		t.Fatalf("seed users: %v", err)
+	}
+
+	const (
+		suspPostCount       = 505
+		baseSuspPID   int64 = 700000
+		keeperPID     int64 = 799999
+	)
+	for i := 0; i < suspPostCount; i++ {
+		pid := baseSuspPID + int64(i)
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO posts (id, author_id, body, conversation_id)
+			VALUES ($1, 451, 'suspended author post', $1)
+		`, pid); err != nil {
+			t.Fatalf("insert susp post %d: %v", pid, err)
+		}
+	}
+	if _, err := iso.pool.Exec(ctx, `
+		INSERT INTO posts (id, author_id, body, conversation_id)
+		VALUES ($1, 452, 'keeper post', $1)
+	`, keeperPID); err != nil {
+		t.Fatalf("insert keeper post: %v", err)
+	}
+
+	svc, err := New(ctx, iso.pool, t.TempDir(), "", "external", "external", "", 256, false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	svc.SetRedis(iso.rdb)
+
+	// Warm Redis caches prior to suspension.
+	pipe := iso.rdb.Pipeline()
+	pipe.Set(ctx, "user:451", `{"id":451}`, time.Minute)
+	pipe.Set(ctx, "timeline:global:warm", "1", time.Minute)
+	pipe.Set(ctx, "timeline:user:451", "cached", time.Minute)
+	pipe.Set(ctx, "timeline:user:warm:451", "1", time.Minute)
+	pipe.Set(ctx, "explore:active_tags", `[{"tag":"go","post_count":1}]`, time.Minute)
+	for i := 0; i < suspPostCount; i++ {
+		pid := baseSuspPID + int64(i)
+		pipe.ZAdd(ctx, "timeline:global", redis.Z{Score: float64(pid), Member: strconv.FormatInt(pid, 10)})
+	}
+	keeperStr := strconv.FormatInt(keeperPID, 10)
+	pipe.ZAdd(ctx, "timeline:global", redis.Z{Score: float64(keeperPID), Member: keeperStr})
+	if _, err := pipe.Exec(ctx); err != nil {
+		t.Fatalf("seed redis caches: %v", err)
+	}
+
+	if err := svc.SuspendUser(ctx, 450, 451); err != nil {
+		t.Fatalf("SuspendUser: %v", err)
+	}
+
+	// Verify all 505 suspended posts removed from timeline:global while keeper post remains.
+	for i := 0; i < suspPostCount; i++ {
+		pidStr := strconv.FormatInt(baseSuspPID+int64(i), 10)
+		if _, err := iso.rdb.ZScore(ctx, "timeline:global", pidStr).Result(); err != redis.Nil {
+			t.Fatalf("expected suspended post %s removed from timeline:global, got err=%v", pidStr, err)
+		}
+	}
+	if _, err := iso.rdb.ZScore(ctx, "timeline:global", keeperStr).Result(); err != nil {
+		t.Fatalf("expected keeper post %s to remain in timeline:global, got err=%v", keeperStr, err)
+	}
+
+	for _, k := range []string{"user:451", "timeline:global:warm", "timeline:user:451", "timeline:user:warm:451", "explore:active_tags"} {
+		if exists := iso.rdb.Exists(ctx, k).Val(); exists != 0 {
+			t.Fatalf("expected Redis key %s deleted on SuspendUser", k)
+		}
+	}
+
+	// Re-warm keys, then restore user and verify warm + active_tags + user caches are invalidated.
+	pipe = iso.rdb.Pipeline()
+	pipe.Set(ctx, "user:451", `{"id":451,"suspended_at":"2026-01-01T00:00:00Z"}`, time.Minute)
+	pipe.Set(ctx, "timeline:global:warm", "1", time.Minute)
+	pipe.Set(ctx, "timeline:user:warm:451", "1", time.Minute)
+	pipe.Set(ctx, "explore:active_tags", `[]`, time.Minute)
+	if _, err := pipe.Exec(ctx); err != nil {
+		t.Fatalf("re-seed redis caches before restore: %v", err)
+	}
+
+	if err := svc.RestoreUser(ctx, 451); err != nil {
+		t.Fatalf("RestoreUser: %v", err)
+	}
+
+	for _, k := range []string{"user:451", "timeline:global:warm", "timeline:user:warm:451", "explore:active_tags"} {
+		if exists := iso.rdb.Exists(ctx, k).Val(); exists != 0 {
+			t.Fatalf("expected Redis key %s deleted on RestoreUser", k)
+		}
+	}
+}
+
+
 

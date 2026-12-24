@@ -37,6 +37,10 @@ function mergeUniqueIds(primary: string[], secondary: string[]): string[] {
  */
 export function ThreadPage() {
   const { id } = useParams<{ handle?: string; id: string }>();
+  return <ThreadPageContent key={id ?? ''} id={id} />;
+}
+
+function ThreadPageContent({ id }: { id?: string }) {
   const navigate = useNavigate();
 
   const postsById = useAppStore((s) => s.posts);
@@ -58,10 +62,18 @@ export function ThreadPage() {
 
   const focalRef = useRef<HTMLDivElement>(null);
   const hasScrolledRef = useRef<string | null>(null);
+  const threadReqIdRef = useRef(0);
+  const threadAbortRef = useRef<AbortController | null>(null);
 
   const loadThread = useCallback(
-    async (postId: string, signal?: AbortSignal) => {
+    async (postId: string) => {
+      threadAbortRef.current?.abort();
+      const controller = new AbortController();
+      threadAbortRef.current = controller;
+      const reqId = ++threadReqIdRef.current;
+
       setLoading(true);
+      setLoadingMore(false);
       setError(null);
       setNotFound(false);
       setAncestorIds([]);
@@ -71,8 +83,8 @@ export function ThreadPage() {
       setHasMore(false);
 
       try {
-        const res = await api.getThread(postId, undefined, 25, signal);
-        if (signal?.aborted) return;
+        const res = await api.getThread(postId, undefined, 25, controller.signal);
+        if (controller.signal.aborted || reqId !== threadReqIdRef.current) return;
 
         const ancestors = res.ancestors ?? [];
         const replies = res.replies ?? [];
@@ -85,14 +97,17 @@ export function ThreadPage() {
         setNextCursor(res.next_cursor);
         setHasMore(Boolean(res.has_more && res.next_cursor));
       } catch (err) {
-        if (signal?.aborted) return;
+        if (controller.signal.aborted || reqId !== threadReqIdRef.current) return;
         if (isAPIError(err) && err.status === 404) {
           setNotFound(true);
         } else {
           setError(isAPIError(err) ? err.message : 'Could not load post thread.');
         }
       } finally {
-        if (!signal?.aborted) {
+        if (threadAbortRef.current === controller) {
+          threadAbortRef.current = null;
+        }
+        if (!controller.signal.aborted && reqId === threadReqIdRef.current) {
           setLoading(false);
         }
       }
@@ -104,6 +119,9 @@ export function ThreadPage() {
     if (!authChecked) return;
     if (!currentUserId && allowGuestBrowsing === false) return;
     if (!id) {
+      threadAbortRef.current?.abort();
+      threadAbortRef.current = null;
+      threadReqIdRef.current += 1;
       setAncestorIds([]);
       setFocalId(null);
       setReplyIds([]);
@@ -111,13 +129,17 @@ export function ThreadPage() {
       setHasMore(false);
       setNotFound(true);
       setLoading(false);
+      setLoadingMore(false);
       return;
     }
 
     hasScrolledRef.current = null;
-    const controller = new AbortController();
-    void loadThread(id, controller.signal);
-    return () => controller.abort();
+    void loadThread(id);
+    return () => {
+      threadAbortRef.current?.abort();
+      threadAbortRef.current = null;
+      threadReqIdRef.current += 1;
+    };
   }, [authChecked, currentUserId, allowGuestBrowsing, id, loadThread]);
 
   // Smoothly scroll to focal post when ancestors exist
@@ -162,18 +184,30 @@ export function ThreadPage() {
 
   async function handleLoadMoreReplies() {
     if (!id || !nextCursor || loadingMore) return;
+    threadAbortRef.current?.abort();
+    const controller = new AbortController();
+    threadAbortRef.current = controller;
+    const reqId = ++threadReqIdRef.current;
+
     setLoadingMore(true);
     try {
-      const res = await api.getThread(id, nextCursor, 25);
+      const res = await api.getThread(id, nextCursor, 25, controller.signal);
+      if (controller.signal.aborted || reqId !== threadReqIdRef.current) return;
       const replies = res.replies ?? [];
       upsertPosts(replies);
       setReplyIds((prev) => mergeUniqueIds(prev, replies.map((p) => p.id)));
       setNextCursor(res.next_cursor);
       setHasMore(Boolean(res.has_more && res.next_cursor));
     } catch (err) {
+      if (controller.signal.aborted || reqId !== threadReqIdRef.current) return;
       setError(isAPIError(err) ? err.message : 'Could not load more replies.');
     } finally {
-      setLoadingMore(false);
+      if (threadAbortRef.current === controller) {
+        threadAbortRef.current = null;
+      }
+      if (!controller.signal.aborted && reqId === threadReqIdRef.current) {
+        setLoadingMore(false);
+      }
     }
   }
 

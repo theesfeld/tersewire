@@ -12,6 +12,13 @@ import (
 	"github.com/theesfeld/tersewire/internal/model"
 )
 
+// suspendedBatchChecker is optionally implemented by UserStore (e.g. *gizmoduck.Service)
+// so HydratePosts can identify suspended authors from cached user JSON or PostgreSQL
+// even after BatchGetByIDs strips SuspendedAt via PublicCopy.
+type suspendedBatchChecker interface {
+	BatchGetSuspendedIDs(ctx context.Context, ids []int64) (map[int64]bool, error)
+}
+
 // cachedPost is the lean raw post row stored in Redis under post:{id}.
 type cachedPost struct {
 	ID              int64              `json:"id"`
@@ -237,42 +244,83 @@ func (s *Service) HydratePosts(ctx context.Context, postIDs []int64, viewerID *i
 		}
 	}
 
-	// 2. Batch hydrate Authors and in_reply_to_handle, enforce protected-account visibility,
-	//    and apply ShowCountryTag policy to hydrated authors.
-	if s.users != nil && len(allUserIDs) > 0 {
-		userMap, err := s.users.BatchGetByIDs(ctx, allUserIDs)
-		if err != nil {
-			return nil, fmt.Errorf("batch hydrate authors: %w", err)
-		}
-
-		// Collect deleted/missing authors and protected authors other than the viewer themselves.
+	// 2. Batch hydrate Authors and in_reply_to_handle, enforce suspended- and
+	//    protected-account visibility, and apply ShowCountryTag policy to hydrated authors.
+	if len(allUserIDs) > 0 {
 		hiddenAuthors := make(map[int64]struct{})
-		var protectedAuthorIDs []int64
-		for _, uid := range allUserIDs {
-			u := userMap[uid]
-			if u == nil {
-				hiddenAuthors[uid] = struct{}{}
-				continue
-			}
-			if u.IsProtected {
-				if viewerID == nil || *viewerID != uid {
-					protectedAuthorIDs = append(protectedAuthorIDs, uid)
-				}
-			}
-		}
+		var userMap map[int64]*model.User
 
-		if len(protectedAuthorIDs) > 0 {
-			allowed := make(map[int64]bool)
-			if viewerID != nil && s.graph != nil {
-				if fc, ok := s.graph.(followingMapChecker); ok {
-					allowed, err = fc.GetFollowingMap(ctx, *viewerID, protectedAuthorIDs)
-					if err != nil {
-						return nil, fmt.Errorf("check protected author follows: %w", err)
+		if s.users != nil {
+			var err error
+			userMap, err = s.users.BatchGetByIDs(ctx, allUserIDs)
+			if err != nil {
+				return nil, fmt.Errorf("batch hydrate authors: %w", err)
+			}
+
+			// Collect deleted/missing, suspended (stub stores), and protected authors other than the viewer.
+			var protectedAuthorIDs []int64
+			for _, uid := range allUserIDs {
+				u := userMap[uid]
+				if u == nil {
+					hiddenAuthors[uid] = struct{}{}
+					continue
+				}
+				if u.SuspendedAt != nil {
+					hiddenAuthors[uid] = struct{}{}
+					continue
+				}
+				if u.IsProtected {
+					if viewerID == nil || *viewerID != uid {
+						protectedAuthorIDs = append(protectedAuthorIDs, uid)
 					}
 				}
 			}
-			for _, uid := range protectedAuthorIDs {
-				if !allowed[uid] {
+
+			if sc, ok := s.users.(suspendedBatchChecker); ok {
+				suspMap, err := sc.BatchGetSuspendedIDs(ctx, allUserIDs)
+				if err != nil {
+					return nil, fmt.Errorf("check suspended authors: %w", err)
+				}
+				for uid, suspended := range suspMap {
+					if suspended {
+						hiddenAuthors[uid] = struct{}{}
+					}
+				}
+			} else if s.db != nil {
+				suspMap, err := s.querySuspendedUserIDs(ctx, allUserIDs)
+				if err != nil {
+					return nil, fmt.Errorf("check suspended authors fallback: %w", err)
+				}
+				for uid, suspended := range suspMap {
+					if suspended {
+						hiddenAuthors[uid] = struct{}{}
+					}
+				}
+			}
+
+			if len(protectedAuthorIDs) > 0 {
+				allowed := make(map[int64]bool)
+				if viewerID != nil && s.graph != nil {
+					if fc, ok := s.graph.(followingMapChecker); ok {
+						allowed, err = fc.GetFollowingMap(ctx, *viewerID, protectedAuthorIDs)
+						if err != nil {
+							return nil, fmt.Errorf("check protected author follows: %w", err)
+						}
+					}
+				}
+				for _, uid := range protectedAuthorIDs {
+					if !allowed[uid] {
+						hiddenAuthors[uid] = struct{}{}
+					}
+				}
+			}
+		} else if s.db != nil {
+			suspMap, err := s.querySuspendedUserIDs(ctx, allUserIDs)
+			if err != nil {
+				return nil, fmt.Errorf("check suspended authors fallback: %w", err)
+			}
+			for uid, suspended := range suspMap {
+				if suspended {
 					hiddenAuthors[uid] = struct{}{}
 				}
 			}
@@ -303,20 +351,22 @@ func (s *Service) HydratePosts(ctx context.Context, postIDs []int64, viewerID *i
 			}
 		}
 
-		showCountry := s.showCountryTag()
-		for _, p := range allPosts {
-			if u, ok := userMap[p.AuthorID]; ok && u != nil {
-				if !showCountry && u.OriginCountry != "" {
-					cp := *u
-					cp.OriginCountry = ""
-					p.Author = &cp
-				} else {
-					p.Author = u
+		if userMap != nil {
+			showCountry := s.showCountryTag()
+			for _, p := range allPosts {
+				if u, ok := userMap[p.AuthorID]; ok && u != nil {
+					if !showCountry && u.OriginCountry != "" {
+						cp := *u
+						cp.OriginCountry = ""
+						p.Author = &cp
+					} else {
+						p.Author = u
+					}
 				}
-			}
-			if p.InReplyToUserID != nil {
-				if u, ok := userMap[*p.InReplyToUserID]; ok && u != nil {
-					p.InReplyToHandle = u.Handle
+				if p.InReplyToUserID != nil {
+					if u, ok := userMap[*p.InReplyToUserID]; ok && u != nil {
+						p.InReplyToHandle = u.Handle
+					}
 				}
 			}
 		}
@@ -602,3 +652,32 @@ func dedupeInt64(ids []int64) []int64 {
 	}
 	return out
 }
+
+func (s *Service) querySuspendedUserIDs(ctx context.Context, ids []int64) (map[int64]bool, error) {
+	out := make(map[int64]bool)
+	if s.db == nil || len(ids) == 0 {
+		return out, nil
+	}
+	rows, err := s.db.Query(ctx, `
+		SELECT id
+		FROM users
+		WHERE id = ANY($1::bigint[])
+		  AND suspended_at IS NOT NULL
+	`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+

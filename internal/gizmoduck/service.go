@@ -473,6 +473,96 @@ func (s *Service) BatchGetByIDs(ctx context.Context, ids []int64) (map[int64]*mo
 	return result, nil
 }
 
+// BatchGetSuspendedIDs returns the set of user IDs whose accounts are currently suspended
+// (suspended_at IS NOT NULL). Checks cached user:{id} JSON (which preserves SuspendedAt before
+// PublicCopy strips it) via Redis MGET with a single PostgreSQL fallback query for cache misses.
+func (s *Service) BatchGetSuspendedIDs(ctx context.Context, ids []int64) (map[int64]bool, error) {
+	result := make(map[int64]bool)
+	if len(ids) == 0 {
+		return result, nil
+	}
+
+	seen := make(map[int64]struct{}, len(ids))
+	uniqueIDs := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; !dup {
+			seen[id] = struct{}{}
+			uniqueIDs = append(uniqueIDs, id)
+		}
+	}
+	if len(uniqueIDs) == 0 {
+		return result, nil
+	}
+
+	missingIDs := uniqueIDs
+	if s.rdb != nil {
+		keys := make([]string, len(uniqueIDs))
+		for i, id := range uniqueIDs {
+			keys[i] = userCacheKey(id)
+		}
+		vals, err := s.rdb.MGet(ctx, keys...).Result()
+		if err == nil && len(vals) == len(uniqueIDs) {
+			missingIDs = make([]int64, 0)
+			for i, val := range vals {
+				if val == nil {
+					missingIDs = append(missingIDs, uniqueIDs[i])
+					continue
+				}
+				var raw []byte
+				switch v := val.(type) {
+				case string:
+					raw = []byte(v)
+				case []byte:
+					raw = v
+				default:
+					missingIDs = append(missingIDs, uniqueIDs[i])
+					continue
+				}
+				var u model.User
+				if unmarshalErr := json.Unmarshal(raw, &u); unmarshalErr == nil && u.ID == uniqueIDs[i] {
+					if u.SuspendedAt != nil {
+						result[u.ID] = true
+					}
+				} else {
+					missingIDs = append(missingIDs, uniqueIDs[i])
+				}
+			}
+		}
+	}
+
+	if len(missingIDs) == 0 || s.db == nil {
+		return result, nil
+	}
+
+	rows, err := s.db.Query(ctx, `
+		SELECT id
+		FROM users
+		WHERE id = ANY($1::bigint[])
+		  AND suspended_at IS NOT NULL
+	`, missingIDs)
+	if err != nil {
+		return nil, fmt.Errorf("batch get suspended user ids: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var id int64
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			return nil, fmt.Errorf("scan suspended user id: %w", scanErr)
+		}
+		result[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate suspended user ids: %w", err)
+	}
+
+	return result, nil
+}
+
+
 // BatchGetByHandles hydrates users by handle in bulk (case-insensitive, keyed by
 // lowercase handle) using a single PostgreSQL WHERE handle_lower = ANY($1) query
 // for any cache misses — strictly zero N+1 queries.

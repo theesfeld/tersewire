@@ -52,7 +52,7 @@ function mergeUniqueIds(primary: string[], secondary: string[]): string[] {
 export function ListsPage() {
   const { id: listIdParam } = useParams<{ id?: string }>();
   if (listIdParam) {
-    return <ListDetailView listId={listIdParam} />;
+    return <ListDetailView key={listIdParam} listId={listIdParam} />;
   }
   return <ListsIndexView />;
 }
@@ -767,6 +767,10 @@ function ListDetailView({ listId }: { listId: string }) {
   const [deleting, setDeleting] = useState(false);
 
   const sentinelRef = useRef<HTMLDivElement>(null);
+  const metaReqIdRef = useRef(0);
+  const metaAbortRef = useRef<AbortController | null>(null);
+  const timelineReqIdRef = useRef(0);
+  const timelineAbortRef = useRef<AbortController | null>(null);
 
   const isOwner = Boolean(currentUser && list && currentUser.id === list.owner_id);
   const isPinned = Boolean(
@@ -775,10 +779,16 @@ function ListDetailView({ listId }: { listId: string }) {
   const showRss = Boolean(list && !list.is_private && config.enable_rss !== false);
 
   const loadListMeta = useCallback(async () => {
+    metaAbortRef.current?.abort();
+    const controller = new AbortController();
+    metaAbortRef.current = controller;
+    const reqId = ++metaReqIdRef.current;
+
     setLoadingMeta(true);
     setMetaError(null);
     try {
-      const res = await api.getList(listId);
+      const res = await api.getList(listId, controller.signal);
+      if (controller.signal.aborted || reqId !== metaReqIdRef.current) return;
       setList(res.list);
       const listMembers = Array.isArray(res.members) ? res.members : [];
       setMembers(listMembers);
@@ -789,22 +799,35 @@ function ListDetailView({ listId }: { listId: string }) {
         upsertUsers([res.list.owner]);
       }
     } catch (err) {
+      if (controller.signal.aborted || reqId !== metaReqIdRef.current) return;
       setMetaError(isAPIError(err) ? err.message : 'Could not load list.');
     } finally {
-      setLoadingMeta(false);
+      if (metaAbortRef.current === controller) {
+        metaAbortRef.current = null;
+      }
+      if (!controller.signal.aborted && reqId === metaReqIdRef.current) {
+        setLoadingMeta(false);
+      }
     }
   }, [listId, upsertUsers]);
 
   const loadTimeline = useCallback(
     async (mode: 'initial' | 'more', cursor?: string) => {
+      timelineAbortRef.current?.abort();
+      const controller = new AbortController();
+      timelineAbortRef.current = controller;
+      const reqId = ++timelineReqIdRef.current;
+
       if (mode === 'initial') {
         setLoadingPosts(true);
+        setLoadingMore(false);
         setPostsError(null);
       } else {
         setLoadingMore(true);
       }
       try {
-        const page = await api.getListTimeline(listId, cursor, 20);
+        const page = await api.getListTimeline(listId, cursor, 20, controller.signal);
+        if (controller.signal.aborted || reqId !== timelineReqIdRef.current) return;
         const items = page.items ?? [];
         upsertPosts(items);
         const ids = items.map((p) => p.id);
@@ -815,11 +838,18 @@ function ListDetailView({ listId }: { listId: string }) {
         }
         setNextCursor(page.next_cursor);
         setHasMore(Boolean(page.has_more && page.next_cursor));
+        setPostsError(null);
       } catch (err) {
+        if (controller.signal.aborted || reqId !== timelineReqIdRef.current) return;
         setPostsError(isAPIError(err) ? err.message : 'Could not load list timeline.');
       } finally {
-        setLoadingPosts(false);
-        setLoadingMore(false);
+        if (timelineAbortRef.current === controller) {
+          timelineAbortRef.current = null;
+        }
+        if (!controller.signal.aborted && reqId === timelineReqIdRef.current) {
+          setLoadingPosts(false);
+          setLoadingMore(false);
+        }
       }
     },
     [listId, upsertPosts],
@@ -828,6 +858,14 @@ function ListDetailView({ listId }: { listId: string }) {
   useEffect(() => {
     void loadListMeta();
     void loadTimeline('initial');
+    return () => {
+      metaAbortRef.current?.abort();
+      metaAbortRef.current = null;
+      metaReqIdRef.current += 1;
+      timelineAbortRef.current?.abort();
+      timelineAbortRef.current = null;
+      timelineReqIdRef.current += 1;
+    };
   }, [loadListMeta, loadTimeline]);
 
   // Infinite scroll for list timeline
