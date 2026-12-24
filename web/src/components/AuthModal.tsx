@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useId, useState, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { isAPIError } from '../api/client';
 import { countGraphemes } from '../lib/text';
@@ -156,20 +156,50 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
 
   const titleId = useId();
 
-  // Sync active tab, URL invite param, and clear stale errors whenever modal opens
+  const resetAllAuthFormState = useCallback(() => {
+    setIdentifier('');
+    setLoginPassword('');
+    setShowLoginPassword(false);
+    setDisplayName('');
+    setHandle('');
+    setEmail('');
+    setSignupPassword('');
+    setShowSignupPassword(false);
+    setSignupTouched({
+      displayName: false,
+      handle: false,
+      email: false,
+      password: false,
+      inviteCode: false,
+    });
+    setInviteCode('');
+    setTwoFAChallengeToken(null);
+    setTwoFACode('');
+    setErrorMessage(null);
+    setDemoLoadingHandle(null);
+  }, []);
+
+  const handleClose = useCallback(() => {
+    resetAllAuthFormState();
+    onClose();
+  }, [resetAllAuthFormState, onClose]);
+
+  // Sync active tab & URL invite param when opening; wipe all credentials & form state when closed
   useEffect(() => {
-    if (open) {
-      setTab(initialMode);
-      setErrorMessage(null);
-      setDemoLoadingHandle(null);
-      setTwoFAChallengeToken(null);
-      setTwoFACode('');
-      const urlInvite = readInviteFromURL();
-      if (urlInvite) {
-        setInviteCode(urlInvite);
-      }
+    if (!open) {
+      resetAllAuthFormState();
+      return;
     }
-  }, [open, initialMode]);
+    setTab(initialMode);
+    setErrorMessage(null);
+    setDemoLoadingHandle(null);
+    setTwoFAChallengeToken(null);
+    setTwoFACode('');
+    const urlInvite = readInviteFromURL();
+    if (urlInvite) {
+      setInviteCode(urlInvite);
+    }
+  }, [open, initialMode, resetAllAuthFormState]);
 
   // Body scroll lock & Escape handler
   useEffect(() => {
@@ -182,7 +212,7 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
-        onClose();
+        handleClose();
       }
     }
 
@@ -191,7 +221,7 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
       document.body.style.overflow = prevOverflow;
       window.removeEventListener('keydown', handleKeyDown, { capture: true });
     };
-  }, [open, onClose]);
+  }, [open, handleClose]);
 
   if (!open || typeof document === 'undefined') {
     return null;
@@ -264,6 +294,8 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
     try {
       const result = await login(identifier.trim(), loginPassword);
       if (result.requires2FA && result.challengeToken) {
+        setLoginPassword('');
+        setShowLoginPassword(false);
         setTwoFAChallengeToken(result.challengeToken);
         setTwoFACode('');
         return;
@@ -271,6 +303,7 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
       if (result.user) {
         addToast(`Signed in as @${result.user.handle}`);
       }
+      resetAllAuthFormState();
       onClose();
     } catch (err) {
       setErrorMessage(formatBackendError(err, 'Could not sign in. Please try again.'));
@@ -287,9 +320,8 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
     setSubmitting(true);
     try {
       const user = await login2FA(twoFAChallengeToken, twoFACode.trim());
-      setTwoFAChallengeToken(null);
-      setTwoFACode('');
       addToast(`Signed in as @${user.handle}`);
+      resetAllAuthFormState();
       onClose();
     } catch (err) {
       setErrorMessage(
@@ -311,6 +343,8 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
     try {
       const result = await login(demoHandle, DEMO_PASSWORD);
       if (result.requires2FA && result.challengeToken) {
+        setLoginPassword('');
+        setShowLoginPassword(false);
         setTwoFAChallengeToken(result.challengeToken);
         setTwoFACode('');
         return;
@@ -318,6 +352,7 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
       if (result.user) {
         addToast(`Signed in as @${result.user.handle}`);
       }
+      resetAllAuthFormState();
       onClose();
     } catch (err) {
       setErrorMessage(
@@ -354,6 +389,7 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
         invite_code: inviteRequired ? cleanInviteCode : undefined,
       });
       addToast(`Welcome to ${instanceName}, @${user.handle}`);
+      resetAllAuthFormState();
       onClose();
     } catch (err) {
       setErrorMessage(formatBackendError(err, 'Could not create account. Please try again.'));
@@ -374,7 +410,7 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
       role="dialog"
       aria-modal="true"
       aria-labelledby={titleId}
-      onClick={onClose}
+      onClick={handleClose}
       className="tw-fade-in fixed inset-0 z-[100] flex items-center justify-center bg-[var(--bg-backdrop)] p-4 max-[687px]:p-0"
     >
       <div
@@ -385,7 +421,7 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
         <div className="grid h-[53px] shrink-0 grid-cols-[44px_1fr_44px] items-center px-3">
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleClose}
             aria-label="Close"
             className="flex h-[34px] w-[34px] items-center justify-center rounded-full border-0 bg-transparent text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
           >

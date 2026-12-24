@@ -110,12 +110,24 @@ export function AppShell({ children }: AppShellProps) {
   const hasPendingHomePosts = pendingFollowing + effectivePendingLatest > 0;
   const showGuestBanner = authChecked && !currentUser;
 
+  const currentUserId = currentUser?.id ?? null;
+
   // Close menus/drawer on navigation
   useEffect(() => {
     setAccountMenuOpen(false);
     setMobileDrawerOpen(false);
     setSearchFocused(false);
   }, [pathname, location.search]);
+
+  // Clear right-rail search state & menus on sign-in / sign-out transitions
+  useEffect(() => {
+    setSearchQuery('');
+    setSearchFocused(false);
+    setPeopleResults([]);
+    setSearchingPeople(false);
+    setAccountMenuOpen(false);
+    setMobileDrawerOpen(false);
+  }, [currentUserId]);
 
   // Close account popover & search popover on outside click
   useEffect(() => {

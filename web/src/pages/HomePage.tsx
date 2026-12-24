@@ -83,8 +83,18 @@ export function HomePage() {
   const sentinelRef = useRef<HTMLDivElement>(null);
   const markerDividerRef = useRef<HTMLDivElement>(null);
   const requestIdRef = useRef(0);
+  const feedAbortRef = useRef<AbortController | null>(null);
   const currentUserId = currentUser?.id ?? null;
   const followingCount = currentUser?.following_count ?? 0;
+
+  // Abort any in-flight timeline request on unmount
+  useEffect(() => {
+    return () => {
+      feedAbortRef.current?.abort();
+      feedAbortRef.current = null;
+      requestIdRef.current += 1;
+    };
+  }, []);
 
   // Refresh pinned lists whenever signed-in user changes
   useEffect(() => {
@@ -132,11 +142,15 @@ export function HomePage() {
     async (tab: HomeTab, mode: 'initial' | 'refresh' | 'more', cursor?: string) => {
       const state = useAppStore.getState();
       const signedInUser = state.currentUser;
+      const expectedUserId = signedInUser?.id ?? null;
       const latestAllowed = state.config.enable_global_latest_tab !== false;
       if (
+        (!signedInUser && state.config.allow_guest_browsing === false) ||
         (tab === 'latest' && !latestAllowed) ||
         ((tab === 'following' || isListTab(tab)) && !signedInUser)
       ) {
+        feedAbortRef.current?.abort();
+        feedAbortRef.current = null;
         requestIdRef.current += 1;
         setPostIds([]);
         setNextCursor(undefined);
@@ -149,6 +163,9 @@ export function HomePage() {
         return;
       }
 
+      feedAbortRef.current?.abort();
+      const controller = new AbortController();
+      feedAbortRef.current = controller;
       const reqId = ++requestIdRef.current;
 
       if (mode === 'initial') {
@@ -169,14 +186,14 @@ export function HomePage() {
       try {
         const timelinePromise =
           tab === 'following'
-            ? api.getFollowingTimeline(cursor, 20)
+            ? api.getFollowingTimeline(cursor, 20, controller.signal)
             : tab === 'latest'
-              ? api.getLatestTimeline(cursor, 20)
-              : api.getListTimeline(extractListId(tab), cursor, 20);
+              ? api.getLatestTimeline(cursor, 20, controller.signal)
+              : api.getListTimeline(extractListId(tab), cursor, 20, controller.signal);
 
         const markerPromise =
           mode === 'initial' && signedInUser
-            ? api.getTimelineMarker(tab).catch(() => ({ marker: null }))
+            ? api.getTimelineMarker(tab, controller.signal).catch(() => ({ marker: null }))
             : null;
 
         const [page, markerRes] = await Promise.all([
@@ -184,7 +201,13 @@ export function HomePage() {
           markerPromise ?? Promise.resolve(null),
         ]);
 
-        if (reqId !== requestIdRef.current) return;
+        if (
+          controller.signal.aborted ||
+          reqId !== requestIdRef.current ||
+          (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+        ) {
+          return;
+        }
 
         const items = page.items ?? [];
         upsertPosts(items);
@@ -214,13 +237,26 @@ export function HomePage() {
         }
         setError(null);
       } catch (err) {
-        if (reqId !== requestIdRef.current) return;
+        if (
+          controller.signal.aborted ||
+          reqId !== requestIdRef.current ||
+          (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+        ) {
+          return;
+        }
         const message = isAPIError(err)
           ? err.message
           : 'Could not load timeline. Please try again.';
         setError(message);
       } finally {
-        if (reqId === requestIdRef.current) {
+        if (feedAbortRef.current === controller) {
+          feedAbortRef.current = null;
+        }
+        if (
+          !controller.signal.aborted &&
+          reqId === requestIdRef.current &&
+          (useAppStore.getState().currentUser?.id ?? null) === expectedUserId
+        ) {
           setLoading(false);
           setLoadingMore(false);
           setLoadingNew(false);
@@ -235,6 +271,11 @@ export function HomePage() {
     if (!authChecked) return;
     if (activeTab === 'latest' && !showLatestTab) return;
     void fetchFeed(activeTab, 'initial');
+    return () => {
+      feedAbortRef.current?.abort();
+      feedAbortRef.current = null;
+      requestIdRef.current += 1;
+    };
   }, [authChecked, activeTab, showLatestTab, currentUserId, fetchFeed]);
 
   // Optimistically prepend newly created top-level/quote posts (inline or modal)
@@ -308,15 +349,20 @@ export function HomePage() {
 
   async function handleMarkCaughtUp(postId: string) {
     if (!currentUser || savingMarker) return;
+    const expectedUserId = currentUser.id;
     setSavingMarker(true);
     try {
       const { marker } = await api.setTimelineMarker(activeTab, postId);
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       setMarkerPostId(marker?.last_read_post_id ?? postId);
       addToast('Marked caught up');
     } catch (err) {
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       addToast(isAPIError(err) ? err.message : 'Could not save read position', 'error');
     } finally {
-      setSavingMarker(false);
+      if (useAppStore.getState().currentUser?.id === expectedUserId) {
+        setSavingMarker(false);
+      }
     }
   }
 

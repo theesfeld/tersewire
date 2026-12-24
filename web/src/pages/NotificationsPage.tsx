@@ -68,6 +68,11 @@ function NotificationTypeIcon({ type }: { type: NotificationType }) {
  * - Distinct icon per type, Actor avatar & display name (ZERO badges), action copy, timestamp, and post snippet.
  */
 export function NotificationsPage() {
+  const currentUserId = useAppStore((s) => s.currentUser?.id ?? null);
+  return <NotificationsPageContent key={currentUserId ?? 'guest'} />;
+}
+
+function NotificationsPageContent() {
   const navigate = useNavigate();
 
   const currentUser = useAppStore((s) => s.currentUser);
@@ -87,18 +92,37 @@ export function NotificationsPage() {
 
   const sentinelRef = useRef<HTMLDivElement>(null);
   const reqIdRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      reqIdRef.current += 1;
+    };
+  }, []);
 
   const fetchNotifications = useCallback(
     async (activeFilter: NotificationFilter, mode: 'initial' | 'more', cursor?: string) => {
-      if (!useAppStore.getState().currentUser) {
+      const expectedUserId = useAppStore.getState().currentUser?.id;
+      if (!expectedUserId) {
+        abortRef.current?.abort();
+        abortRef.current = null;
+        reqIdRef.current += 1;
         setItems([]);
         setHasMore(false);
         setNextCursor(undefined);
         setLoading(false);
+        setLoadingMore(false);
+        setError(null);
         return;
       }
 
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
       const reqId = ++reqIdRef.current;
+
       if (mode === 'initial') {
         setItems([]);
         setNextCursor(undefined);
@@ -111,8 +135,14 @@ export function NotificationsPage() {
       }
 
       try {
-        const page = await api.getNotifications(activeFilter, cursor, 25);
-        if (reqId !== reqIdRef.current) return;
+        const page = await api.getNotifications(activeFilter, cursor, 25, controller.signal);
+        if (
+          controller.signal.aborted ||
+          reqId !== reqIdRef.current ||
+          useAppStore.getState().currentUser?.id !== expectedUserId
+        ) {
+          return;
+        }
 
         const incoming = page.items ?? [];
         const actors = incoming.map((n) => n.actor).filter(Boolean);
@@ -132,10 +162,23 @@ export function NotificationsPage() {
         setHasMore(Boolean(page.has_more && page.next_cursor));
         setError(null);
       } catch (err) {
-        if (reqId !== reqIdRef.current) return;
+        if (
+          controller.signal.aborted ||
+          reqId !== reqIdRef.current ||
+          useAppStore.getState().currentUser?.id !== expectedUserId
+        ) {
+          return;
+        }
         setError(isAPIError(err) ? err.message : 'Could not load notifications.');
       } finally {
-        if (reqId === reqIdRef.current) {
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+        }
+        if (
+          !controller.signal.aborted &&
+          reqId === reqIdRef.current &&
+          useAppStore.getState().currentUser?.id === expectedUserId
+        ) {
           setLoading(false);
           setLoadingMore(false);
         }
@@ -150,7 +193,15 @@ export function NotificationsPage() {
   useEffect(() => {
     if (!authChecked) return;
     if (!currentUserId) {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      reqIdRef.current += 1;
+      setItems([]);
+      setNextCursor(undefined);
+      setHasMore(false);
+      setError(null);
       setLoading(false);
+      setLoadingMore(false);
       return;
     }
 
@@ -159,6 +210,12 @@ export function NotificationsPage() {
     api.markNotificationsRead().catch(() => {
       // Non-blocking read receipt
     });
+
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      reqIdRef.current += 1;
+    };
   }, [authChecked, currentUserId, filter, fetchNotifications, setUnreadNotifications]);
 
   // Infinite scroll sentinel

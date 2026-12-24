@@ -37,7 +37,8 @@ function mergeUniqueIds(primary: string[], secondary: string[]): string[] {
  */
 export function ThreadPage() {
   const { id } = useParams<{ handle?: string; id: string }>();
-  return <ThreadPageContent key={id ?? ''} id={id} />;
+  const currentUserId = useAppStore((s) => s.currentUser?.id ?? null);
+  return <ThreadPageContent key={`${id ?? ''}:${currentUserId ?? 'guest'}`} id={id} />;
 }
 
 function ThreadPageContent({ id }: { id?: string }) {
@@ -67,6 +68,7 @@ function ThreadPageContent({ id }: { id?: string }) {
 
   const loadThread = useCallback(
     async (postId: string) => {
+      const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
       threadAbortRef.current?.abort();
       const controller = new AbortController();
       threadAbortRef.current = controller;
@@ -84,7 +86,13 @@ function ThreadPageContent({ id }: { id?: string }) {
 
       try {
         const res = await api.getThread(postId, undefined, 25, controller.signal);
-        if (controller.signal.aborted || reqId !== threadReqIdRef.current) return;
+        if (
+          controller.signal.aborted ||
+          reqId !== threadReqIdRef.current ||
+          (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+        ) {
+          return;
+        }
 
         const ancestors = res.ancestors ?? [];
         const replies = res.replies ?? [];
@@ -97,7 +105,13 @@ function ThreadPageContent({ id }: { id?: string }) {
         setNextCursor(res.next_cursor);
         setHasMore(Boolean(res.has_more && res.next_cursor));
       } catch (err) {
-        if (controller.signal.aborted || reqId !== threadReqIdRef.current) return;
+        if (
+          controller.signal.aborted ||
+          reqId !== threadReqIdRef.current ||
+          (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+        ) {
+          return;
+        }
         if (isAPIError(err) && err.status === 404) {
           setNotFound(true);
         } else {
@@ -107,7 +121,11 @@ function ThreadPageContent({ id }: { id?: string }) {
         if (threadAbortRef.current === controller) {
           threadAbortRef.current = null;
         }
-        if (!controller.signal.aborted && reqId === threadReqIdRef.current) {
+        if (
+          !controller.signal.aborted &&
+          reqId === threadReqIdRef.current &&
+          (useAppStore.getState().currentUser?.id ?? null) === expectedUserId
+        ) {
           setLoading(false);
         }
       }
@@ -184,6 +202,7 @@ function ThreadPageContent({ id }: { id?: string }) {
 
   async function handleLoadMoreReplies() {
     if (!id || !nextCursor || loadingMore) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
     threadAbortRef.current?.abort();
     const controller = new AbortController();
     threadAbortRef.current = controller;
@@ -192,20 +211,36 @@ function ThreadPageContent({ id }: { id?: string }) {
     setLoadingMore(true);
     try {
       const res = await api.getThread(id, nextCursor, 25, controller.signal);
-      if (controller.signal.aborted || reqId !== threadReqIdRef.current) return;
+      if (
+        controller.signal.aborted ||
+        reqId !== threadReqIdRef.current ||
+        (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+      ) {
+        return;
+      }
       const replies = res.replies ?? [];
       upsertPosts(replies);
       setReplyIds((prev) => mergeUniqueIds(prev, replies.map((p) => p.id)));
       setNextCursor(res.next_cursor);
       setHasMore(Boolean(res.has_more && res.next_cursor));
     } catch (err) {
-      if (controller.signal.aborted || reqId !== threadReqIdRef.current) return;
+      if (
+        controller.signal.aborted ||
+        reqId !== threadReqIdRef.current ||
+        (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+      ) {
+        return;
+      }
       setError(isAPIError(err) ? err.message : 'Could not load more replies.');
     } finally {
       if (threadAbortRef.current === controller) {
         threadAbortRef.current = null;
       }
-      if (!controller.signal.aborted && reqId === threadReqIdRef.current) {
+      if (
+        !controller.signal.aborted &&
+        reqId === threadReqIdRef.current &&
+        (useAppStore.getState().currentUser?.id ?? null) === expectedUserId
+      ) {
         setLoadingMore(false);
       }
     }

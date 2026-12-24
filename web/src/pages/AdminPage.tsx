@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { api, isAPIError } from '../api/client';
 import { ArrowLeftIcon } from '../components/Icons';
@@ -74,6 +74,11 @@ function isValidAdminTab(raw: string | null): raw is AdminTab {
  * - Strictly operational telemetry (zero user reach/engagement analytics, zero public badges).
  */
 export function AdminPage() {
+  const currentUserId = useAppStore((s) => s.currentUser?.id ?? null);
+  return <AdminPageContent key={currentUserId ?? 'guest'} />;
+}
+
+function AdminPageContent() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -115,58 +120,175 @@ export function AdminPage() {
   const [loadingSettings, setLoadingSettings] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
 
-  const loadOverview = useCallback(async (signal?: AbortSignal) => {
+  const overviewAbortRef = useRef<AbortController | null>(null);
+  const overviewReqIdRef = useRef(0);
+  const settingsAbortRef = useRef<AbortController | null>(null);
+  const settingsReqIdRef = useRef(0);
+
+  // Abort any in-flight admin fetches on unmount
+  useEffect(() => {
+    return () => {
+      overviewAbortRef.current?.abort();
+      overviewAbortRef.current = null;
+      overviewReqIdRef.current += 1;
+      settingsAbortRef.current?.abort();
+      settingsAbortRef.current = null;
+      settingsReqIdRef.current += 1;
+    };
+  }, []);
+
+  const loadOverview = useCallback(async () => {
+    const activeUser = useAppStore.getState().currentUser;
+    if (!activeUser || activeUser.role !== 'superadmin') {
+      overviewAbortRef.current?.abort();
+      overviewAbortRef.current = null;
+      overviewReqIdRef.current += 1;
+      setOverview(null);
+      setOverviewError(null);
+      setLoadingOverview(false);
+      return;
+    }
+
+    const expectedUserId = activeUser.id;
+    overviewAbortRef.current?.abort();
+    const controller = new AbortController();
+    overviewAbortRef.current = controller;
+    const reqId = ++overviewReqIdRef.current;
+
     setLoadingOverview(true);
     setOverviewError(null);
     try {
-      const data = await api.getAdminOverview(signal);
-      if (!signal?.aborted) {
-        setOverview(data);
+      const data = await api.getAdminOverview(controller.signal);
+      const latestUser = useAppStore.getState().currentUser;
+      if (
+        controller.signal.aborted ||
+        reqId !== overviewReqIdRef.current ||
+        latestUser?.id !== expectedUserId ||
+        latestUser.role !== 'superadmin'
+      ) {
+        return;
       }
+      setOverview(data);
     } catch (err) {
-      if (!signal?.aborted) {
-        setOverviewError(isAPIError(err) ? err.message : 'Could not load operational telemetry.');
+      const latestUser = useAppStore.getState().currentUser;
+      if (
+        controller.signal.aborted ||
+        reqId !== overviewReqIdRef.current ||
+        latestUser?.id !== expectedUserId ||
+        latestUser.role !== 'superadmin'
+      ) {
+        return;
       }
+      setOverviewError(isAPIError(err) ? err.message : 'Could not load operational telemetry.');
     } finally {
-      if (!signal?.aborted) {
+      if (overviewAbortRef.current === controller) {
+        overviewAbortRef.current = null;
+      }
+      const latestUser = useAppStore.getState().currentUser;
+      if (
+        !controller.signal.aborted &&
+        reqId === overviewReqIdRef.current &&
+        latestUser?.id === expectedUserId &&
+        latestUser.role === 'superadmin'
+      ) {
         setLoadingOverview(false);
       }
     }
   }, []);
 
-  const loadSettings = useCallback(
-    async (signal?: AbortSignal) => {
-      setLoadingSettings(true);
+  const loadSettings = useCallback(async () => {
+    const activeUser = useAppStore.getState().currentUser;
+    if (!activeUser || activeUser.role !== 'superadmin') {
+      settingsAbortRef.current?.abort();
+      settingsAbortRef.current = null;
+      settingsReqIdRef.current += 1;
+      setSettings(null);
       setSettingsError(null);
-      try {
-        const res = await api.getAdminSettings(signal);
-        if (!signal?.aborted) {
-          setSettings(res.settings);
-          setConfig(res.config);
-        }
-      } catch (err) {
-        if (!signal?.aborted) {
-          setSettingsError(isAPIError(err) ? err.message : 'Could not load instance settings.');
-        }
-      } finally {
-        if (!signal?.aborted) {
-          setLoadingSettings(false);
-        }
+      setLoadingSettings(false);
+      return;
+    }
+
+    const expectedUserId = activeUser.id;
+    settingsAbortRef.current?.abort();
+    const controller = new AbortController();
+    settingsAbortRef.current = controller;
+    const reqId = ++settingsReqIdRef.current;
+
+    setLoadingSettings(true);
+    setSettingsError(null);
+    try {
+      const res = await api.getAdminSettings(controller.signal);
+      const latestUser = useAppStore.getState().currentUser;
+      if (
+        controller.signal.aborted ||
+        reqId !== settingsReqIdRef.current ||
+        latestUser?.id !== expectedUserId ||
+        latestUser.role !== 'superadmin'
+      ) {
+        return;
       }
-    },
-    [setConfig],
-  );
+      setSettings(res.settings);
+      setConfig(res.config);
+    } catch (err) {
+      const latestUser = useAppStore.getState().currentUser;
+      if (
+        controller.signal.aborted ||
+        reqId !== settingsReqIdRef.current ||
+        latestUser?.id !== expectedUserId ||
+        latestUser.role !== 'superadmin'
+      ) {
+        return;
+      }
+      setSettingsError(isAPIError(err) ? err.message : 'Could not load instance settings.');
+    } finally {
+      if (settingsAbortRef.current === controller) {
+        settingsAbortRef.current = null;
+      }
+      const latestUser = useAppStore.getState().currentUser;
+      if (
+        !controller.signal.aborted &&
+        reqId === settingsReqIdRef.current &&
+        latestUser?.id === expectedUserId &&
+        latestUser.role === 'superadmin'
+      ) {
+        setLoadingSettings(false);
+      }
+    }
+  }, [setConfig]);
 
   useEffect(() => {
-    if (!authChecked || !isSuperadmin) return;
-    const controller = new AbortController();
-    void loadOverview(controller.signal);
-    void loadSettings(controller.signal);
-    return () => controller.abort();
+    if (!isSuperadmin) {
+      overviewAbortRef.current?.abort();
+      overviewAbortRef.current = null;
+      overviewReqIdRef.current += 1;
+      settingsAbortRef.current?.abort();
+      settingsAbortRef.current = null;
+      settingsReqIdRef.current += 1;
+      setOverview(null);
+      setSettings(null);
+      setOverviewError(null);
+      setSettingsError(null);
+      setLoadingOverview(false);
+      setLoadingSettings(false);
+      return;
+    }
+    if (!authChecked) return;
+
+    void loadOverview();
+    void loadSettings();
+    return () => {
+      overviewAbortRef.current?.abort();
+      overviewAbortRef.current = null;
+      overviewReqIdRef.current += 1;
+      settingsAbortRef.current?.abort();
+      settingsAbortRef.current = null;
+      settingsReqIdRef.current += 1;
+    };
   }, [authChecked, isSuperadmin, loadOverview, loadSettings]);
 
   const handleSettingsSaved = useCallback(
     (res: { settings: InstanceSettings; config: ServerConfig }) => {
+      if (useAppStore.getState().currentUser?.role !== 'superadmin') return;
       setSettings(res.settings);
       setConfig(res.config);
     },

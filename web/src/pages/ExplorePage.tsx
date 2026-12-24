@@ -43,17 +43,24 @@ function mergeUniqueIds(primary: string[], secondary: string[]): string[] {
  * - ZERO "Top" / algorithmic search tab.
  */
 export function ExplorePage() {
+  const currentUserId = useAppStore((s) => s.currentUser?.id ?? null);
+  return <ExplorePageContent key={currentUserId ?? 'guest'} />;
+}
+
+function ExplorePageContent() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const urlQuery = (searchParams.get('q') ?? '').trim();
 
   const config = useAppStore((s) => s.config);
+  const currentUser = useAppStore((s) => s.currentUser);
   const authChecked = useAppStore((s) => s.authChecked);
   const postsById = useAppStore((s) => s.posts);
   const storeActiveTags = useAppStore((s) => s.activeTags);
   const upsertPosts = useAppStore((s) => s.upsertPosts);
   const upsertUsers = useAppStore((s) => s.upsertUsers);
 
+  const currentUserId = currentUser?.id ?? null;
   const globalLatestEnabled = config.enable_global_latest_tab !== false;
 
   const [inputValue, setInputValue] = useState(urlQuery);
@@ -83,7 +90,21 @@ export function ExplorePage() {
   const inputRef = useRef<HTMLInputElement>(null);
   const sentinelRef = useRef<HTMLDivElement>(null);
   const postReqIdRef = useRef(0);
+  const postAbortRef = useRef<AbortController | null>(null);
   const peopleReqIdRef = useRef(0);
+  const peopleAbortRef = useRef<AbortController | null>(null);
+
+  // Abort any in-flight requests on unmount
+  useEffect(() => {
+    return () => {
+      postAbortRef.current?.abort();
+      postAbortRef.current = null;
+      postReqIdRef.current += 1;
+      peopleAbortRef.current?.abort();
+      peopleAbortRef.current = null;
+      peopleReqIdRef.current += 1;
+    };
+  }, []);
 
   // Sync URL query param into input box
   useEffect(() => {
@@ -100,28 +121,47 @@ export function ExplorePage() {
   // Fetch active tags when on /explore (empty query)
   useEffect(() => {
     if (urlQuery) return;
+    if (!authChecked) return;
+    if (!currentUserId && config.allow_guest_browsing === false) return;
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
     const controller = new AbortController();
     setLoadingTags(true);
     api
       .getActiveTags(10, controller.signal)
       .then((res) => {
-        if (!controller.signal.aborted) {
-          setTags(Array.isArray(res.tags) ? res.tags : []);
-          setLoadingTags(false);
+        if (
+          controller.signal.aborted ||
+          (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+        ) {
+          return;
         }
+        setTags(Array.isArray(res.tags) ? res.tags : []);
+        setLoadingTags(false);
       })
       .catch(() => {
-        if (!controller.signal.aborted) {
-          setLoadingTags(false);
+        if (
+          controller.signal.aborted ||
+          (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+        ) {
+          return;
         }
+        setLoadingTags(false);
       });
 
     return () => controller.abort();
-  }, [urlQuery]);
+  }, [urlQuery, authChecked, currentUserId, config.allow_guest_browsing]);
 
   const fetchPosts = useCallback(
     async (query: string, mode: 'initial' | 'more', cursor?: string) => {
-      if (!query && useAppStore.getState().config.enable_global_latest_tab === false) {
+      const state = useAppStore.getState();
+      const expectedUserId = state.currentUser?.id ?? null;
+
+      if (
+        (!expectedUserId && state.config.allow_guest_browsing === false) ||
+        (!query && state.config.enable_global_latest_tab === false)
+      ) {
+        postAbortRef.current?.abort();
+        postAbortRef.current = null;
         postReqIdRef.current += 1;
         setPostIds([]);
         setPostCursor(undefined);
@@ -132,7 +172,11 @@ export function ExplorePage() {
         return;
       }
 
+      postAbortRef.current?.abort();
+      const controller = new AbortController();
+      postAbortRef.current = controller;
       const reqId = ++postReqIdRef.current;
+
       if (mode === 'initial') {
         setPostIds([]);
         setPostCursor(undefined);
@@ -146,10 +190,16 @@ export function ExplorePage() {
 
       try {
         const page = query
-          ? await api.searchPosts(query, cursor, 20)
-          : await api.getLatestTimeline(cursor, 20);
+          ? await api.searchPosts(query, cursor, 20, controller.signal)
+          : await api.getLatestTimeline(cursor, 20, controller.signal);
 
-        if (reqId !== postReqIdRef.current) return;
+        if (
+          controller.signal.aborted ||
+          reqId !== postReqIdRef.current ||
+          (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+        ) {
+          return;
+        }
 
         const items = page.items ?? [];
         upsertPosts(items);
@@ -164,10 +214,23 @@ export function ExplorePage() {
         setPostHasMore(Boolean(page.has_more && page.next_cursor));
         setPostError(null);
       } catch (err) {
-        if (reqId !== postReqIdRef.current) return;
+        if (
+          controller.signal.aborted ||
+          reqId !== postReqIdRef.current ||
+          (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+        ) {
+          return;
+        }
         setPostError(isAPIError(err) ? err.message : 'Could not load posts.');
       } finally {
-        if (reqId === postReqIdRef.current) {
+        if (postAbortRef.current === controller) {
+          postAbortRef.current = null;
+        }
+        if (
+          !controller.signal.aborted &&
+          reqId === postReqIdRef.current &&
+          (useAppStore.getState().currentUser?.id ?? null) === expectedUserId
+        ) {
           setLoadingPosts(false);
           setLoadingMorePosts(false);
         }
@@ -179,7 +242,26 @@ export function ExplorePage() {
   const fetchPeople = useCallback(
     async (query: string, mode: 'initial' | 'more', cursor?: string) => {
       if (!query) return;
+      const state = useAppStore.getState();
+      const expectedUserId = state.currentUser?.id ?? null;
+      if (!expectedUserId && state.config.allow_guest_browsing === false) {
+        peopleAbortRef.current?.abort();
+        peopleAbortRef.current = null;
+        peopleReqIdRef.current += 1;
+        setPeople([]);
+        setPeopleCursor(undefined);
+        setPeopleHasMore(false);
+        setLoadingPeople(false);
+        setLoadingMorePeople(false);
+        setPeopleError(null);
+        return;
+      }
+
+      peopleAbortRef.current?.abort();
+      const controller = new AbortController();
+      peopleAbortRef.current = controller;
       const reqId = ++peopleReqIdRef.current;
+
       if (mode === 'initial') {
         setPeople([]);
         setPeopleCursor(undefined);
@@ -192,8 +274,14 @@ export function ExplorePage() {
       }
 
       try {
-        const page = await api.searchPeople(query, cursor, 20);
-        if (reqId !== peopleReqIdRef.current) return;
+        const page = await api.searchPeople(query, cursor, 20, controller.signal);
+        if (
+          controller.signal.aborted ||
+          reqId !== peopleReqIdRef.current ||
+          (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+        ) {
+          return;
+        }
 
         const items = page.items ?? [];
         upsertUsers(items);
@@ -210,10 +298,23 @@ export function ExplorePage() {
         setPeopleHasMore(Boolean(page.has_more && page.next_cursor));
         setPeopleError(null);
       } catch (err) {
-        if (reqId !== peopleReqIdRef.current) return;
+        if (
+          controller.signal.aborted ||
+          reqId !== peopleReqIdRef.current ||
+          (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+        ) {
+          return;
+        }
         setPeopleError(isAPIError(err) ? err.message : 'Could not search accounts.');
       } finally {
-        if (reqId === peopleReqIdRef.current) {
+        if (peopleAbortRef.current === controller) {
+          peopleAbortRef.current = null;
+        }
+        if (
+          !controller.signal.aborted &&
+          reqId === peopleReqIdRef.current &&
+          (useAppStore.getState().currentUser?.id ?? null) === expectedUserId
+        ) {
           setLoadingPeople(false);
           setLoadingMorePeople(false);
         }
@@ -224,9 +325,13 @@ export function ExplorePage() {
 
   // Trigger fetch on query or tab changes
   useEffect(() => {
+    if (!authChecked) return;
+    if (!currentUserId && config.allow_guest_browsing === false) return;
+
     if (!urlQuery) {
-      if (!authChecked) return;
       if (!globalLatestEnabled) {
+        postAbortRef.current?.abort();
+        postAbortRef.current = null;
         postReqIdRef.current += 1;
         setPostIds([]);
         setPostCursor(undefined);
@@ -237,15 +342,30 @@ export function ExplorePage() {
         return;
       }
       void fetchPosts('', 'initial');
-      return;
-    }
-
-    if (searchTab === 'latest') {
+    } else if (searchTab === 'latest') {
       void fetchPosts(urlQuery, 'initial');
     } else {
       void fetchPeople(urlQuery, 'initial');
     }
-  }, [urlQuery, searchTab, authChecked, globalLatestEnabled, fetchPosts, fetchPeople]);
+
+    return () => {
+      postAbortRef.current?.abort();
+      postAbortRef.current = null;
+      postReqIdRef.current += 1;
+      peopleAbortRef.current?.abort();
+      peopleAbortRef.current = null;
+      peopleReqIdRef.current += 1;
+    };
+  }, [
+    urlQuery,
+    searchTab,
+    authChecked,
+    currentUserId,
+    config.allow_guest_browsing,
+    globalLatestEnabled,
+    fetchPosts,
+    fetchPeople,
+  ]);
 
   // Infinite scroll sentinel
   const activeHasMore =

@@ -191,6 +191,11 @@ function SettingsInlineError({ message }: { message: string }) {
  * - Staff Control Plane links + Account & Guarantees + Session Control
  */
 export function SettingsPage() {
+  const currentUserId = useAppStore((s) => s.currentUser?.id ?? null);
+  return <SettingsPageContent key={currentUserId ?? 'guest'} />;
+}
+
+function SettingsPageContent() {
   const navigate = useNavigate();
 
   const config = useAppStore((s) => s.config);
@@ -274,7 +279,8 @@ export function SettingsPage() {
 
   const loadSafetyLists = useCallback(
     async (signal?: AbortSignal) => {
-      if (!useAppStore.getState().currentUser) {
+      const expectedUserId = useAppStore.getState().currentUser?.id;
+      if (!expectedUserId) {
         setMutedUsers([]);
         setBlockedUsers([]);
         return;
@@ -287,7 +293,7 @@ export function SettingsPage() {
           api.getMutedUsers(undefined, 50, signal),
           api.getBlockedUsers(undefined, 50, signal),
         ]);
-        if (signal?.aborted) return;
+        if (signal?.aborted || useAppStore.getState().currentUser?.id !== expectedUserId) return;
 
         const muted = (mutedRes.items ?? []).map((u) => ({ ...u, is_muting: true }));
         const blocked = (blockedRes.items ?? []).map((u) => ({ ...u, is_blocking: true }));
@@ -295,10 +301,10 @@ export function SettingsPage() {
         setMutedUsers(muted);
         setBlockedUsers(blocked);
       } catch (err) {
-        if (signal?.aborted) return;
+        if (signal?.aborted || useAppStore.getState().currentUser?.id !== expectedUserId) return;
         setSafetyError(isAPIError(err) ? err.message : 'Could not load muted & blocked accounts.');
       } finally {
-        if (!signal?.aborted) {
+        if (!signal?.aborted && useAppStore.getState().currentUser?.id === expectedUserId) {
           setLoadingSafety(false);
         }
       }
@@ -308,7 +314,8 @@ export function SettingsPage() {
 
   const loadFollowRequests = useCallback(
     async (signal?: AbortSignal) => {
-      if (!useAppStore.getState().currentUser) {
+      const expectedUserId = useAppStore.getState().currentUser?.id;
+      if (!expectedUserId) {
         setFollowRequests([]);
         return;
       }
@@ -317,7 +324,7 @@ export function SettingsPage() {
       setFollowRequestsError(null);
       try {
         const res = await api.listFollowRequests(signal);
-        if (signal?.aborted) return;
+        if (signal?.aborted || useAppStore.getState().currentUser?.id !== expectedUserId) return;
         const list = res.requests ?? [];
         const requesters = list
           .map((r) => r.requester)
@@ -327,12 +334,12 @@ export function SettingsPage() {
         }
         setFollowRequests(list);
       } catch (err) {
-        if (signal?.aborted) return;
+        if (signal?.aborted || useAppStore.getState().currentUser?.id !== expectedUserId) return;
         setFollowRequestsError(
           isAPIError(err) ? err.message : 'Could not load pending follow requests.',
         );
       } finally {
-        if (!signal?.aborted) {
+        if (!signal?.aborted && useAppStore.getState().currentUser?.id === expectedUserId) {
           setLoadingFollowRequests(false);
         }
       }
@@ -341,7 +348,8 @@ export function SettingsPage() {
   );
 
   const loadMutedWords = useCallback(async (signal?: AbortSignal) => {
-    if (!useAppStore.getState().currentUser) {
+    const expectedUserId = useAppStore.getState().currentUser?.id;
+    if (!expectedUserId) {
       setMutedWords([]);
       return;
     }
@@ -350,13 +358,13 @@ export function SettingsPage() {
     setMutedWordsError(null);
     try {
       const res = await api.listMutedWords(signal);
-      if (signal?.aborted) return;
+      if (signal?.aborted || useAppStore.getState().currentUser?.id !== expectedUserId) return;
       setMutedWords(res.muted_words ?? []);
     } catch (err) {
-      if (signal?.aborted) return;
+      if (signal?.aborted || useAppStore.getState().currentUser?.id !== expectedUserId) return;
       setMutedWordsError(isAPIError(err) ? err.message : 'Could not load muted words.');
     } finally {
-      if (!signal?.aborted) {
+      if (!signal?.aborted && useAppStore.getState().currentUser?.id === expectedUserId) {
         setLoadingMutedWords(false);
       }
     }
@@ -383,10 +391,11 @@ export function SettingsPage() {
     return () => controller.abort();
   }, [authChecked, currentUserId, loadSafetyLists, loadFollowRequests, loadMutedWords]);
 
-  async function refreshCurrentUser() {
+  async function refreshCurrentUser(expectedUserId: string) {
     try {
       const me = await api.getMe();
-      if (me) {
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
+      if (me && me.id === expectedUserId) {
         setCurrentUser(me);
       }
     } catch {
@@ -400,6 +409,7 @@ export function SettingsPage() {
     event.preventDefault();
     if (!currentUser || savingPrivacy) return;
 
+    const expectedUserId = currentUser.id;
     setSavingPrivacy(true);
     setPrivacyError(null);
     try {
@@ -417,49 +427,63 @@ export function SettingsPage() {
         patch.dm_policy = dmPolicy;
       }
       const res = await api.updateAccountSettings(patch);
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       setCurrentUser(res.user);
       addToast('Privacy settings saved');
     } catch (err) {
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       setPrivacyError(isAPIError(err) ? err.message : 'Could not save privacy settings.');
     } finally {
-      setSavingPrivacy(false);
+      if (useAppStore.getState().currentUser?.id === expectedUserId) {
+        setSavingPrivacy(false);
+      }
     }
   }
 
   async function handleApproveFollowRequest(req: FollowRequest) {
+    const expectedUserId = currentUser?.id;
     const handle = req.requester?.handle;
-    if (!handle || actingRequestHandle) return;
+    if (!expectedUserId || !handle || actingRequestHandle) return;
     setActingRequestHandle(handle);
     setFollowRequestsError(null);
     try {
       await api.approveFollowRequest(handle);
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       setFollowRequests((prev) => prev.filter((item) => item.requester_id !== req.requester_id));
       addToast(`Approved @${handle}'s follow request`);
-      void refreshCurrentUser();
+      void refreshCurrentUser(expectedUserId);
     } catch (err) {
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       setFollowRequestsError(
         isAPIError(err) ? err.message : `Could not approve @${handle}'s request.`,
       );
     } finally {
-      setActingRequestHandle(null);
+      if (useAppStore.getState().currentUser?.id === expectedUserId) {
+        setActingRequestHandle(null);
+      }
     }
   }
 
   async function handleDeclineFollowRequest(req: FollowRequest) {
+    const expectedUserId = currentUser?.id;
     const handle = req.requester?.handle;
-    if (!handle || actingRequestHandle) return;
+    if (!expectedUserId || !handle || actingRequestHandle) return;
     setActingRequestHandle(handle);
     setFollowRequestsError(null);
     try {
       await api.declineFollowRequest(handle);
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       setFollowRequests((prev) => prev.filter((item) => item.requester_id !== req.requester_id));
       addToast(`Declined @${handle}'s follow request`);
     } catch (err) {
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       setFollowRequestsError(
         isAPIError(err) ? err.message : `Could not decline @${handle}'s request.`,
       );
     } finally {
-      setActingRequestHandle(null);
+      if (useAppStore.getState().currentUser?.id === expectedUserId) {
+        setActingRequestHandle(null);
+      }
     }
   }
 
@@ -467,17 +491,22 @@ export function SettingsPage() {
 
   async function handleBegin2FA() {
     if (!currentUser || starting2FA) return;
+    const expectedUserId = currentUser.id;
     setStarting2FA(true);
     setTwoFAError(null);
     setRecoveryCodes(null);
     try {
       const res = await api.begin2FASetup();
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       setTotpSetup(res);
       setConfirmCode('');
     } catch (err) {
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       setTwoFAError(isAPIError(err) ? err.message : 'Could not start 2FA enrollment.');
     } finally {
-      setStarting2FA(false);
+      if (useAppStore.getState().currentUser?.id === expectedUserId) {
+        setStarting2FA(false);
+      }
     }
   }
 
@@ -490,20 +519,26 @@ export function SettingsPage() {
       return;
     }
 
+    const expectedUserId = currentUser.id;
     setConfirming2FA(true);
     setTwoFAError(null);
     try {
       const res = await api.confirm2FASetup(trimmed);
+      const latestUser = useAppStore.getState().currentUser;
+      if (latestUser?.id !== expectedUserId) return;
       setRecoveryCodes(res.recovery_codes ?? []);
       setTotpSetup(null);
       setConfirmCode('');
-      setCurrentUser({ ...currentUser, totp_enabled: true });
+      setCurrentUser({ ...latestUser, totp_enabled: true });
       addToast('Two-factor authentication enabled');
-      void refreshCurrentUser();
+      void refreshCurrentUser(expectedUserId);
     } catch (err) {
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       setTwoFAError(isAPIError(err) ? err.message : 'Invalid verification code. Try again.');
     } finally {
-      setConfirming2FA(false);
+      if (useAppStore.getState().currentUser?.id === expectedUserId) {
+        setConfirming2FA(false);
+      }
     }
   }
 
@@ -520,21 +555,27 @@ export function SettingsPage() {
       return;
     }
 
+    const expectedUserId = currentUser.id;
     setDisabling2FA(true);
     setTwoFAError(null);
     try {
       await api.disable2FA(disablePassword, trimmedCode);
-      setCurrentUser({ ...currentUser, totp_enabled: false });
+      const latestUser = useAppStore.getState().currentUser;
+      if (latestUser?.id !== expectedUserId) return;
+      setCurrentUser({ ...latestUser, totp_enabled: false });
       setDisablePassword('');
       setDisableCode('');
       setShowDisable2FA(false);
       setRecoveryCodes(null);
       addToast('Two-factor authentication disabled');
-      void refreshCurrentUser();
+      void refreshCurrentUser(expectedUserId);
     } catch (err) {
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       setTwoFAError(isAPIError(err) ? err.message : 'Could not disable 2FA.');
     } finally {
-      setDisabling2FA(false);
+      if (useAppStore.getState().currentUser?.id === expectedUserId) {
+        setDisabling2FA(false);
+      }
     }
   }
 
@@ -582,6 +623,7 @@ export function SettingsPage() {
       return;
     }
 
+    const expectedUserId = currentUser.id;
     setAddingMutedWord(true);
     setMutedWordsError(null);
     try {
@@ -592,6 +634,7 @@ export function SettingsPage() {
         scope: newScope,
         duration_hours: durationHours,
       });
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       if (res.muted_word) {
         setMutedWords((prev) => [
           res.muted_word,
@@ -601,31 +644,42 @@ export function SettingsPage() {
       setNewPhrase('');
       addToast('Muted word added');
     } catch (err) {
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       setMutedWordsError(isAPIError(err) ? err.message : 'Could not add muted word.');
     } finally {
-      setAddingMutedWord(false);
+      if (useAppStore.getState().currentUser?.id === expectedUserId) {
+        setAddingMutedWord(false);
+      }
     }
   }
 
   async function handleDeleteMutedWord(word: MutedWord) {
-    if (removingMutedWordId) return;
+    const expectedUserId = currentUser?.id;
+    if (!expectedUserId || removingMutedWordId) return;
     setRemovingMutedWordId(word.id);
     setMutedWordsError(null);
     try {
       await api.deleteMutedWord(word.id);
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       setMutedWords((prev) => prev.filter((w) => w.id !== word.id));
       addToast('Muted word removed');
     } catch (err) {
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       setMutedWordsError(isAPIError(err) ? err.message : 'Could not remove muted word.');
     } finally {
-      setRemovingMutedWordId(null);
+      if (useAppStore.getState().currentUser?.id === expectedUserId) {
+        setRemovingMutedWordId(null);
+      }
     }
   }
 
   /* ---- Muted / Blocked Account Handlers ---- */
 
   async function handleUnmute(user: User) {
+    const expectedUserId = currentUser?.id;
+    if (!expectedUserId) return;
     await toggleMute(user.handle);
+    if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
     const updated = useAppStore.getState().usersByHandle[user.handle.toLowerCase()];
     if (!updated?.is_muting) {
       setMutedUsers((prev) => prev.filter((u) => u.id !== user.id));
@@ -633,7 +687,10 @@ export function SettingsPage() {
   }
 
   async function handleUnblock(user: User) {
+    const expectedUserId = currentUser?.id;
+    if (!expectedUserId) return;
     await toggleBlock(user.handle);
+    if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
     const updated = useAppStore.getState().usersByHandle[user.handle.toLowerCase()];
     if (!updated?.is_blocking) {
       setBlockedUsers((prev) => prev.filter((u) => u.id !== user.id));
@@ -644,17 +701,22 @@ export function SettingsPage() {
 
   async function handleExportAccount() {
     if (!currentUser || exportingData) return;
+    const expectedUserId = currentUser.id;
     setExportingData(true);
     setExportError(null);
     try {
       await api.downloadAccountExport();
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       addToast('Account archive downloaded');
     } catch (err) {
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       const msg = isAPIError(err) ? err.message : 'Could not download account archive.';
       setExportError(msg);
       addToast(msg, 'error');
     } finally {
-      setExportingData(false);
+      if (useAppStore.getState().currentUser?.id === expectedUserId) {
+        setExportingData(false);
+      }
     }
   }
 
@@ -1017,10 +1079,10 @@ export function SettingsPage() {
             offline by this server.
           </p>
 
-          {twoFAError && <SettingsInlineError message={twoFAError} />}
+          {Boolean(currentUser) && twoFAError && <SettingsInlineError message={twoFAError} />}
 
           {/* One-time Recovery Codes Panel (shown right after confirming 2FA) */}
-          {recoveryCodes && recoveryCodes.length > 0 && (
+          {Boolean(currentUser) && recoveryCodes && recoveryCodes.length > 0 && (
             <div className="mt-4 rounded-[14px] border border-[var(--warning)]/50 bg-[var(--bg-secondary)] p-4">
               <div className="text-[14px] font-extrabold text-[var(--warning)]">
                 Save your one-time recovery codes now
@@ -1552,7 +1614,7 @@ export function SettingsPage() {
           lists, muted words, followers, and following.
         </p>
 
-        {exportError && <SettingsInlineError message={exportError} />}
+        {Boolean(currentUser) && exportError && <SettingsInlineError message={exportError} />}
 
         {!currentUser ? (
           <p className="mb-0 mt-3 text-[14px] text-[var(--text-secondary)]">

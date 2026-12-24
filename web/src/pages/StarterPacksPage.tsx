@@ -43,10 +43,12 @@ function parseMemberHandles(raw: string): string[] {
  */
 export function StarterPacksPage() {
   const { slug } = useParams<{ slug?: string }>();
+  const currentUserId = useAppStore((s) => s.currentUser?.id ?? null);
+  const userKey = currentUserId ?? 'guest';
   if (slug) {
-    return <StarterPackDetailView key={slug} slug={slug} />;
+    return <StarterPackDetailView key={`${slug}:${userKey}`} slug={slug} />;
   }
-  return <StarterPacksIndexView />;
+  return <StarterPacksIndexView key={userKey} />;
 }
 
 /* ============================================================================
@@ -76,26 +78,63 @@ function StarterPacksIndexView() {
   const [searchTerm, setSearchTerm] = useState('');
   const [searchResults, setSearchResults] = useState<User[]>([]);
 
+  const packsAbortRef = useRef<AbortController | null>(null);
+  const packsReqIdRef = useRef(0);
+
   const parsedHandles = useMemo(() => parseMemberHandles(handlesText), [handlesText]);
 
   const loadPacks = useCallback(async () => {
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
+    packsAbortRef.current?.abort();
+    const controller = new AbortController();
+    packsAbortRef.current = controller;
+    const reqId = ++packsReqIdRef.current;
+
     setLoading(true);
     setError(null);
     try {
-      const { starter_packs } = await api.listStarterPacks();
+      const { starter_packs } = await api.listStarterPacks(controller.signal);
+      if (
+        controller.signal.aborted ||
+        reqId !== packsReqIdRef.current ||
+        (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+      ) {
+        return;
+      }
       const list = Array.isArray(starter_packs) ? starter_packs : [];
       const owners = list.map((p) => p.owner).filter((u): u is User => Boolean(u));
       if (owners.length > 0) upsertUsers(owners);
       setPacks(list);
     } catch (err) {
+      if (
+        controller.signal.aborted ||
+        reqId !== packsReqIdRef.current ||
+        (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+      ) {
+        return;
+      }
       setError(isAPIError(err) ? err.message : 'Could not load Starter Packs.');
     } finally {
-      setLoading(false);
+      if (packsAbortRef.current === controller) {
+        packsAbortRef.current = null;
+      }
+      if (
+        !controller.signal.aborted &&
+        reqId === packsReqIdRef.current &&
+        (useAppStore.getState().currentUser?.id ?? null) === expectedUserId
+      ) {
+        setLoading(false);
+      }
     }
   }, [upsertUsers]);
 
   useEffect(() => {
     void loadPacks();
+    return () => {
+      packsAbortRef.current?.abort();
+      packsAbortRef.current = null;
+      packsReqIdRef.current += 1;
+    };
   }, [loadPacks]);
 
   // Escape dismissal for Create modal
@@ -122,12 +161,16 @@ function StarterPacksIndexView() {
       setSearchResults([]);
       return;
     }
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
       api
         .searchPeople(clean, undefined, 5, controller.signal)
         .then((page) => {
-          if (!controller.signal.aborted) {
+          if (
+            !controller.signal.aborted &&
+            (useAppStore.getState().currentUser?.id ?? null) === expectedUserId
+          ) {
             const added = new Set(parsedHandles.map((h) => h.toLowerCase()));
             setSearchResults(
               (page.items ?? []).filter((u) => !added.has(u.handle.toLowerCase())),
@@ -135,7 +178,12 @@ function StarterPacksIndexView() {
           }
         })
         .catch(() => {
-          if (!controller.signal.aborted) setSearchResults([]);
+          if (
+            !controller.signal.aborted &&
+            (useAppStore.getState().currentUser?.id ?? null) === expectedUserId
+          ) {
+            setSearchResults([]);
+          }
         });
     }, 180);
     return () => {
@@ -156,7 +204,8 @@ function StarterPacksIndexView() {
 
   async function handleCreatePack(event: FormEvent) {
     event.preventDefault();
-    if (creating) return;
+    const expectedUserId = currentUser?.id;
+    if (!expectedUserId || creating) return;
     const trimmedName = name.trim();
     if (!trimmedName) {
       setCreateError('Pack name is required.');
@@ -175,6 +224,7 @@ function StarterPacksIndexView() {
         description: description.trim(),
         member_handles: parsedHandles,
       });
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       setCreateOpen(false);
       setName('');
       setDescription('');
@@ -183,10 +233,13 @@ function StarterPacksIndexView() {
       addToast(`Created Starter Pack "${starter_pack.name}"`);
       navigate(`/starter-packs/${encodeURIComponent(starter_pack.slug)}`);
     } catch (err) {
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       const msg = isAPIError(err) ? err.message : 'Could not create Starter Pack.';
       setCreateError(msg);
     } finally {
-      setCreating(false);
+      if (useAppStore.getState().currentUser?.id === expectedUserId) {
+        setCreating(false);
+      }
     }
   }
 
@@ -520,6 +573,7 @@ function StarterPackDetailView({ slug }: { slug: string }) {
   const packAbortRef = useRef<AbortController | null>(null);
 
   const loadPack = useCallback(async () => {
+    const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
     packAbortRef.current?.abort();
     const controller = new AbortController();
     packAbortRef.current = controller;
@@ -529,7 +583,13 @@ function StarterPackDetailView({ slug }: { slug: string }) {
     setError(null);
     try {
       const { starter_pack } = await api.getStarterPack(slug, controller.signal);
-      if (controller.signal.aborted || reqId !== packReqIdRef.current) return;
+      if (
+        controller.signal.aborted ||
+        reqId !== packReqIdRef.current ||
+        (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+      ) {
+        return;
+      }
       setPack(starter_pack);
       if (starter_pack.owner) {
         upsertUsers([starter_pack.owner], false);
@@ -538,13 +598,23 @@ function StarterPackDetailView({ slug }: { slug: string }) {
         upsertUsers(starter_pack.members, true);
       }
     } catch (err) {
-      if (controller.signal.aborted || reqId !== packReqIdRef.current) return;
+      if (
+        controller.signal.aborted ||
+        reqId !== packReqIdRef.current ||
+        (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+      ) {
+        return;
+      }
       setError(isAPIError(err) ? err.message : 'Starter Pack not found.');
     } finally {
       if (packAbortRef.current === controller) {
         packAbortRef.current = null;
       }
-      if (!controller.signal.aborted && reqId === packReqIdRef.current) {
+      if (
+        !controller.signal.aborted &&
+        reqId === packReqIdRef.current &&
+        (useAppStore.getState().currentUser?.id ?? null) === expectedUserId
+      ) {
         setLoading(false);
       }
     }
@@ -583,10 +653,13 @@ function StarterPackDetailView({ slug }: { slug: string }) {
     }
     if (followingAll) return;
 
+    const expectedUserId = currentUser.id;
     setFollowingAll(true);
     setFollowAllResult(null);
     try {
       const res = await api.followAllStarterPack(pack.slug);
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
+
       const followed = res.followed ?? 0;
       const requested = res.requested ?? 0;
 
@@ -614,7 +687,13 @@ function StarterPackDetailView({ slug }: { slug: string }) {
         pack.slug,
         refreshController.signal,
       );
-      if (refreshController.signal.aborted || refreshReqId !== packReqIdRef.current) return;
+      if (
+        refreshController.signal.aborted ||
+        refreshReqId !== packReqIdRef.current ||
+        useAppStore.getState().currentUser?.id !== expectedUserId
+      ) {
+        return;
+      }
       setPack(refreshed);
       if (refreshed.owner) {
         upsertUsers([refreshed.owner], false);
@@ -624,23 +703,29 @@ function StarterPackDetailView({ slug }: { slug: string }) {
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       addToast(
         isAPIError(err) ? err.message : 'Could not follow accounts in this Starter Pack.',
         'error',
       );
     } finally {
-      setFollowingAll(false);
+      if (useAppStore.getState().currentUser?.id === expectedUserId) {
+        setFollowingAll(false);
+      }
     }
   }
 
   async function handleConfirmDelete() {
-    if (!pack || deleting) return;
+    const expectedUserId = currentUser?.id;
+    if (!pack || !expectedUserId || deleting) return;
     setDeleting(true);
     try {
       await api.deleteStarterPack(pack.id);
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       addToast(`Deleted Starter Pack "${pack.name}"`);
       navigate('/starter-packs', { replace: true });
     } catch (err) {
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       addToast(isAPIError(err) ? err.message : 'Could not delete Starter Pack.', 'error');
       setDeleting(false);
     }

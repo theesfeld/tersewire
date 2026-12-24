@@ -188,12 +188,13 @@ function GlobeInlineIcon({ size = 16, className }: { size?: number; className?: 
  */
 export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
   const { handle: rawHandle } = useParams<{ handle: string }>();
+  const currentUserId = useAppStore((s) => s.currentUser?.id ?? null);
   const handle = (rawHandle ?? '').trim();
   const handleLower = handle.toLowerCase();
 
   return (
     <ProfilePageContent
-      key={handleLower}
+      key={`${handleLower}:${currentUserId ?? 'guest'}`}
       handle={handle}
       handleLower={handleLower}
       initialView={initialView}
@@ -298,6 +299,7 @@ function ProfilePageContent({ handle, handleLower, initialView }: ProfilePageCon
   // Fetch user profile
   const loadProfile = useCallback(
     async (targetHandle: string, signal?: AbortSignal) => {
+      const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
       if (!targetHandle) {
         setFetchedUser(null);
         setUserNotFound(true);
@@ -311,11 +313,15 @@ function ProfilePageContent({ handle, handleLower, initialView }: ProfilePageCon
 
       try {
         const { user } = await api.getUser(targetHandle, signal);
-        if (signal?.aborted) return;
+        if (signal?.aborted || (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) {
+          return;
+        }
         upsertUsers([user], true);
         setFetchedUser(user);
       } catch (err) {
-        if (signal?.aborted) return;
+        if (signal?.aborted || (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) {
+          return;
+        }
         if (isAPIError(err) && err.status === 404) {
           setUserNotFound(true);
           setFetchedUser(null);
@@ -324,7 +330,10 @@ function ProfilePageContent({ handle, handleLower, initialView }: ProfilePageCon
           setUserError(isAPIError(err) ? err.message : 'Could not load profile.');
         }
       } finally {
-        if (!signal?.aborted) {
+        if (
+          !signal?.aborted &&
+          (useAppStore.getState().currentUser?.id ?? null) === expectedUserId
+        ) {
           setLoadingUser(false);
         }
       }
@@ -349,6 +358,7 @@ function ProfilePageContent({ handle, handleLower, initialView }: ProfilePageCon
       cursor?: string,
       signal?: AbortSignal,
     ) => {
+      const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
       const reqId = ++postReqIdRef.current;
       if (mode === 'initial') {
         setPostIds([]);
@@ -363,7 +373,13 @@ function ProfilePageContent({ handle, handleLower, initialView }: ProfilePageCon
 
       try {
         const page = await api.getUserPosts(targetHandle, tab, cursor, 20, signal);
-        if (signal?.aborted || reqId !== postReqIdRef.current) return;
+        if (
+          signal?.aborted ||
+          reqId !== postReqIdRef.current ||
+          (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+        ) {
+          return;
+        }
 
         const items = page.items ?? [];
         upsertPosts(items);
@@ -378,10 +394,20 @@ function ProfilePageContent({ handle, handleLower, initialView }: ProfilePageCon
         setPostHasMore(Boolean(page.has_more && page.next_cursor));
         setPostError(null);
       } catch (err) {
-        if (signal?.aborted || reqId !== postReqIdRef.current) return;
+        if (
+          signal?.aborted ||
+          reqId !== postReqIdRef.current ||
+          (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+        ) {
+          return;
+        }
         setPostError(isAPIError(err) ? err.message : 'Could not load posts.');
       } finally {
-        if (!signal?.aborted && reqId === postReqIdRef.current) {
+        if (
+          !signal?.aborted &&
+          reqId === postReqIdRef.current &&
+          (useAppStore.getState().currentUser?.id ?? null) === expectedUserId
+        ) {
           setLoadingPosts(false);
           setLoadingMorePosts(false);
         }
@@ -399,6 +425,7 @@ function ProfilePageContent({ handle, handleLower, initialView }: ProfilePageCon
       cursor?: string,
       signal?: AbortSignal,
     ) => {
+      const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
       const reqId = ++relationReqIdRef.current;
       if (mode === 'initial') {
         setRelationUsers([]);
@@ -417,7 +444,13 @@ function ProfilePageContent({ handle, handleLower, initialView }: ProfilePageCon
             ? await api.getFollowers(targetHandle, cursor, 25, signal)
             : await api.getFollowing(targetHandle, cursor, 25, signal);
 
-        if (signal?.aborted || reqId !== relationReqIdRef.current) return;
+        if (
+          signal?.aborted ||
+          reqId !== relationReqIdRef.current ||
+          (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+        ) {
+          return;
+        }
 
         const items = page.items ?? [];
         upsertUsers(items);
@@ -434,10 +467,20 @@ function ProfilePageContent({ handle, handleLower, initialView }: ProfilePageCon
         setRelationHasMore(Boolean(page.has_more && page.next_cursor));
         setRelationError(null);
       } catch (err) {
-        if (signal?.aborted || reqId !== relationReqIdRef.current) return;
+        if (
+          signal?.aborted ||
+          reqId !== relationReqIdRef.current ||
+          (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
+        ) {
+          return;
+        }
         setRelationError(isAPIError(err) ? err.message : `Could not load ${kind}.`);
       } finally {
-        if (!signal?.aborted && reqId === relationReqIdRef.current) {
+        if (
+          !signal?.aborted &&
+          reqId === relationReqIdRef.current &&
+          (useAppStore.getState().currentUser?.id ?? null) === expectedUserId
+        ) {
           setLoadingRelations(false);
           setLoadingMoreRelations(false);
         }
