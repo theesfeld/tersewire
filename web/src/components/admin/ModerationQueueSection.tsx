@@ -32,8 +32,13 @@ export function ModerationQueueSection({ onReportResolved }: ModerationQueueSect
   const [notesById, setNotesById] = useState<Record<string, string>>({});
   const [resolvingId, setResolvingId] = useState<string | null>(null);
 
+  const statusFilterRef = useRef<ReportFilter>(statusFilter);
   const abortRef = useRef<AbortController | null>(null);
   const reqIdRef = useRef(0);
+
+  useEffect(() => {
+    statusFilterRef.current = statusFilter;
+  }, [statusFilter]);
 
   const fetchReports = useCallback(
     async (filter: ReportFilter, mode: 'initial' | 'more', cursor?: string) => {
@@ -128,8 +133,12 @@ export function ModerationQueueSection({ onReportResolved }: ModerationQueueSect
       });
       if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
 
+      const currentFilter = statusFilterRef.current;
       setReports((prev) => {
-        if (statusFilter === 'open') {
+        if (
+          currentFilter === 'open' ||
+          (currentFilter !== 'all' && currentFilter !== updated.status)
+        ) {
           return prev.filter((r) => r.id !== report.id);
         }
         return prev.map((r) => (r.id === report.id ? updated : r));
@@ -185,7 +194,10 @@ export function ModerationQueueSection({ onReportResolved }: ModerationQueueSect
               type="button"
               role="tab"
               aria-selected={active}
-              onClick={() => setStatusFilter(opt.id)}
+              onClick={() => {
+                statusFilterRef.current = opt.id;
+                setStatusFilter(opt.id);
+              }}
               className={`h-[34px] rounded-full border px-4 text-[13px] font-bold transition-colors ${
                 active
                   ? 'border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-text-on)]'

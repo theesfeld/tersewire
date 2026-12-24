@@ -101,9 +101,19 @@ function BookmarksPageContent() {
   const [clearing, setClearing] = useState(false);
 
   const sentinelRef = useRef<HTMLDivElement>(null);
+  const selectedFolderRef = useRef<FolderFilter>(selectedFolder);
   const reqIdRef = useRef(0);
   const bookmarksAbortRef = useRef<AbortController | null>(null);
   const foldersAbortRef = useRef<AbortController | null>(null);
+
+  const selectFolder = useCallback((folder: FolderFilter) => {
+    selectedFolderRef.current = folder;
+    setSelectedFolder(folder);
+  }, []);
+
+  useEffect(() => {
+    selectedFolderRef.current = selectedFolder;
+  }, [selectedFolder]);
 
   // Debounce search query (250ms)
   useEffect(() => {
@@ -328,7 +338,7 @@ function BookmarksPageContent() {
       setFolders((prev) => [...prev, folder]);
       setNewFolderName('');
       setCreatingFolder(false);
-      setSelectedFolder(folder.id);
+      selectFolder(folder.id);
       addToast(`Created folder "${folder.name}"`);
     } catch (err) {
       if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
@@ -389,8 +399,8 @@ function BookmarksPageContent() {
       if (clearedFromDeletedFolder.length > 0) {
         upsertPosts(clearedFromDeletedFolder);
       }
-      if (selectedFolder === folder.id) {
-        setSelectedFolder('all');
+      if (selectedFolderRef.current === folder.id) {
+        selectFolder('all');
       }
       setRenamingFolderId(null);
       addToast(`Deleted folder "${folder.name}"`);
@@ -437,11 +447,12 @@ function BookmarksPageContent() {
       upsertPosts([updatedPost]);
 
       // Drop from current filtered view if it no longer belongs here
+      const currentFolder = selectedFolderRef.current;
       if (
-        (selectedFolder === 'unfiled' && targetFolderId !== null) ||
-        (selectedFolder !== 'all' &&
-          selectedFolder !== 'unfiled' &&
-          selectedFolder !== targetFolderId)
+        (currentFolder === 'unfiled' && targetFolderId !== null) ||
+        (currentFolder !== 'all' &&
+          currentFolder !== 'unfiled' &&
+          currentFolder !== targetFolderId)
       ) {
         setPostIds((prev) => prev.filter((id) => id !== post.id && id !== targetId));
       }
@@ -554,7 +565,7 @@ function BookmarksPageContent() {
               role="tab"
               aria-selected={selectedFolder === 'all'}
               onClick={() => {
-                setSelectedFolder('all');
+                selectFolder('all');
                 setRenamingFolderId(null);
               }}
               className={`h-8 shrink-0 rounded-full border px-3.5 text-[13px] font-bold transition-colors ${
@@ -571,7 +582,7 @@ function BookmarksPageContent() {
               role="tab"
               aria-selected={selectedFolder === 'unfiled'}
               onClick={() => {
-                setSelectedFolder('unfiled');
+                selectFolder('unfiled');
                 setRenamingFolderId(null);
               }}
               className={`h-8 shrink-0 rounded-full border px-3.5 text-[13px] font-bold transition-colors ${
@@ -592,7 +603,7 @@ function BookmarksPageContent() {
                   role="tab"
                   aria-selected={isSelected}
                   onClick={() => {
-                    setSelectedFolder(folder.id);
+                    selectFolder(folder.id);
                     setRenamingFolderId(null);
                   }}
                   className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-3.5 text-[13px] font-bold transition-colors ${

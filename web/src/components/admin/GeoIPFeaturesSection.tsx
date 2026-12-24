@@ -209,18 +209,29 @@ export function GeoIPFeaturesSection({
     syncFromSettings(settings);
   }, [settings, syncFromSettings]);
 
-  const loadGeoStatus = useCallback(async (signal?: AbortSignal) => {
+  const geoStatusAbortRef = useRef<AbortController | null>(null);
+  const geoStatusReqIdRef = useRef(0);
+
+  const loadGeoStatus = useCallback(async () => {
+    geoStatusAbortRef.current?.abort();
     const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
     if (!expectedUserId) {
+      geoStatusAbortRef.current = null;
+      geoStatusReqIdRef.current += 1;
       setLoadingGeoStatus(false);
       return;
     }
+    const controller = new AbortController();
+    geoStatusAbortRef.current = controller;
+    const reqId = ++geoStatusReqIdRef.current;
+
     setLoadingGeoStatus(true);
     setGeoStatusError(null);
     try {
-      const res = await api.getGeoIPStatus(signal);
+      const res = await api.getGeoIPStatus(controller.signal);
       if (
-        signal?.aborted ||
+        controller.signal.aborted ||
+        reqId !== geoStatusReqIdRef.current ||
         (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
       ) {
         return;
@@ -228,7 +239,8 @@ export function GeoIPFeaturesSection({
       setGeoStatus(res);
     } catch (err) {
       if (
-        signal?.aborted ||
+        controller.signal.aborted ||
+        reqId !== geoStatusReqIdRef.current ||
         (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
       ) {
         return;
@@ -237,16 +249,26 @@ export function GeoIPFeaturesSection({
         isAPIError(err) ? err.message : 'Could not load offline GeoIP status.',
       );
     } finally {
-      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId && !signal?.aborted) {
+      if (geoStatusAbortRef.current === controller) {
+        geoStatusAbortRef.current = null;
+      }
+      if (
+        !controller.signal.aborted &&
+        reqId === geoStatusReqIdRef.current &&
+        (useAppStore.getState().currentUser?.id ?? null) === expectedUserId
+      ) {
         setLoadingGeoStatus(false);
       }
     }
   }, []);
 
   useEffect(() => {
-    const controller = new AbortController();
-    void loadGeoStatus(controller.signal);
-    return () => controller.abort();
+    void loadGeoStatus();
+    return () => {
+      geoStatusAbortRef.current?.abort();
+      geoStatusAbortRef.current = null;
+      geoStatusReqIdRef.current += 1;
+    };
   }, [loadGeoStatus]);
 
   const countriesCatalog = useMemo(() => geoStatus?.countries ?? [], [geoStatus]);
@@ -338,7 +360,12 @@ export function GeoIPFeaturesSection({
     try {
       const updated = await api.uploadGeoIPMMDB(file);
       if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
+      geoStatusAbortRef.current?.abort();
+      geoStatusAbortRef.current = null;
+      geoStatusReqIdRef.current += 1;
       setGeoStatus(updated);
+      setGeoStatusError(null);
+      setLoadingGeoStatus(false);
       addToast('Offline GeoIP MMDB database uploaded and loaded');
     } catch (err) {
       if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;

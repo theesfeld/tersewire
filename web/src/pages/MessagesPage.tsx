@@ -577,6 +577,8 @@ function MessagesPageContent() {
   useEffect(() => {
     if (!currentUserId || !dmsEnabled) return;
 
+    let cancelled = false;
+
     function handleIncomingDM(event: Event) {
       const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
       if (!expectedUserId) return;
@@ -591,7 +593,9 @@ function MessagesPageContent() {
         if (!detail?.author_id || !peerId || detail.author_id === peerId) {
           void (async () => {
             await loadMessages(openConvId, 'refresh');
-            if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
+            if (cancelled || (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) {
+              return;
+            }
             await loadConversations(true);
           })();
           return;
@@ -603,7 +607,10 @@ function MessagesPageContent() {
     }
 
     window.addEventListener(DM_MESSAGE_EVENT, handleIncomingDM);
-    return () => window.removeEventListener(DM_MESSAGE_EVENT, handleIncomingDM);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(DM_MESSAGE_EVENT, handleIncomingDM);
+    };
   }, [currentUserId, dmsEnabled, loadConversations, loadMessages]);
 
   // Debounced people search inside the New Message modal

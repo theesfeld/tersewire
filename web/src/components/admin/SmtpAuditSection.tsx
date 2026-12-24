@@ -77,8 +77,13 @@ export function SmtpAuditSection({ settings, onSaved }: SmtpAuditSectionProps) {
     setSmtpTls(Boolean(settings.policies.smtp_tls));
   }, [settings]);
 
+  const actionFilterRef = useRef(actionFilter);
   const auditAbortRef = useRef<AbortController | null>(null);
   const auditReqIdRef = useRef(0);
+
+  useEffect(() => {
+    actionFilterRef.current = actionFilter;
+  }, [actionFilter]);
 
   const loadAuditLogs = useCallback(
     async (action: string, mode: 'initial' | 'more', cursor?: string) => {
@@ -193,7 +198,7 @@ export function SmtpAuditSection({ settings, onSaved }: SmtpAuditSectionProps) {
       onSaved(res);
       setPasswordEdited(false);
       addToast('Self-hosted SMTP settings saved');
-      void loadAuditLogs(actionFilter, 'initial');
+      void loadAuditLogs(actionFilterRef.current, 'initial');
     } catch (err) {
       if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setSmtpError(isAPIError(err) ? err.message : 'Could not save SMTP settings.');
@@ -409,7 +414,11 @@ export function SmtpAuditSection({ settings, onSaved }: SmtpAuditSectionProps) {
               <select
                 aria-label="Filter audit logs by action"
                 value={actionFilter}
-                onChange={(e) => setActionFilter(e.target.value)}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  actionFilterRef.current = next;
+                  setActionFilter(next);
+                }}
                 className="h-[32px] rounded-full border border-[var(--border-subtle)] bg-[var(--bg-secondary)] px-3 text-[12px] font-bold text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
               >
                 {AUDIT_ACTION_OPTIONS.map((opt) => (
