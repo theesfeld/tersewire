@@ -17,6 +17,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/theesfeld/tersewire/internal/config"
+	"github.com/theesfeld/tersewire/internal/instance"
 	"github.com/theesfeld/tersewire/internal/model"
 	"github.com/theesfeld/tersewire/internal/selfhost"
 	"github.com/theesfeld/tersewire/internal/storage"
@@ -519,4 +520,95 @@ func TestTrustedRealIPMiddlewareStoresImmutablePeerLocality(t *testing.T) {
 		t.Fatalf("expected Secure=false cookie for direct public peer on setup/complete, got %+v", pubBootCookie)
 	}
 }
+
+func TestPersistedRateLimitRPSHonoredOnRestart(t *testing.T) {
+	// 1. Verify config.Load() tracks explicit RATE_LIMIT_RPS env override accurately.
+	t.Setenv("RATE_LIMIT_RPS", "")
+	cfgDefault, err := config.Load()
+	if err != nil {
+		t.Fatalf("config.Load default: %v", err)
+	}
+	if cfgDefault.RateLimitRPS != 100 || cfgDefault.RateLimitRPSFromEnv {
+		t.Fatalf("expected default RateLimitRPS=100 FromEnv=false, got %v %v", cfgDefault.RateLimitRPS, cfgDefault.RateLimitRPSFromEnv)
+	}
+
+	t.Setenv("RATE_LIMIT_RPS", "75")
+	cfgEnv, err := config.Load()
+	if err != nil {
+		t.Fatalf("config.Load with RATE_LIMIT_RPS: %v", err)
+	}
+	if cfgEnv.RateLimitRPS != 75 || !cfgEnv.RateLimitRPSFromEnv {
+		t.Fatalf("expected RateLimitRPS=75 FromEnv=true, got %v %v", cfgEnv.RateLimitRPS, cfgEnv.RateLimitRPSFromEnv)
+	}
+
+	// 2. Persist rate_limit_rps=25 via admin settings, reload instance.Service fresh (simulating restart),
+	//    and construct a fresh gateway.New with default cfg.RateLimitRPS=100 & RateLimitRPSFromEnv=false.
+	env, _ := setupIsolatedControlPlaneEnv(t)
+	ctx := context.Background()
+
+	rps25 := 25
+	if _, err := env.svc.Instance.SaveSettings(ctx, model.AdminSettingsPatch{
+		Policies: &model.InstancePoliciesPatch{
+			RateLimitRPS: &rps25,
+		},
+	}); err != nil {
+		t.Fatalf("SaveSettings rate_limit_rps=25: %v", err)
+	}
+
+	restartedInst, err := instance.New(ctx, env.db, t.TempDir(), "", "external", "embedded", "", 256, false)
+	if err != nil {
+		t.Fatalf("instance.New restart: %v", err)
+	}
+	if got := restartedInst.Policies().RateLimitRPS; got != 25 {
+		t.Fatalf("expected reloaded instance policy RateLimitRPS=25, got %d", got)
+	}
+
+	// Restarted gateway without RATE_LIMIT_RPS env override: burst for rps=25 is 50 (vs 200 for rps=100).
+	restartedHandler := New(Services{
+		Config: &config.Config{
+			RateLimitRPS:        100,
+			RateLimitRPSFromEnv: false,
+		},
+		Instance: restartedInst,
+	})
+	hit429 := false
+	for i := 1; i <= 55; i++ {
+		req := httptest.NewRequest(http.MethodGet, "http://tersewire.local/api/v1/config", nil)
+		req.RemoteAddr = "198.51.100.25:12345"
+		rec := httptest.NewRecorder()
+		restartedHandler.ServeHTTP(rec, req)
+		if rec.Code == http.StatusTooManyRequests {
+			hit429 = true
+			if i <= 45 {
+				t.Fatalf("rate limited too early on request #%d for persisted rps=25 (burst=50)", i)
+			}
+			break
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("unexpected status %d on request #%d", rec.Code, i)
+		}
+	}
+	if !hit429 {
+		t.Fatal("expected HTTP 429 within 55 rapid requests when persisted rate_limit_rps=25 (burst=50) is honored on restart")
+	}
+
+	// Explicit env override (RateLimitRPSFromEnv=true) MUST win over persisted DB policy 25.
+	envOverrideHandler := New(Services{
+		Config: &config.Config{
+			RateLimitRPS:        200,
+			RateLimitRPSFromEnv: true,
+		},
+		Instance: restartedInst,
+	})
+	for i := 1; i <= 60; i++ {
+		req := httptest.NewRequest(http.MethodGet, "http://tersewire.local/api/v1/config", nil)
+		req.RemoteAddr = "198.51.100.26:12345"
+		rec := httptest.NewRecorder()
+		envOverrideHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 with env override RateLimitRPS=200 on request #%d, got %d", i, rec.Code)
+		}
+	}
+}
+
 

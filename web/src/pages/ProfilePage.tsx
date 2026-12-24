@@ -242,7 +242,9 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
   const postReqIdRef = useRef(0);
   const relationReqIdRef = useRef(0);
 
-  const profileUser = storeUser ?? fetchedUser;
+  const matchingFetchedUser =
+    fetchedUser && fetchedUser.handle.toLowerCase() === handleLower ? fetchedUser : null;
+  const profileUser = storeUser ?? matchingFetchedUser;
   const currentUserId = currentUser?.id ?? null;
   const profileUserId = profileUser?.id ?? null;
   const profileUserHandle = profileUser?.handle ?? null;
@@ -250,11 +252,24 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
   const isBlocking = Boolean(profileUser?.is_blocking && !isOwnProfile);
   const isSubView = initialView === 'followers' || initialView === 'following';
 
-  // Reset tab when switching handles
+  // Reset state when switching handles
   useEffect(() => {
+    postReqIdRef.current += 1;
+    relationReqIdRef.current += 1;
     setActiveTab('posts');
     setMenuOpen(false);
     setEditModalOpen(false);
+    setFetchedUser(null);
+    setUserNotFound(false);
+    setUserError(null);
+    setPostIds([]);
+    setPostCursor(undefined);
+    setPostHasMore(false);
+    setPostError(null);
+    setRelationUsers([]);
+    setRelationCursor(undefined);
+    setRelationHasMore(false);
+    setRelationError(null);
   }, [handleLower]);
 
   // Outside click / Escape dismissal for ··· profile menu
@@ -286,6 +301,7 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
   const loadProfile = useCallback(
     async (targetHandle: string, signal?: AbortSignal) => {
       if (!targetHandle) {
+        setFetchedUser(null);
         setUserNotFound(true);
         setLoadingUser(false);
         return;
@@ -306,6 +322,7 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
           setUserNotFound(true);
           setFetchedUser(null);
         } else {
+          setFetchedUser(null);
           setUserError(isAPIError(err) ? err.message : 'Could not load profile.');
         }
       } finally {

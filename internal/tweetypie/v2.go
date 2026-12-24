@@ -503,13 +503,20 @@ func (s *Service) checkAuthorVisibility(ctx context.Context, authorID int64, vie
 		if u == nil {
 			return model.ErrNotFound("Author not found")
 		}
+		if u.SuspendedAt != nil {
+			return model.ErrNotFound("Post not found")
+		}
 		isProtected = u.IsProtected
 	} else {
-		if err := s.db.QueryRow(ctx, `SELECT is_protected FROM users WHERE id = $1`, authorID).Scan(&isProtected); err != nil {
+		var suspendedAt *time.Time
+		if err := s.db.QueryRow(ctx, `SELECT is_protected, suspended_at FROM users WHERE id = $1`, authorID).Scan(&isProtected, &suspendedAt); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return model.ErrNotFound("Author not found")
 			}
 			return fmt.Errorf("lookup author protection: %w", err)
+		}
+		if suspendedAt != nil {
+			return model.ErrNotFound("Post not found")
 		}
 	}
 

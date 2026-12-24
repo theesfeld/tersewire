@@ -64,6 +64,11 @@ export function ThreadPage() {
       setLoading(true);
       setError(null);
       setNotFound(false);
+      setAncestorIds([]);
+      setFocalId(null);
+      setReplyIds([]);
+      setNextCursor(undefined);
+      setHasMore(false);
 
       try {
         const res = await api.getThread(postId, undefined, 25, signal);
@@ -99,6 +104,11 @@ export function ThreadPage() {
     if (!authChecked) return;
     if (!currentUserId && allowGuestBrowsing === false) return;
     if (!id) {
+      setAncestorIds([]);
+      setFocalId(null);
+      setReplyIds([]);
+      setNextCursor(undefined);
+      setHasMore(false);
       setNotFound(true);
       setLoading(false);
       return;
@@ -178,7 +188,7 @@ export function ThreadPage() {
   const ancestors: Post[] = ancestorIds
     .map((pid) => postsById[pid])
     .filter((p): p is Post => Boolean(p));
-  const focalPost = focalId ? postsById[focalId] ?? null : null;
+  const focalPost = focalId && focalId === id ? postsById[focalId] ?? null : null;
   const replies: Post[] = replyIds
     .map((pid) => postsById[pid])
     .filter((p): p is Post => Boolean(p));

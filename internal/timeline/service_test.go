@@ -1153,3 +1153,97 @@ func TestFollowingTimelineHybridCapBoundaryPagination(t *testing.T) {
 		}
 	}
 }
+
+func TestSuspendedAuthorExcludedFromGlobalTimelines(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+
+	suspUser := env.createUser(t, "susp_a", 0)
+	activeUser := env.createUser(t, "act_a", 0)
+	viewer := env.createUser(t, "susp_v", 0)
+	mutedUser := env.createUser(t, "susp_m", 0)
+
+	suspPost := env.createPost(t, suspUser, "post from account about to be suspended", nil)
+	time.Sleep(2 * time.Millisecond)
+	activePost := env.createPost(t, activeUser, "post from active account", nil)
+
+	if _, err := env.pool.Exec(ctx, `UPDATE users SET suspended_at = NOW() WHERE id = $1`, suspUser); err != nil {
+		t.Fatalf("suspend user: %v", err)
+	}
+
+	graph := newMockGraphStore()
+	graph.addExcluded(viewer, mutedUser)
+	hydrator := &pgTestHydrator{db: env.pool, graph: graph}
+	svc := New(env.pool, env.rdb, graph, hydrator, &config.Config{FanoutCelebrityThreshold: 10})
+	defer svc.Close()
+
+	// 1. RebuildGlobalTimeline must exclude suspended authors.
+	if _, err := svc.RebuildGlobalTimeline(ctx); err != nil {
+		t.Fatalf("RebuildGlobalTimeline: %v", err)
+	}
+	if _, err := env.rdb.ZScore(ctx, globalTimelineKey, strconv.FormatInt(suspPost, 10)).Result(); !errors.Is(err, redis.Nil) {
+		t.Fatalf("RebuildGlobalTimeline leaked suspended post %d (err=%v)", suspPost, err)
+	}
+	if _, err := env.rdb.ZScore(ctx, globalTimelineKey, strconv.FormatInt(activePost, 10)).Result(); err != nil {
+		t.Fatalf("RebuildGlobalTimeline missing active post %d: %v", activePost, err)
+	}
+
+	// 2. Cold warmGlobalTimeline path must exclude suspended authors.
+	_ = env.rdb.Del(ctx, globalTimelineKey, globalTimelineWarm).Err()
+	warmPage, err := svc.GetLatestTimeline(ctx, nil, 0, 50)
+	if err != nil {
+		t.Fatalf("GetLatestTimeline warm: %v", err)
+	}
+	foundActive := false
+	for _, p := range warmPage.Items {
+		if p.ID == suspPost {
+			t.Fatalf("warmGlobalTimeline leaked suspended post %d", suspPost)
+		}
+		if p.ID == activePost {
+			foundActive = true
+		}
+	}
+	if !foundActive {
+		t.Fatalf("warmGlobalTimeline missing active post %d", activePost)
+	}
+
+	// 3. PG-only queryLatestIDs (no exclusions) must exclude suspended authors.
+	pgOnlySvc := New(env.pool, nil, graph, hydrator, &config.Config{FanoutCelebrityThreshold: 10})
+	defer pgOnlySvc.Close()
+
+	pgNoExcl, err := pgOnlySvc.GetLatestTimeline(ctx, nil, 0, 50)
+	if err != nil {
+		t.Fatalf("pgOnly GetLatestTimeline(nil): %v", err)
+	}
+	foundActive = false
+	for _, p := range pgNoExcl.Items {
+		if p.ID == suspPost {
+			t.Fatalf("queryLatestIDs leaked suspended post %d", suspPost)
+		}
+		if p.ID == activePost {
+			foundActive = true
+		}
+	}
+	if !foundActive {
+		t.Fatalf("queryLatestIDs missing active post %d", activePost)
+	}
+
+	// 4. PG-only queryLatestIDsExcluding (with exclusions) must exclude suspended authors.
+	pgExcl, err := pgOnlySvc.GetLatestTimeline(ctx, &viewer, 0, 50)
+	if err != nil {
+		t.Fatalf("pgOnly GetLatestTimeline(viewer): %v", err)
+	}
+	foundActive = false
+	for _, p := range pgExcl.Items {
+		if p.ID == suspPost {
+			t.Fatalf("queryLatestIDsExcluding leaked suspended post %d", suspPost)
+		}
+		if p.ID == activePost {
+			foundActive = true
+		}
+	}
+	if !foundActive {
+		t.Fatalf("queryLatestIDsExcluding missing active post %d", activePost)
+	}
+}
+

@@ -88,92 +88,11 @@ func run() error {
 			Config:     cfg,
 			SetupToken: token,
 			OnComplete: func(ctx context.Context, bootCfg model.BootstrapConfig, req model.SetupCompleteRequest, seedDemo bool) (*gateway.BootstrapCompleteResult, error) {
-				nextCfg := *cfg
-				if bootCfg.DBMode == "external" {
-					nextCfg.DatabaseURL = bootCfg.DatabaseURL
-				} else {
-					nextCfg.DatabaseURL = ""
-				}
-				if bootCfg.CacheMode == "external" {
-					nextCfg.RedisURL = bootCfg.RedisURL
-				} else {
-					nextCfg.RedisURL = ""
-				}
-
-				bootCtx, bootCancel := context.WithTimeout(ctx, 45*time.Second)
-				application, appErr := app.New(bootCtx, &nextCfg)
-				bootCancel()
-				if appErr != nil {
-					return nil, model.NewAppError(http.StatusUnprocessableEntity, model.ErrCodeValidationError, "Failed to initialize storage: "+appErr.Error())
-				}
-
-				abortApp := func() {
-					cCtx, cCancel := context.WithTimeout(context.Background(), 10*time.Second)
-					defer cCancel()
-					_ = application.Close(cCtx)
-				}
-
-				patch := gateway.BuildSetupSettingsPatch(req)
-				if _, saveErr := application.Instance.SaveSettings(ctx, patch); saveErr != nil {
-					abortApp()
-					return nil, saveErr
-				}
-
-				adminUser, userToken, regErr := application.Gizmoduck.Register(
-					ctx,
-					req.Handle,
-					req.Email,
-					req.Password,
-					req.DisplayName,
-				)
-				if regErr != nil {
-					abortApp()
-					return nil, regErr
-				}
-
-				if roleErr := application.Gizmoduck.SetUserRole(ctx, adminUser.ID, model.RoleSuperadmin); roleErr != nil {
-					abortApp()
-					return nil, roleErr
-				}
-				adminUser.Role = model.RoleSuperadmin
-
-				if _, compErr := application.Instance.CompleteSetup(ctx, patch); compErr != nil {
-					abortApp()
-					return nil, compErr
-				}
-
-				if saveBootErr := selfhost.SaveBootstrapConfig(cfg.DataDir, bootCfg); saveBootErr != nil {
-					abortApp()
-					return nil, fmt.Errorf("persist bootstrap config: %w", saveBootErr)
-				}
-
-				var seeded *seed.Summary
-				if seedDemo {
-					summary, seedErr := seed.Run(ctx, application.SeedDeps(), false)
-					if seedErr != nil {
-						log.Printf("bootstrap setup: demo seed warning: %v", seedErr)
-					} else {
-						seeded = summary
-					}
-				}
-
-				liveHandler := buildGatewayHandler(application)
-				setLiveApp(application)
-				activeHandler.Store(&liveHandler)
-
-				log.Printf(
-					"Tersewire setup completed — hot-swapped to live mode | db=%s | cache=%s | max_post_chars=%d",
-					application.DBMode,
-					application.CacheMode,
-					application.Instance.MaxPostChars(),
-				)
-
-				return &gateway.BootstrapCompleteResult{
-					User:   adminUser,
-					Token:  userToken,
-					Config: application.Instance.ServerConfig(nextCfg.BasePath),
-					Seeded: seeded,
-				}, nil
+				return completeBootstrapSetup(ctx, cfg, bootCfg, req, seedDemo, func(application *app.App) {
+					liveHandler := buildGatewayHandler(application)
+					setLiveApp(application)
+					activeHandler.Store(&liveHandler)
+				})
 			},
 		})
 		activeHandler.Store(&bootHandler)
@@ -387,6 +306,107 @@ func run() error {
 	}
 
 	return runErr
+}
+
+func completeBootstrapSetup(
+	ctx context.Context,
+	baseCfg *config.Config,
+	bootCfg model.BootstrapConfig,
+	req model.SetupCompleteRequest,
+	seedDemo bool,
+	onReady func(application *app.App),
+) (*gateway.BootstrapCompleteResult, error) {
+	nextCfg := *baseCfg
+	if bootCfg.DBMode == "external" {
+		nextCfg.DatabaseURL = bootCfg.DatabaseURL
+	} else {
+		nextCfg.DatabaseURL = ""
+	}
+	if bootCfg.CacheMode == "external" {
+		nextCfg.RedisURL = bootCfg.RedisURL
+	} else {
+		nextCfg.RedisURL = ""
+	}
+
+	bootCtx, bootCancel := context.WithTimeout(ctx, 45*time.Second)
+	application, appErr := app.New(bootCtx, &nextCfg)
+	bootCancel()
+	if appErr != nil {
+		return nil, model.NewAppError(http.StatusUnprocessableEntity, model.ErrCodeValidationError, "Failed to initialize storage: "+appErr.Error())
+	}
+
+	abortApp := func() {
+		cCtx, cCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cCancel()
+		_ = application.Close(cCtx)
+	}
+
+	if application.Instance.IsSetupCompleted() {
+		abortApp()
+		return nil, model.ErrSetupCompleted()
+	}
+
+	patch := gateway.BuildSetupSettingsPatch(req)
+	if _, saveErr := application.Instance.SaveSettings(ctx, patch); saveErr != nil {
+		abortApp()
+		return nil, saveErr
+	}
+
+	adminUser, userToken, regErr := application.Gizmoduck.Register(
+		ctx,
+		req.Handle,
+		req.Email,
+		req.Password,
+		req.DisplayName,
+	)
+	if regErr != nil {
+		abortApp()
+		return nil, regErr
+	}
+
+	if roleErr := application.Gizmoduck.SetUserRole(ctx, adminUser.ID, model.RoleSuperadmin); roleErr != nil {
+		abortApp()
+		return nil, roleErr
+	}
+	adminUser.Role = model.RoleSuperadmin
+
+	if _, compErr := application.Instance.CompleteSetup(ctx, patch); compErr != nil {
+		abortApp()
+		return nil, compErr
+	}
+
+	if saveBootErr := selfhost.SaveBootstrapConfig(baseCfg.DataDir, bootCfg); saveBootErr != nil {
+		abortApp()
+		return nil, fmt.Errorf("persist bootstrap config: %w", saveBootErr)
+	}
+
+	var seeded *seed.Summary
+	if seedDemo {
+		summary, seedErr := seed.Run(ctx, application.SeedDeps(), false)
+		if seedErr != nil {
+			log.Printf("bootstrap setup: demo seed warning: %v", seedErr)
+		} else {
+			seeded = summary
+		}
+	}
+
+	if onReady != nil {
+		onReady(application)
+	}
+
+	log.Printf(
+		"Tersewire setup completed — hot-swapped to live mode | db=%s | cache=%s | max_post_chars=%d",
+		application.DBMode,
+		application.CacheMode,
+		application.Instance.MaxPostChars(),
+	)
+
+	return &gateway.BootstrapCompleteResult{
+		User:   adminUser,
+		Token:  userToken,
+		Config: application.Instance.ServerConfig(nextCfg.BasePath),
+		Seeded: seeded,
+	}, nil
 }
 
 func buildGatewayHandler(application *app.App) http.Handler {

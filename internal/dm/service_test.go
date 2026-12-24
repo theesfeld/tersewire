@@ -527,3 +527,37 @@ func TestSendMessage_ReadCursors_UnreadCounts_Pagination_And_SSE(t *testing.T) {
 		t.Fatalf("unexpected page2: %+v", page2)
 	}
 }
+
+func TestSendMessageBlockedWhenPeerOrSenderSuspended(t *testing.T) {
+	env := setupDMTest(t)
+	ctx := context.Background()
+
+	alice := env.insertUser(t, model.DMPolicyEveryone)
+	bob := env.insertUser(t, model.DMPolicyEveryone)
+
+	conv, err := env.svc.GetOrCreateConversation(ctx, alice.ID, bob.ID)
+	if err != nil {
+		t.Fatalf("GetOrCreateConversation: %v", err)
+	}
+	if _, err := env.svc.SendMessage(ctx, alice.ID, conv.ID, "initial message before suspension"); err != nil {
+		t.Fatalf("initial SendMessage: %v", err)
+	}
+
+	// Suspend recipient Bob -> Alice cannot send messages to Bob in the existing conversation.
+	if _, err := env.pool.Exec(ctx, `UPDATE users SET suspended_at = NOW() WHERE id = $1`, bob.ID); err != nil {
+		t.Fatalf("suspend bob: %v", err)
+	}
+	_, err = env.svc.SendMessage(ctx, alice.ID, conv.ID, "should fail while bob suspended")
+	assertAppError(t, err, http.StatusForbidden, model.ErrCodeDMDisabled)
+
+	// Restore Bob and suspend sender Alice -> Alice cannot send messages while suspended.
+	if _, err := env.pool.Exec(ctx, `UPDATE users SET suspended_at = NULL WHERE id = $1`, bob.ID); err != nil {
+		t.Fatalf("restore bob: %v", err)
+	}
+	if _, err := env.pool.Exec(ctx, `UPDATE users SET suspended_at = NOW() WHERE id = $1`, alice.ID); err != nil {
+		t.Fatalf("suspend alice: %v", err)
+	}
+	_, err = env.svc.SendMessage(ctx, alice.ID, conv.ID, "should fail while alice suspended")
+	assertAppError(t, err, http.StatusForbidden, model.ErrCodeForbidden)
+}
+

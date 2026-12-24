@@ -85,10 +85,17 @@ func (g *gateway) livePolicies() *model.InstancePolicies {
 // SSE /api/v1/stream, RSS 2.0 feeds, local media /media/*, and static/embedded SPA fallback).
 func New(svc Services) http.Handler {
 	rps := 100.0
-	if svc.Config != nil && svc.Config.RateLimitRPS > 0 {
+	if svc.Config != nil && svc.Config.RateLimitRPSFromEnv && svc.Config.RateLimitRPS > 0 {
 		rps = svc.Config.RateLimitRPS
 	} else if svc.Instance != nil && svc.Instance.Policies().RateLimitRPS > 0 {
-		rps = float64(svc.Instance.Policies().RateLimitRPS)
+		policyRPS := svc.Instance.Policies().RateLimitRPS
+		if policyRPS != 100 || svc.Config == nil || svc.Config.RateLimitRPS <= 0 || svc.Config.RateLimitRPS == 100 {
+			rps = float64(policyRPS)
+		} else {
+			rps = svc.Config.RateLimitRPS
+		}
+	} else if svc.Config != nil && svc.Config.RateLimitRPS > 0 {
+		rps = svc.Config.RateLimitRPS
 	}
 
 	g := &gateway{

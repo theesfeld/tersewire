@@ -98,6 +98,7 @@ func (s *Service) RebuildGlobalTimeline(ctx context.Context) (int64, error) {
 		WHERE p.deleted_at IS NULL
 		  AND p.in_reply_to_post_id IS NULL
 		  AND u.is_protected = FALSE
+		  AND u.suspended_at IS NULL
 		ORDER BY p.id DESC
 		LIMIT $1
 	`, GlobalTimelineLimit)
@@ -726,6 +727,7 @@ func (s *Service) queryLatestIDs(ctx context.Context, cursor int64, limit int) (
 		WHERE p.in_reply_to_post_id IS NULL
 		  AND p.deleted_at IS NULL
 		  AND u.is_protected = FALSE
+		  AND u.suspended_at IS NULL
 		  AND ($1::bigint = 0 OR p.id < $1::bigint)
 		ORDER BY p.id DESC
 		LIMIT $2
@@ -754,6 +756,7 @@ func (s *Service) queryLatestIDsExcluding(ctx context.Context, excluded []int64,
 		WHERE p.in_reply_to_post_id IS NULL
 		  AND p.deleted_at IS NULL
 		  AND u.is_protected = FALSE
+		  AND u.suspended_at IS NULL
 		  AND NOT (p.author_id = ANY($1::bigint[]))
 		  AND ($2::bigint = 0 OR p.id < $2::bigint)
 		ORDER BY p.id DESC
@@ -1079,6 +1082,7 @@ func (s *Service) warmGlobalTimeline(ctx context.Context) (int64, error) {
 		WHERE p.in_reply_to_post_id IS NULL
 		  AND p.deleted_at IS NULL
 		  AND u.is_protected = FALSE
+		  AND u.suspended_at IS NULL
 		ORDER BY p.id DESC
 		LIMIT $1
 	`, GlobalTimelineLimit)

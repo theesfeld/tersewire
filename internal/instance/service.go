@@ -801,8 +801,24 @@ func (s *Service) ForceLogoutUser(ctx context.Context, targetID int64) (int64, e
 	return int64(len(sessionHashes)), nil
 }
 
-// DeleteUserAccount permanently deletes targetID (protecting oneself and all superadmin accounts)
-// and purges cached user/handle/session entries from Redis.
+type cascadedRepost struct {
+	PostID     int64
+	ReposterID int64
+}
+
+type deletedUserCacheState struct {
+	targetID         int64
+	postIDs          []int64
+	followerIDs      []int64
+	followingIDs     []int64
+	blockMutePeerIDs []int64
+	affectedPostIDs  []int64
+	cascadedReposts  []cascadedRepost
+}
+
+// DeleteUserAccount permanently deletes targetID (protecting oneself and all superadmin accounts),
+// reconciles surviving users' and posts' denormalized counters atomically, and purges all affected
+// user, post, graph, timeline, and session cache entries from Redis.
 func (s *Service) DeleteUserAccount(ctx context.Context, actorID, targetID int64) error {
 	if targetID <= 0 {
 		return model.ErrNotFound("User not found")
@@ -834,6 +850,174 @@ func (s *Service) DeleteUserAccount(ctx context.Context, actorID, targetID int64
 		return fmt.Errorf("list user posts before delete: %w", err)
 	}
 
+	// 1. Collect active followers (users following targetID) and decrement their following_count.
+	followerIDs, err := queryInt64ListTx(ctx, tx, `
+		SELECT source_id
+		FROM flock_edges
+		WHERE destination_id = $1 AND edge_type = 'FOLLOW' AND state = 1
+	`, targetID)
+	if err != nil {
+		return fmt.Errorf("list followers before delete: %w", err)
+	}
+	if len(followerIDs) > 0 {
+		if _, err := tx.Exec(ctx, `
+			UPDATE users
+			SET following_count = GREATEST(following_count - 1, 0)
+			WHERE id = ANY($1::bigint[])
+		`, followerIDs); err != nil {
+			return fmt.Errorf("decrement followers following_count: %w", err)
+		}
+	}
+
+	// 2. Collect active following (users targetID follows) and decrement their follower_count.
+	followingIDs, err := queryInt64ListTx(ctx, tx, `
+		SELECT destination_id
+		FROM flock_edges
+		WHERE source_id = $1 AND edge_type = 'FOLLOW' AND state = 1
+	`, targetID)
+	if err != nil {
+		return fmt.Errorf("list following before delete: %w", err)
+	}
+	if len(followingIDs) > 0 {
+		if _, err := tx.Exec(ctx, `
+			UPDATE users
+			SET follower_count = GREATEST(follower_count - 1, 0)
+			WHERE id = ANY($1::bigint[])
+		`, followingIDs); err != nil {
+			return fmt.Errorf("decrement following follower_count: %w", err)
+		}
+	}
+
+	// 3. Collect all peers sharing an active BLOCK or MUTE edge with targetID so their flock:excluded cache is evicted.
+	blockMutePeerIDs, err := queryInt64ListTx(ctx, tx, `
+		SELECT DISTINCT CASE WHEN source_id = $1 THEN destination_id ELSE source_id END
+		FROM flock_edges
+		WHERE (source_id = $1 OR destination_id = $1)
+		  AND edge_type IN ('BLOCK', 'MUTE')
+		  AND state = 1
+	`, targetID)
+	if err != nil {
+		return fmt.Errorf("list block/mute peers before delete: %w", err)
+	}
+
+	// 4. Reconcile surviving posts' engagement & thread counters affected by targetID's likes, bookmarks, and live posts.
+	var affectedPostIDs []int64
+
+	likedPostIDs, err := queryInt64ListTx(ctx, tx, `
+		UPDATE posts p
+		SET like_count = GREATEST(p.like_count - 1, 0)
+		FROM likes l
+		WHERE l.user_id = $1
+		  AND p.id = l.post_id
+		  AND p.author_id <> $1
+		RETURNING p.id
+	`, targetID)
+	if err != nil {
+		return fmt.Errorf("reconcile like_count before delete: %w", err)
+	}
+	affectedPostIDs = append(affectedPostIDs, likedPostIDs...)
+
+	bookmarkedPostIDs, err := queryInt64ListTx(ctx, tx, `
+		UPDATE posts p
+		SET bookmark_count = GREATEST(p.bookmark_count - 1, 0)
+		FROM bookmarks b
+		WHERE b.user_id = $1
+		  AND p.id = b.post_id
+		  AND p.author_id <> $1
+		RETURNING p.id
+	`, targetID)
+	if err != nil {
+		return fmt.Errorf("reconcile bookmark_count before delete: %w", err)
+	}
+	affectedPostIDs = append(affectedPostIDs, bookmarkedPostIDs...)
+
+	repliedPostIDs, err := queryInt64ListTx(ctx, tx, `
+		UPDATE posts p
+		SET reply_count = GREATEST(p.reply_count - agg.cnt, 0)
+		FROM (
+			SELECT in_reply_to_post_id AS target_post_id, COUNT(*)::int AS cnt
+			FROM posts
+			WHERE author_id = $1
+			  AND deleted_at IS NULL
+			  AND in_reply_to_post_id IS NOT NULL
+			GROUP BY in_reply_to_post_id
+		) agg
+		WHERE p.id = agg.target_post_id
+		  AND p.author_id <> $1
+		RETURNING p.id
+	`, targetID)
+	if err != nil {
+		return fmt.Errorf("reconcile reply_count before delete: %w", err)
+	}
+	affectedPostIDs = append(affectedPostIDs, repliedPostIDs...)
+
+	repostedPostIDs, err := queryInt64ListTx(ctx, tx, `
+		UPDATE posts p
+		SET repost_count = GREATEST(p.repost_count - agg.cnt, 0)
+		FROM (
+			SELECT repost_of_id AS target_post_id, COUNT(*)::int AS cnt
+			FROM posts
+			WHERE author_id = $1
+			  AND deleted_at IS NULL
+			  AND repost_of_id IS NOT NULL
+			GROUP BY repost_of_id
+		) agg
+		WHERE p.id = agg.target_post_id
+		  AND p.author_id <> $1
+		RETURNING p.id
+	`, targetID)
+	if err != nil {
+		return fmt.Errorf("reconcile repost_count before delete: %w", err)
+	}
+	affectedPostIDs = append(affectedPostIDs, repostedPostIDs...)
+
+	quotedPostIDs, err := queryInt64ListTx(ctx, tx, `
+		UPDATE posts p
+		SET quote_count = GREATEST(p.quote_count - agg.cnt, 0)
+		FROM (
+			SELECT quote_of_id AS target_post_id, COUNT(*)::int AS cnt
+			FROM posts
+			WHERE author_id = $1
+			  AND deleted_at IS NULL
+			  AND quote_of_id IS NOT NULL
+			GROUP BY quote_of_id
+		) agg
+		WHERE p.id = agg.target_post_id
+		  AND p.author_id <> $1
+		RETURNING p.id
+	`, targetID)
+	if err != nil {
+		return fmt.Errorf("reconcile quote_count before delete: %w", err)
+	}
+	affectedPostIDs = append(affectedPostIDs, quotedPostIDs...)
+
+	// 5. Collect other users' live bare reposts targeting targetID's posts (which ON DELETE CASCADE removes)
+	//    and decrement those surviving reposters' users.post_count.
+	cascadedReposts, err := listCascadedRepostsTx(ctx, tx, targetID)
+	if err != nil {
+		return fmt.Errorf("list cascaded bare reposts before delete: %w", err)
+	}
+	if len(cascadedReposts) > 0 {
+		reposterCounts := make(map[int64]int, len(cascadedReposts))
+		for _, cr := range cascadedReposts {
+			reposterCounts[cr.ReposterID]++
+		}
+		reposterIDs := make([]int64, 0, len(reposterCounts))
+		counts := make([]int, 0, len(reposterCounts))
+		for uid, cnt := range reposterCounts {
+			reposterIDs = append(reposterIDs, uid)
+			counts = append(counts, cnt)
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE users u
+			SET post_count = GREATEST(u.post_count - v.cnt, 0)
+			FROM unnest($1::bigint[], $2::int[]) AS v(uid, cnt)
+			WHERE u.id = v.uid
+		`, reposterIDs, counts); err != nil {
+			return fmt.Errorf("decrement reposters post_count before delete: %w", err)
+		}
+	}
+
 	sessionHashes, err := deleteUserSessionsTx(ctx, tx, targetID)
 	if err != nil {
 		return fmt.Errorf("revoke sessions before delete: %w", err)
@@ -849,7 +1033,15 @@ func (s *Service) DeleteUserAccount(ctx context.Context, actorID, targetID int64
 
 	s.invalidateUserAndHandleCache(ctx, targetID, handleLower)
 	s.invalidateSessionCaches(ctx, sessionHashes)
-	s.invalidateDeletedUserCaches(ctx, targetID, postIDs)
+	s.invalidateDeletedUserCaches(ctx, deletedUserCacheState{
+		targetID:         targetID,
+		postIDs:          postIDs,
+		followerIDs:      followerIDs,
+		followingIDs:     followingIDs,
+		blockMutePeerIDs: blockMutePeerIDs,
+		affectedPostIDs:  affectedPostIDs,
+		cascadedReposts:  cascadedReposts,
+	})
 	return nil
 }
 
@@ -863,7 +1055,11 @@ func (s *Service) PruneExpiredSessions(ctx context.Context) (int64, error) {
 }
 
 func listUserPostIDsTx(ctx context.Context, tx pgx.Tx, userID int64) ([]int64, error) {
-	rows, err := tx.Query(ctx, `SELECT id FROM posts WHERE author_id = $1`, userID)
+	return queryInt64ListTx(ctx, tx, `SELECT id FROM posts WHERE author_id = $1`, userID)
+}
+
+func queryInt64ListTx(ctx context.Context, tx pgx.Tx, query string, args ...any) ([]int64, error) {
+	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -881,6 +1077,33 @@ func listUserPostIDsTx(ctx context.Context, tx pgx.Tx, userID int64) ([]int64, e
 		return nil, err
 	}
 	return ids, nil
+}
+
+func listCascadedRepostsTx(ctx context.Context, tx pgx.Tx, userID int64) ([]cascadedRepost, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT id, author_id
+		FROM posts
+		WHERE repost_of_id IN (SELECT id FROM posts WHERE author_id = $1)
+		  AND author_id <> $1
+		  AND deleted_at IS NULL
+	`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []cascadedRepost
+	for rows.Next() {
+		var cr cascadedRepost
+		if err := rows.Scan(&cr.PostID, &cr.ReposterID); err != nil {
+			return nil, err
+		}
+		out = append(out, cr)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func deleteUserSessionsTx(ctx context.Context, tx pgx.Tx, userID int64) ([][]byte, error) {
@@ -1138,7 +1361,7 @@ func (s *Service) invalidateSessionCaches(ctx context.Context, hashes [][]byte) 
 	}
 }
 
-func (s *Service) invalidateDeletedUserCaches(ctx context.Context, userID int64, postIDs []int64) {
+func (s *Service) invalidateDeletedUserCaches(ctx context.Context, st deletedUserCacheState) {
 	s.mu.RLock()
 	rdb := s.rdb
 	s.mu.RUnlock()
@@ -1146,45 +1369,119 @@ func (s *Service) invalidateDeletedUserCaches(ctx context.Context, userID int64,
 		return
 	}
 
-	if userID > 0 {
-		uid := strconv.FormatInt(userID, 10)
-		_ = rdb.Del(ctx,
-			"timeline:user:"+uid,
-			"timeline:user:warm:"+uid,
-			"timeline:home:"+uid,
-			"timeline:home:warm:"+uid,
-			"flock:following:"+uid,
-			"flock:followers:"+uid,
-			"flock:blocks:"+uid,
-			"flock:mutes:"+uid,
-			"flock:excluded:"+uid,
-		).Err()
+	keySet := make(map[string]struct{}, 16+len(st.postIDs)+len(st.affectedPostIDs)+len(st.followerIDs)*4+len(st.followingIDs)*2+len(st.blockMutePeerIDs)+len(st.cascadedReposts)*2)
+	addKey := func(k string) {
+		keySet[k] = struct{}{}
+	}
+
+	if st.targetID > 0 {
+		uid := strconv.FormatInt(st.targetID, 10)
+		addKey("user:" + uid)
+		addKey("timeline:user:" + uid)
+		addKey("timeline:user:warm:" + uid)
+		addKey("timeline:home:" + uid)
+		addKey("timeline:home:warm:" + uid)
+		addKey("flock:following:" + uid)
+		addKey("flock:followers:" + uid)
+		addKey("flock:excluded:" + uid)
+	}
+
+	for _, fid := range st.followerIDs {
+		if fid <= 0 {
+			continue
+		}
+		fStr := strconv.FormatInt(fid, 10)
+		addKey("user:" + fStr)
+		addKey("flock:following:" + fStr)
+		addKey("timeline:home:" + fStr)
+		addKey("timeline:home:warm:" + fStr)
+	}
+
+	for _, gid := range st.followingIDs {
+		if gid <= 0 {
+			continue
+		}
+		gStr := strconv.FormatInt(gid, 10)
+		addKey("user:" + gStr)
+		addKey("flock:followers:" + gStr)
+	}
+
+	for _, pid := range st.blockMutePeerIDs {
+		if pid <= 0 {
+			continue
+		}
+		addKey("flock:excluded:" + strconv.FormatInt(pid, 10))
+	}
+
+	globalZRemMembers := make([]any, 0, len(st.postIDs)+len(st.cascadedReposts))
+	for _, pid := range st.postIDs {
+		if pid <= 0 {
+			continue
+		}
+		pidStr := strconv.FormatInt(pid, 10)
+		addKey("post:" + pidStr)
+		globalZRemMembers = append(globalZRemMembers, pidStr)
+	}
+
+	for _, pid := range st.affectedPostIDs {
+		if pid <= 0 {
+			continue
+		}
+		addKey("post:" + strconv.FormatInt(pid, 10))
+	}
+
+	reposterPostMembers := make(map[int64][]any)
+	for _, cr := range st.cascadedReposts {
+		if cr.ReposterID > 0 {
+			addKey("user:" + strconv.FormatInt(cr.ReposterID, 10))
+		}
+		if cr.PostID <= 0 {
+			continue
+		}
+		pidStr := strconv.FormatInt(cr.PostID, 10)
+		addKey("post:" + pidStr)
+		globalZRemMembers = append(globalZRemMembers, pidStr)
+		if cr.ReposterID > 0 {
+			reposterPostMembers[cr.ReposterID] = append(reposterPostMembers[cr.ReposterID], pidStr)
+		}
 	}
 
 	const chunkSize = 500
-	for start := 0; start < len(postIDs); start += chunkSize {
+
+	keys := make([]string, 0, len(keySet))
+	for k := range keySet {
+		keys = append(keys, k)
+	}
+	for start := 0; start < len(keys); start += chunkSize {
 		end := start + chunkSize
-		if end > len(postIDs) {
-			end = len(postIDs)
+		if end > len(keys) {
+			end = len(keys)
 		}
-		chunk := postIDs[start:end]
-		postKeys := make([]string, 0, len(chunk))
-		members := make([]any, 0, len(chunk))
-		for _, pid := range chunk {
-			if pid <= 0 {
-				continue
+		_ = rdb.Del(ctx, keys[start:end]...).Err()
+	}
+
+	for start := 0; start < len(globalZRemMembers); start += chunkSize {
+		end := start + chunkSize
+		if end > len(globalZRemMembers) {
+			end = len(globalZRemMembers)
+		}
+		_ = rdb.ZRem(ctx, "timeline:global", globalZRemMembers[start:end]...).Err()
+	}
+
+	for reposterID, members := range reposterPostMembers {
+		rStr := strconv.FormatInt(reposterID, 10)
+		userKey := "timeline:user:" + rStr
+		homeKey := "timeline:home:" + rStr
+		for start := 0; start < len(members); start += chunkSize {
+			end := start + chunkSize
+			if end > len(members) {
+				end = len(members)
 			}
-			pidStr := strconv.FormatInt(pid, 10)
-			postKeys = append(postKeys, "post:"+pidStr)
-			members = append(members, pidStr)
+			pipe := rdb.Pipeline()
+			pipe.ZRem(ctx, userKey, members[start:end]...)
+			pipe.ZRem(ctx, homeKey, members[start:end]...)
+			_, _ = pipe.Exec(ctx)
 		}
-		if len(postKeys) == 0 {
-			continue
-		}
-		pipe := rdb.Pipeline()
-		pipe.Del(ctx, postKeys...)
-		pipe.ZRem(ctx, "timeline:global", members...)
-		_, _ = pipe.Exec(ctx)
 	}
 }
 

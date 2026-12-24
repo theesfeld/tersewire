@@ -430,8 +430,6 @@ func TestDeleteUserAccountEvictsRedisCaches(t *testing.T) {
 		"timeline:home:warm:201",
 		"flock:following:201",
 		"flock:followers:201",
-		"flock:blocks:201",
-		"flock:mutes:201",
 		"flock:excluded:201",
 	}
 	for _, k := range userKeys {
@@ -480,4 +478,203 @@ func TestDeleteUserAccountEvictsRedisCaches(t *testing.T) {
 		t.Fatalf("expected keeper post %s to remain in timeline:global, got err=%v", keeperStr, err)
 	}
 }
+
+func TestDeleteUserAccountReconcilesCountersAndCaches(t *testing.T) {
+	iso := setupIsolatedDB(t)
+	ctx := context.Background()
+
+	// Seed:
+	// - 300: superadmin
+	// - 301: doomed account
+	// - 302: follower of 301 & bare-reposter of 301's posts (following_count=2, post_count=5)
+	// - 303: followed by 301 & author of surviving target post (follower_count=2)
+	// - 304: peer with active BLOCK edge against 301
+	_, err := iso.pool.Exec(ctx, `
+		INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role, follower_count, following_count, post_count)
+		VALUES
+			(300, 'sa300',     'sa300',     'sa300@local.test',     'h', 'SA',      'superadmin', 0, 0, 0),
+			(301, 'doomed301', 'doomed301', 'doomed301@local.test', 'h', 'Doomed',  'user',       1, 1, 8),
+			(302, 'foll302',   'foll302',   'foll302@local.test',   'h', 'Foll302', 'user',       0, 2, 5),
+			(303, 'targ303',   'targ303',   'targ303@local.test',   'h', 'Targ303', 'user',       2, 0, 1),
+			(304, 'peer304',   'peer304',   'peer304@local.test',   'h', 'Peer304', 'user',       0, 0, 0)
+	`)
+	if err != nil {
+		t.Fatalf("seed users: %v", err)
+	}
+
+	// Flock edges: 302 follows 301, 301 follows 303, 304 blocks 301.
+	_, err = iso.pool.Exec(ctx, `
+		INSERT INTO flock_edges (source_id, destination_id, edge_type, state, position)
+		VALUES
+			(302, 301, 'FOLLOW', 1, 1),
+			(301, 303, 'FOLLOW', 1, 2),
+			(304, 301, 'BLOCK',  1, 3)
+	`)
+	if err != nil {
+		t.Fatalf("seed flock_edges: %v", err)
+	}
+
+	const (
+		survPostID        int64 = 500001
+		doomedPost1ID     int64 = 500011
+		doomedPost2ID     int64 = 500012
+		doomedReply1ID    int64 = 500021
+		doomedReply2ID    int64 = 500022
+		doomedDelReplyID  int64 = 500023
+		doomedRepostID    int64 = 500024
+		doomedQuote1ID    int64 = 500025
+		doomedQuote2ID    int64 = 500026
+		cascRepost1ID     int64 = 500031
+		cascRepost2ID     int64 = 500032
+		cascDelRepostID   int64 = 500033
+		keeperReposterPID int64 = 500040
+	)
+
+	// Surviving post by 303 with pre-existing denormalized counters:
+	// like_count=2, bookmark_count=1, reply_count=3 (2 live from 301 + 1 from someone else), repost_count=1, quote_count=2.
+	_, err = iso.pool.Exec(ctx, `
+		INSERT INTO posts (id, author_id, body, conversation_id, like_count, bookmark_count, reply_count, repost_count, quote_count)
+		VALUES ($1, 303, 'surviving post', $1, 2, 1, 3, 1, 2)
+	`, survPostID)
+	if err != nil {
+		t.Fatalf("insert surviving post: %v", err)
+	}
+
+	// Doomed user's own posts + live replies, soft-deleted reply, bare repost, and quotes targeting survPostID.
+	_, err = iso.pool.Exec(ctx, `
+		INSERT INTO posts (id, author_id, body, conversation_id, in_reply_to_post_id, repost_of_id, quote_of_id, deleted_at)
+		VALUES
+			($1, 301, 'doomed post 1',  $1, NULL, NULL, NULL, NULL),
+			($2, 301, 'doomed post 2',  $2, NULL, NULL, NULL, NULL),
+			($3, 301, 'reply 1',        $9, $9,   NULL, NULL, NULL),
+			($4, 301, 'reply 2',        $9, $9,   NULL, NULL, NULL),
+			($5, 301, 'deleted reply',  $9, $9,   NULL, NULL, NOW()),
+			($6, 301, '',               $6, NULL, $9,   NULL, NULL),
+			($7, 301, 'quote 1',        $7, NULL, NULL, $9,   NULL),
+			($8, 301, 'quote 2',        $8, NULL, NULL, $9,   NULL)
+	`, doomedPost1ID, doomedPost2ID, doomedReply1ID, doomedReply2ID, doomedDelReplyID, doomedRepostID, doomedQuote1ID, doomedQuote2ID, survPostID)
+	if err != nil {
+		t.Fatalf("insert doomed posts: %v", err)
+	}
+
+	// 301 liked and bookmarked survPostID.
+	if _, err := iso.pool.Exec(ctx, `INSERT INTO likes (user_id, post_id) VALUES (301, $1)`, survPostID); err != nil {
+		t.Fatalf("insert like: %v", err)
+	}
+	if _, err := iso.pool.Exec(ctx, `INSERT INTO bookmarks (user_id, post_id) VALUES (301, $1)`, survPostID); err != nil {
+		t.Fatalf("insert bookmark: %v", err)
+	}
+
+	// 302 has 2 live bare reposts targeting 301's posts (cascaded on delete), 1 already-soft-deleted bare repost, and 1 normal post.
+	_, err = iso.pool.Exec(ctx, `
+		INSERT INTO posts (id, author_id, body, conversation_id, repost_of_id, deleted_at)
+		VALUES
+			($1, 302, '',            $1, $5,   NULL),
+			($2, 302, '',            $2, $6,   NULL),
+			($3, 302, '',            $3, $5,   NOW()),
+			($4, 302, '302 own post', $4, NULL, NULL)
+	`, cascRepost1ID, cascRepost2ID, cascDelRepostID, keeperReposterPID, doomedPost1ID, doomedPost2ID)
+	if err != nil {
+		t.Fatalf("insert reposter posts: %v", err)
+	}
+
+	svc, err := New(ctx, iso.pool, t.TempDir(), "", "external", "external", "", 256, false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	svc.SetRedis(iso.rdb)
+
+	// Populate Redis caches for all affected users, posts, graph sets, and timelines.
+	pipe := iso.rdb.Pipeline()
+	evictKeys := []string{
+		"user:301", "user:302", "user:303", "user:handle:doomed301",
+		"post:" + strconv.FormatInt(survPostID, 10),
+		"post:" + strconv.FormatInt(doomedPost1ID, 10),
+		"post:" + strconv.FormatInt(doomedPost2ID, 10),
+		"post:" + strconv.FormatInt(cascRepost1ID, 10),
+		"post:" + strconv.FormatInt(cascRepost2ID, 10),
+		"flock:following:301", "flock:following:302",
+		"flock:followers:301", "flock:followers:303",
+		"flock:excluded:301", "flock:excluded:304",
+		"timeline:home:302", "timeline:home:warm:302",
+		"timeline:user:301", "timeline:user:warm:301",
+	}
+	for _, k := range evictKeys {
+		pipe.Set(ctx, k, "cached", time.Minute)
+	}
+	for _, pid := range []int64{doomedPost1ID, doomedPost2ID, cascRepost1ID, cascRepost2ID, survPostID} {
+		pipe.ZAdd(ctx, "timeline:global", redis.Z{Score: float64(pid), Member: strconv.FormatInt(pid, 10)})
+	}
+	for _, pid := range []int64{cascRepost1ID, cascRepost2ID, keeperReposterPID} {
+		pipe.ZAdd(ctx, "timeline:user:302", redis.Z{Score: float64(pid), Member: strconv.FormatInt(pid, 10)})
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		t.Fatalf("seed redis caches: %v", err)
+	}
+
+	if err := svc.DeleteUserAccount(ctx, 300, 301); err != nil {
+		t.Fatalf("DeleteUserAccount: %v", err)
+	}
+
+	// Verify surviving users' counters reconciled accurately.
+	var foll302Following, foll302Posts int
+	if err := iso.pool.QueryRow(ctx, `SELECT following_count, post_count FROM users WHERE id = 302`).Scan(&foll302Following, &foll302Posts); err != nil {
+		t.Fatalf("query user 302: %v", err)
+	}
+	if foll302Following != 1 {
+		t.Fatalf("expected user 302 following_count=1, got %d", foll302Following)
+	}
+	if foll302Posts != 3 {
+		t.Fatalf("expected user 302 post_count=3 (decremented by 2 live cascaded reposts), got %d", foll302Posts)
+	}
+
+	var targ303Followers int
+	if err := iso.pool.QueryRow(ctx, `SELECT follower_count FROM users WHERE id = 303`).Scan(&targ303Followers); err != nil {
+		t.Fatalf("query user 303: %v", err)
+	}
+	if targ303Followers != 1 {
+		t.Fatalf("expected user 303 follower_count=1, got %d", targ303Followers)
+	}
+
+	// Verify surviving post counters reconciled accurately.
+	var likeCnt, bmCnt, replyCnt, repostCnt, quoteCnt int
+	if err := iso.pool.QueryRow(ctx, `
+		SELECT like_count, bookmark_count, reply_count, repost_count, quote_count
+		FROM posts WHERE id = $1
+	`, survPostID).Scan(&likeCnt, &bmCnt, &replyCnt, &repostCnt, &quoteCnt); err != nil {
+		t.Fatalf("query surviving post: %v", err)
+	}
+	if likeCnt != 1 || bmCnt != 0 || replyCnt != 1 || repostCnt != 0 || quoteCnt != 0 {
+		t.Fatalf("surviving post counters mismatch: got like=%d bm=%d reply=%d repost=%d quote=%d, want 1,0,1,0,0",
+			likeCnt, bmCnt, replyCnt, repostCnt, quoteCnt)
+	}
+
+	// Verify all affected Redis cache keys were evicted.
+	for _, k := range evictKeys {
+		if exists := iso.rdb.Exists(ctx, k).Val(); exists != 0 {
+			t.Fatalf("expected Redis key %s to be evicted after DeleteUserAccount", k)
+		}
+	}
+
+	// Verify doomed posts and cascaded bare reposts were removed from timeline:global while survPostID remains.
+	for _, pid := range []int64{doomedPost1ID, doomedPost2ID, cascRepost1ID, cascRepost2ID} {
+		if _, err := iso.rdb.ZScore(ctx, "timeline:global", strconv.FormatInt(pid, 10)).Result(); err != redis.Nil {
+			t.Fatalf("expected post %d removed from timeline:global, got err=%v", pid, err)
+		}
+	}
+	if _, err := iso.rdb.ZScore(ctx, "timeline:global", strconv.FormatInt(survPostID, 10)).Result(); err != nil {
+		t.Fatalf("expected surviving post %d to remain in timeline:global, got err=%v", survPostID, err)
+	}
+
+	// Verify cascaded bare reposts were removed from timeline:user:302 while 302's own post remains.
+	for _, pid := range []int64{cascRepost1ID, cascRepost2ID} {
+		if _, err := iso.rdb.ZScore(ctx, "timeline:user:302", strconv.FormatInt(pid, 10)).Result(); err != redis.Nil {
+			t.Fatalf("expected cascaded repost %d removed from timeline:user:302, got err=%v", pid, err)
+		}
+	}
+	if _, err := iso.rdb.ZScore(ctx, "timeline:user:302", strconv.FormatInt(keeperReposterPID, 10)).Result(); err != nil {
+		t.Fatalf("expected 302's own post %d to remain in timeline:user:302, got err=%v", keeperReposterPID, err)
+	}
+}
+
 

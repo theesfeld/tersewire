@@ -225,6 +225,38 @@ func (s *Service) SendMessage(ctx context.Context, senderID, convID int64, body 
 		return nil, model.ErrBlocked("You cannot message this account")
 	}
 
+	var peerSuspendedAt *time.Time
+	err = s.db.QueryRow(ctx, `
+		SELECT suspended_at
+		FROM users
+		WHERE id = $1
+	`, peerID).Scan(&peerSuspendedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, model.ErrDMDisabled("Cannot send direct messages to this account")
+		}
+		return nil, fmt.Errorf("check dm recipient status: %w", err)
+	}
+	if peerSuspendedAt != nil {
+		return nil, model.ErrDMDisabled("Cannot send direct messages to this account")
+	}
+
+	var senderSuspendedAt *time.Time
+	err = s.db.QueryRow(ctx, `
+		SELECT suspended_at
+		FROM users
+		WHERE id = $1
+	`, senderID).Scan(&senderSuspendedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, model.ErrForbidden("Account is suspended")
+		}
+		return nil, fmt.Errorf("check dm sender status: %w", err)
+	}
+	if senderSuspendedAt != nil {
+		return nil, model.ErrForbidden("Account is suspended")
+	}
+
 	msgID, err := s.sf.NextID()
 	if err != nil {
 		return nil, fmt.Errorf("generate message snowflake id: %w", err)

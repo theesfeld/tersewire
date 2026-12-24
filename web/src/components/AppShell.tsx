@@ -103,7 +103,9 @@ export function AppShell({ children }: AppShellProps) {
   );
 
   const showDMsNav = Boolean(currentUser) && config.enable_dms !== false;
-  const hideRightSearch = pathname.startsWith('/explore') || pathname.startsWith('/search');
+  const guestBrowsingBlocked = !currentUser && config.allow_guest_browsing === false;
+  const hideRightSearch =
+    guestBrowsingBlocked || pathname.startsWith('/explore') || pathname.startsWith('/search');
   const hasPendingHomePosts = pendingFollowing + pendingLatest > 0;
   const showGuestBanner = authChecked && !currentUser;
 
@@ -169,7 +171,7 @@ export function AppShell({ children }: AppShellProps) {
   // Debounced live people search for right-rail typeahead
   useEffect(() => {
     const trimmed = searchQuery.trim();
-    if (!searchFocused || !trimmed || hideRightSearch) {
+    if (!searchFocused || !trimmed || hideRightSearch || guestBrowsingBlocked) {
       setPeopleResults([]);
       setSearchingPeople(false);
       return;
@@ -205,7 +207,7 @@ export function AppShell({ children }: AppShellProps) {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [searchQuery, searchFocused, hideRightSearch]);
+  }, [searchQuery, searchFocused, hideRightSearch, guestBrowsingBlocked]);
 
   // Matching hashtags from store activeTags for right-rail typeahead
   const matchingTags = useMemo(() => {
@@ -785,54 +787,56 @@ export function AppShell({ children }: AppShellProps) {
           )}
 
           {/* Active Tags Card */}
-          <section
-            aria-labelledby="tw-rail-active-tags-heading"
-            className="overflow-hidden rounded-[16px] border border-[var(--border-primary)] bg-[var(--bg-primary)]"
-          >
-            <div className="px-4 pb-2 pt-3">
-              <h2
-                id="tw-rail-active-tags-heading"
-                className="m-0 text-[20px] font-extrabold leading-6 text-[var(--text-primary)]"
-              >
-                Active tags
-              </h2>
-              <p className="mb-0 mt-0.5 text-[13px] leading-4 text-[var(--text-secondary)]">
-                24h post counts · Unranked
-              </p>
-            </div>
-
-            {activeTags.length > 0 ? (
-              <ul className="m-0 list-none p-0">
-                {activeTags.slice(0, 6).map((item) => (
-                  <li key={item.tag}>
-                    <Link
-                      to={`/search?q=${encodeURIComponent(`#${item.tag}`)}`}
-                      className="block px-4 py-2.5 transition-colors hover:bg-[var(--bg-post-hover)]"
-                    >
-                      <div className="truncate text-[15px] font-bold leading-5 text-[var(--text-primary)]">
-                        #{item.tag}
-                      </div>
-                      <div className="tw-nums mt-0.5 text-[13px] leading-4 text-[var(--text-secondary)]">
-                        {formatFullCount(item.post_count)}{' '}
-                        {item.post_count === 1 ? 'post' : 'posts'}
-                      </div>
-                    </Link>
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <p className="m-0 px-4 py-3 text-[14px] leading-5 text-[var(--text-secondary)]">
-                No active tags in the last 24 hours.
-              </p>
-            )}
-
-            <Link
-              to="/explore"
-              className="block px-4 py-3 text-[15px] leading-5 text-[var(--accent)] transition-colors hover:bg-[var(--bg-post-hover)]"
+          {!guestBrowsingBlocked && (
+            <section
+              aria-labelledby="tw-rail-active-tags-heading"
+              className="overflow-hidden rounded-[16px] border border-[var(--border-primary)] bg-[var(--bg-primary)]"
             >
-              Show more
-            </Link>
-          </section>
+              <div className="px-4 pb-2 pt-3">
+                <h2
+                  id="tw-rail-active-tags-heading"
+                  className="m-0 text-[20px] font-extrabold leading-6 text-[var(--text-primary)]"
+                >
+                  Active tags
+                </h2>
+                <p className="mb-0 mt-0.5 text-[13px] leading-4 text-[var(--text-secondary)]">
+                  24h post counts · Unranked
+                </p>
+              </div>
+
+              {activeTags.length > 0 ? (
+                <ul className="m-0 list-none p-0">
+                  {activeTags.slice(0, 6).map((item) => (
+                    <li key={item.tag}>
+                      <Link
+                        to={`/search?q=${encodeURIComponent(`#${item.tag}`)}`}
+                        className="block px-4 py-2.5 transition-colors hover:bg-[var(--bg-post-hover)]"
+                      >
+                        <div className="truncate text-[15px] font-bold leading-5 text-[var(--text-primary)]">
+                          #{item.tag}
+                        </div>
+                        <div className="tw-nums mt-0.5 text-[13px] leading-4 text-[var(--text-secondary)]">
+                          {formatFullCount(item.post_count)}{' '}
+                          {item.post_count === 1 ? 'post' : 'posts'}
+                        </div>
+                      </Link>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="m-0 px-4 py-3 text-[14px] leading-5 text-[var(--text-secondary)]">
+                  No active tags in the last 24 hours.
+                </p>
+              )}
+
+              <Link
+                to="/explore"
+                className="block px-4 py-3 text-[15px] leading-5 text-[var(--accent)] transition-colors hover:bg-[var(--bg-post-hover)]"
+              >
+                Show more
+              </Link>
+            </section>
+          )}
 
           {/* Keyboard Shortcuts Card */}
           <section

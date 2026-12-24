@@ -40,6 +40,7 @@ type Config struct {
 	WorkerID                 int64
 	StaticDir                string
 	RateLimitRPS             float64
+	RateLimitRPSFromEnv      bool
 	TrustProxy               bool
 	GeoIPDBPath              string
 }
@@ -181,6 +182,7 @@ func Load() (*Config, error) {
 		if err != nil || cfg.RateLimitRPS <= 0 {
 			return nil, fmt.Errorf("invalid RATE_LIMIT_RPS %q: must be > 0", v)
 		}
+		cfg.RateLimitRPSFromEnv = true
 	}
 	if v := envStr("TRUST_PROXY"); v != "" {
 		cfg.TrustProxy, err = strconv.ParseBool(v)

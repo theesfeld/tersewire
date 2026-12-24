@@ -667,4 +667,82 @@ func TestHydratePostsPrunesDeletedAuthorsAndBareReposts(t *testing.T) {
 	}
 }
 
+func TestSuspendedAuthorBlockedAcrossVisibilityAndRepost(t *testing.T) {
+	env := setupTweetypieEnv(t)
+	ctx := env.ctx
+
+	author := env.createUser(t, "susp_author")
+	viewer := env.createUser(t, "susp_viewer")
+
+	post, err := env.svc.CreatePost(ctx, author.ID, tweetypie.CreatePostInput{
+		Body: "Original post before suspension",
+	})
+	if err != nil {
+		t.Fatalf("CreatePost: %v", err)
+	}
+	if _, err := env.svc.EditPost(ctx, author.ID, post.ID, "Edited post before suspension", 15); err != nil {
+		t.Fatalf("EditPost: %v", err)
+	}
+
+	pollPost, err := env.svc.CreatePost(ctx, author.ID, tweetypie.CreatePostInput{
+		Body: "Poll before suspension",
+		Poll: &model.CreatePollInput{
+			Options:     []string{"Alpha", "Beta"},
+			DurationMin: 120,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreatePost poll: %v", err)
+	}
+
+	// Suspend author in DB, stub user store, and evict Redis user cache.
+	if _, err := env.db.Exec(ctx, `UPDATE users SET suspended_at = NOW() WHERE id = $1`, author.ID); err != nil {
+		t.Fatalf("suspend author: %v", err)
+	}
+	now := time.Now().UTC()
+	suspAuthorCopy := *author
+	suspAuthorCopy.SuspendedAt = &now
+	env.users.add(&suspAuthorCopy)
+	_ = env.rdb.Del(ctx, fmt.Sprintf("user:%d", author.ID)).Err()
+
+	// 1. UserStore-backed service path (s.users != nil):
+	if _, err := env.svc.CreatePost(ctx, viewer.ID, tweetypie.CreatePostInput{
+		Body:            "replying to suspended",
+		InReplyToPostID: &post.ID,
+	}); !isTweetypieAppErr(err, model.ErrCodeNotFound) {
+		t.Fatalf("expected NOT_FOUND replying to suspended author (users store), got %v", err)
+	}
+	if _, err := env.svc.CreatePost(ctx, viewer.ID, tweetypie.CreatePostInput{
+		Body:      "quoting suspended",
+		QuoteOfID: &post.ID,
+	}); !isTweetypieAppErr(err, model.ErrCodeNotFound) {
+		t.Fatalf("expected NOT_FOUND quoting suspended author (users store), got %v", err)
+	}
+	if _, err := env.svc.Repost(ctx, viewer.ID, post.ID); !isTweetypieAppErr(err, model.ErrCodeNotFound) {
+		t.Fatalf("expected NOT_FOUND reposting suspended author, got %v", err)
+	}
+	if _, err := env.svc.VotePoll(ctx, viewer.ID, pollPost.ID, 0); !isTweetypieAppErr(err, model.ErrCodeNotFound) {
+		t.Fatalf("expected NOT_FOUND voting on suspended author's poll (users store), got %v", err)
+	}
+	if _, err := env.svc.GetEditHistory(ctx, post.ID, &viewer.ID); !isTweetypieAppErr(err, model.ErrCodeNotFound) {
+		t.Fatalf("expected NOT_FOUND viewing suspended author's edit history (users store), got %v", err)
+	}
+
+	// 2. DB-fallback path (s.users == nil):
+	dbFallbackSvc := tweetypie.New(env.db, env.rdb, env.sf, &config.Config{PostMaxChars: 256, MaxMediaPerPost: 4}, nil, env.graph, nil, nil, nil)
+	if _, err := dbFallbackSvc.CreatePost(ctx, viewer.ID, tweetypie.CreatePostInput{
+		Body:            "replying to suspended via db fallback",
+		InReplyToPostID: &post.ID,
+	}); !isTweetypieAppErr(err, model.ErrCodeNotFound) {
+		t.Fatalf("expected NOT_FOUND replying to suspended author (DB fallback), got %v", err)
+	}
+	if _, err := dbFallbackSvc.VotePoll(ctx, viewer.ID, pollPost.ID, 0); !isTweetypieAppErr(err, model.ErrCodeNotFound) {
+		t.Fatalf("expected NOT_FOUND voting on suspended author's poll (DB fallback), got %v", err)
+	}
+	if _, err := dbFallbackSvc.GetEditHistory(ctx, post.ID, &viewer.ID); !isTweetypieAppErr(err, model.ErrCodeNotFound) {
+		t.Fatalf("expected NOT_FOUND viewing suspended author's edit history (DB fallback), got %v", err)
+	}
+}
+
+
 

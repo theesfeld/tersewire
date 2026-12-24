@@ -644,15 +644,19 @@ func (s *Service) Repost(ctx context.Context, userID, targetPostID int64) (*mode
 
 	if targetAuthorID != userID {
 		var targetProtected bool
+		var targetSuspendedAt *time.Time
 		if err := tx.QueryRow(ctx, `
-			SELECT is_protected
+			SELECT is_protected, suspended_at
 			FROM users
 			WHERE id = $1
-		`, targetAuthorID).Scan(&targetProtected); err != nil {
+		`, targetAuthorID).Scan(&targetProtected, &targetSuspendedAt); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil, model.ErrNotFound("Author not found")
 			}
 			return nil, fmt.Errorf("check repost target protection: %w", err)
+		}
+		if targetSuspendedAt != nil {
+			return nil, model.ErrNotFound("Post not found")
 		}
 		if targetProtected {
 			return nil, model.ErrForbidden("Cannot repost posts from a protected account")
