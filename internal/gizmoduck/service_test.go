@@ -1,0 +1,487 @@
+package gizmoduck
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
+
+	"github.com/theesfeld/tersewire/internal/config"
+	"github.com/theesfeld/tersewire/internal/model"
+	"github.com/theesfeld/tersewire/internal/snowflake"
+	"github.com/theesfeld/tersewire/internal/storage"
+)
+
+func TestValidateBioRejectsLinks(t *testing.T) {
+	forbiddenBios := []struct {
+		name string
+		bio  string
+	}{
+		{"http scheme", "Visit http://example.com for details"},
+		{"https scheme", "Check out https://tersewire.example/posts"},
+		{"uppercase https", "HTTPS://EXAMPLE.COM/path?a=1&b=2"},
+		{"ftp scheme", "Mirror at ftp://files.example.org/pub"},
+		{"ftps scheme", "Secure ftps://files.example.org"},
+		{"mailto scheme", "Reach me at mailto:ada@example.com"},
+		{"tg scheme", "Channel tg://resolve?domain=news"},
+		{"protocol relative", "Look at //example.org/test"},
+		{"www lowercase", "Find me at www.example.com"},
+		{"www uppercase", "WWW.EXAMPLE.ORG"},
+		{"www in parens", "Builder (www.mysite.dev)"},
+		{"bare com", "My site is example.com"},
+		{"bare com uppercase", "Check EXAMPLE.COM"},
+		{"bare shortener x.co", "Read more at x.co/abc"},
+		{"bare shortener t.co", "Link: t.co/12345"},
+		{"bare linktr.ee", "All links: linktr.ee/foo"},
+		{"bare github with path", "Code at github.com/u"},
+		{"subdomain org", "Docs at sub.domain.org"},
+		{"deep subdomain dev", "a.b.c.example.dev"},
+		{"bare io", "API at tersewire.io"},
+		{"bare ai", "Notes at notes.ai"},
+		{"bare app", "Try my.app today"},
+		{"bare gg", "Join server.gg/abc"},
+		{"bare me", "Reach t.me/channel"},
+		{"bare tv", "Streaming at twitch.tv/ada"},
+		{"bare xyz", "Portfolio on ada.xyz"},
+		{"bare ly", "Short bit.ly/3abc"},
+		{"bare cc", "tiny.cc/123"},
+		{"bare sh", "deploy.sh"},
+		{"bare to", "go.to/notes"},
+		{"bare uk", "news.bbc.co.uk"},
+		{"bare de", "heise.de"},
+		{"bare jp", "example.jp"},
+		{"bare social", "mastodon.social"},
+		{"bare bio", "links.bio"},
+		{"bare world", "hello.world"},
+		{"bare cloud", "myhost.cloud"},
+		{"bare design", "ada.design"},
+		{"bare works", "studio.works"},
+		{"bare with port", "example.com:8080"},
+		{"bare after ellipsis", "Check this out...example.com"},
+		{"bare after code token no space", "Node.js,example.com"},
+		{"bare email domain", "Contact ada@example.com"},
+		{"punycode domain", "xn--bcher-kva.example"},
+		{"punycode com", "xn--80ak6aa92e.com"},
+		{"one dot leader U+2024", "example\u2024com"},
+		{"fullwidth dot U+FF0E", "example\uFF0Ecom"},
+		{"ideographic dot U+3002", "example\u3002com"},
+		{"glued middle dot", "example\u00B7com"},
+		{"bracket dot spaced", "example [dot] com"},
+		{"bracket dot tight", "example[dot]com"},
+		{"paren dot spaced", "example (dot) org"},
+		{"paren dot tight", "example(dot)io"},
+		{"brace dot", "example{dot}dev"},
+		{"bracket literal dot", "example[.]com"},
+		{"paren literal dot", "example (.) net"},
+		{"spoken dot com", "Find me at myblog dot com"},
+		{"zero-width char in domain", "ex\u200Bample.com"},
+		{"zero-width char before dot", "example\uFEFF.io"},
+		{"zero-width char in scheme", "ht\u200Ctps://example.com"},
+		{"fullwidth ascii url", "\uFF48\uFF54\uFF54\uFF50\uFF53\uFF1A\uFF0F\uFF0F\uFF45\uFF58\uFF41\uFF4D\uFF50\uFF4C\uFF45\uFF0E\uFF43\uFF4F\uFF4D"},
+		{"fullwidth bare domain", "\uFF45\uFF58\uFF41\uFF4D\uFF50\uFF4C\uFF45\uFF0E\uFF43\uFF4F\uFF4D"},
+		{"ipv4 bare", "Server at 192.168.1.1"},
+		{"ipv4 with path", "DNS 8.8.8.8/query"},
+		{"ipv4 with port", "Local 127.0.0.1:8080"},
+		{"custom tld with path", "Read foo.museum/archive"},
+	}
+
+	for _, tc := range forbiddenBios {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateBio(tc.bio)
+			if err == nil {
+				t.Fatalf("expected BioLinksForbidden for %q, got nil", tc.bio)
+			}
+			var appErr *model.AppError
+			if !errors.As(err, &appErr) {
+				t.Fatalf("expected *model.AppError, got %T: %v", err, err)
+			}
+			if appErr.Status != http.StatusUnprocessableEntity || appErr.Code != model.ErrCodeBioLinksForbidden {
+				t.Fatalf("expected 422 BIO_LINKS_FORBIDDEN for %q, got %d %s", tc.bio, appErr.Status, appErr.Code)
+			}
+		})
+	}
+}
+
+func TestValidateBioAllowsValidProse(t *testing.T) {
+	validBios := []struct {
+		name string
+		bio  string
+	}{
+		{"empty", ""},
+		{"prose with mentions and hashtags", "I build systems. Sometimes fast. Also @mentions and #hashtags!"},
+		{"version numbers", "Go 1.24 + Postgres 16"},
+		{"semver short", "v2.0"},
+		{"semver full", "Shipping v2.1.3-rc1 daily"},
+		{"cpp", "C++ and Rust kernel hacker"},
+		{"nodejs", "Node.js"},
+		{"nodejs with slash", "Node.js/React + PostgreSQL + Redis"},
+		{"code filenames", "Writing main.py, lib.rs, main.go, and README.md"},
+		{"spaced middle dot separators", "Engineer \u00B7 Distributed Systems \u00B7 Coffee"},
+		{"abbreviations", "Ph.D. in CS, U.S. based, e.g. compilers & databases"},
+		{"ellipsis", "Hello, World! Building fast software..."},
+		{"mr and dr", "Dr.Who fan and Mr.Robot enthusiast"},
+		{"exact 160 ascii", strings.Repeat("a", 160)},
+		{"exact 160 combining accents", strings.Repeat("e\u0301", 160)},
+		{"exact 160 zwj emojis", strings.Repeat("\U0001F468\u200D\U0001F469\u200D\U0001F467\u200D\U0001F466", 160)},
+	}
+
+	for _, tc := range validBios {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ValidateBio(tc.bio); err != nil {
+				t.Fatalf("expected valid bio %q to pass, got error: %v", tc.bio, err)
+			}
+		})
+	}
+}
+
+func TestValidateBioLengthLimit(t *testing.T) {
+	cases := []struct {
+		name string
+		bio  string
+	}{
+		{"161 ascii", strings.Repeat("a", 161)},
+		{"161 emojis", strings.Repeat("\U0001F680", 161)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateBio(tc.bio)
+			var appErr *model.AppError
+			if !errors.As(err, &appErr) || appErr.Status != http.StatusUnprocessableEntity || appErr.Code != model.ErrCodeValidationError {
+				t.Fatalf("expected 422 VALIDATION_ERROR for %s, got %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestArgon2idPasswordHashing(t *testing.T) {
+	password := "correct-horse-battery-staple-2026!"
+
+	h1, err := HashPassword(password)
+	if err != nil {
+		t.Fatalf("HashPassword 1: %v", err)
+	}
+	h2, err := HashPassword(password)
+	if err != nil {
+		t.Fatalf("HashPassword 2: %v", err)
+	}
+
+	if !strings.HasPrefix(h1, "$argon2id$v=19$") {
+		t.Fatalf("expected PHC argon2id prefix, got %q", h1)
+	}
+	if h1 == h2 {
+		t.Fatal("expected distinct random salts to produce distinct hashes")
+	}
+
+	ok, err := VerifyPassword(password, h1)
+	if err != nil || !ok {
+		t.Fatalf("expected valid password to verify true, got ok=%v err=%v", ok, err)
+	}
+
+	ok, err = VerifyPassword("wrong-password", h1)
+	if err != nil || ok {
+		t.Fatalf("expected wrong password to verify false, got ok=%v err=%v", ok, err)
+	}
+
+	if _, err := VerifyPassword(password, "not-a-phc-hash"); err == nil {
+		t.Fatal("expected error for malformed PHC hash")
+	}
+}
+
+type testEnv struct {
+	pool *pgxpool.Pool
+	rdb  *redis.Client
+	sf   *snowflake.Generator
+	svc  *Service
+}
+
+func setupTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+
+	dbURL := os.Getenv("DATABASE_URL")
+	if dbURL == "" {
+		dbURL = "postgres://tersewire:tersewire@localhost:5432/tersewire?sslmode=disable"
+	}
+	redisURL := os.Getenv("REDIS_URL")
+	if redisURL == "" {
+		redisURL = "redis://localhost:6379/0"
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	pool, err := storage.NewPostgresPool(ctx, dbURL)
+	if err != nil {
+		t.Fatalf("NewPostgresPool: %v", err)
+	}
+	rdb, err := storage.NewRedisClient(ctx, redisURL)
+	if err != nil {
+		pool.Close()
+		t.Fatalf("NewRedisClient: %v", err)
+	}
+	if err := storage.RunMigrations(ctx, pool); err != nil {
+		_ = rdb.Close()
+		pool.Close()
+		t.Fatalf("RunMigrations: %v", err)
+	}
+
+	sf, err := snowflake.New(1, 1)
+	if err != nil {
+		_ = rdb.Close()
+		pool.Close()
+		t.Fatalf("snowflake.New: %v", err)
+	}
+
+	cfg := &config.Config{SessionTTL: 24 * time.Hour}
+	svc := New(pool, rdb, sf, cfg)
+
+	t.Cleanup(func() {
+		_ = rdb.Close()
+		pool.Close()
+	})
+
+	return &testEnv{pool: pool, rdb: rdb, sf: sf, svc: svc}
+}
+
+func cleanupUsers(t *testing.T, pool *pgxpool.Pool, rdb *redis.Client, userIDs []int64, handles []string) {
+	t.Helper()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if len(userIDs) > 0 {
+			_, _ = pool.Exec(ctx, `DELETE FROM users WHERE id = ANY($1)`, userIDs)
+			keys := make([]string, 0, len(userIDs)+len(handles))
+			for _, id := range userIDs {
+				keys = append(keys, userCacheKey(id))
+			}
+			for _, h := range handles {
+				keys = append(keys, handleCacheKey(strings.ToLower(h)))
+			}
+			_ = rdb.Del(ctx, keys...).Err()
+		}
+	})
+}
+
+func uniqueSuffix() string {
+	return fmt.Sprintf("%d", time.Now().UnixNano()%1_000_000_000)
+}
+
+func TestGizmoduckRegisterLoginSessionsAndCollisions(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+
+	suf := uniqueSuffix()
+	handle := "Ada_" + suf
+	email := "Ada." + suf + "@tersewire.local"
+	password := "super-secret-pass-123"
+
+	// Validation checks.
+	if _, _, err := env.svc.Register(ctx, "ab", email, password, "Short"); !isAppErr(err, model.ErrCodeValidationError) {
+		t.Fatalf("expected validation error for 2-char handle, got %v", err)
+	}
+	if _, _, err := env.svc.Register(ctx, "bad-handle!", email, password, "Bad"); !isAppErr(err, model.ErrCodeValidationError) {
+		t.Fatalf("expected validation error for invalid handle chars, got %v", err)
+	}
+	for _, reserved := range []string{"home", "explore", "API", "graphql", "admin", "settings", "notifications", "bookmarks", "login", "register", "i"} {
+		if _, _, err := env.svc.Register(ctx, reserved, email, password, "Reserved"); !isAppErr(err, model.ErrCodeValidationError) {
+			t.Fatalf("expected validation error for reserved handle %q, got %v", reserved, err)
+		}
+	}
+	if _, _, err := env.svc.Register(ctx, handle, "not-an-email", password, "Ada"); !isAppErr(err, model.ErrCodeValidationError) {
+		t.Fatalf("expected validation error for bad email, got %v", err)
+	}
+	if _, _, err := env.svc.Register(ctx, handle, email, "short7", "Ada"); !isAppErr(err, model.ErrCodeValidationError) {
+		t.Fatalf("expected validation error for short password, got %v", err)
+	}
+
+	// Register user.
+	user, token, err := env.svc.Register(ctx, handle, email, password, "Ada Lovelace")
+	if err != nil {
+		t.Fatalf("Register failed: %v", err)
+	}
+	cleanupUsers(t, env.pool, env.rdb, []int64{user.ID}, []string{user.Handle})
+	if user.Handle != handle || user.DisplayName != "Ada Lovelace" || token == "" {
+		t.Fatalf("unexpected registered user/token: %+v tokenLen=%d", user, len(token))
+	}
+
+	// Duplicate handle (different case) -> 409 CONFLICT.
+	if _, _, err := env.svc.Register(ctx, strings.ToLower(handle), "other."+suf+"@tersewire.local", password, "Dup"); !isAppErr(err, model.ErrCodeConflict) {
+		t.Fatalf("expected CONFLICT on duplicate handle, got %v", err)
+	}
+
+	// Duplicate email (different case) -> 409 CONFLICT.
+	if _, _, err := env.svc.Register(ctx, "Other_"+suf, strings.ToUpper(email), password, "Dup"); !isAppErr(err, model.ErrCodeConflict) {
+		t.Fatalf("expected CONFLICT on duplicate email, got %v", err)
+	}
+
+	// AuthenticateToken via Redis cache hit.
+	authed, err := env.svc.AuthenticateToken(ctx, token)
+	if err != nil || authed.ID != user.ID {
+		t.Fatalf("AuthenticateToken (cached) failed: user=%+v err=%v", authed, err)
+	}
+
+	// Clear Redis session key to verify PG fallback + cache re-hydration.
+	_, hexDigest := hashSessionToken(token)
+	_ = env.rdb.Del(ctx, sessionCacheKey(hexDigest)).Err()
+	authed, err = env.svc.AuthenticateToken(ctx, token)
+	if err != nil || authed.ID != user.ID {
+		t.Fatalf("AuthenticateToken (PG fallback) failed: user=%+v err=%v", authed, err)
+	}
+
+	// Login by handle (case-insensitive & with '@') and by email.
+	for _, ident := range []string{strings.ToLower(handle), strings.ToUpper(handle), "@" + handle, strings.ToUpper(email)} {
+		u, tok, loginErr := env.svc.Login(ctx, ident, password)
+		if loginErr != nil || u.ID != user.ID || tok == "" {
+			t.Fatalf("Login(%q) failed: user=%+v err=%v", ident, u, loginErr)
+		}
+		if err := env.svc.Logout(ctx, tok); err != nil {
+			t.Fatalf("Logout(%q) failed: %v", ident, err)
+		}
+		if _, authErr := env.svc.AuthenticateToken(ctx, tok); !isAppErr(authErr, model.ErrCodeUnauthorized) {
+			t.Fatalf("expected UNAUTHORIZED after Logout, got %v", authErr)
+		}
+	}
+
+	// Wrong password & unknown user -> 401 UNAUTHORIZED.
+	if _, _, err := env.svc.Login(ctx, handle, "wrong-password-123"); !isAppErr(err, model.ErrCodeUnauthorized) {
+		t.Fatalf("expected UNAUTHORIZED for wrong password, got %v", err)
+	}
+	if _, _, err := env.svc.Login(ctx, "nobody_"+suf, password); !isAppErr(err, model.ErrCodeUnauthorized) {
+		t.Fatalf("expected UNAUTHORIZED for unknown user, got %v", err)
+	}
+
+	// Expired session -> 401 UNAUTHORIZED.
+	expiredToken, err := env.svc.CreateSession(ctx, user.ID)
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	expHash, expHex := hashSessionToken(expiredToken)
+	_, err = env.pool.Exec(ctx, `UPDATE sessions SET expires_at = NOW() - INTERVAL '1 minute' WHERE token_hash = $1`, expHash)
+	if err != nil {
+		t.Fatalf("expire session: %v", err)
+	}
+	_ = env.rdb.Del(ctx, sessionCacheKey(expHex)).Err()
+	if _, err := env.svc.AuthenticateToken(ctx, expiredToken); !isAppErr(err, model.ErrCodeUnauthorized) {
+		t.Fatalf("expected UNAUTHORIZED for expired session, got %v", err)
+	}
+}
+
+func TestGizmoduckProfileUpdateAndBatchHydration(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+	suf := uniqueSuffix()
+
+	u1, _, err := env.svc.Register(ctx, "User1_"+suf, "u1."+suf+"@tersewire.local", "password123", "User One")
+	if err != nil {
+		t.Fatalf("Register u1: %v", err)
+	}
+	u2, _, err := env.svc.Register(ctx, "User2_"+suf, "u2."+suf+"@tersewire.local", "password123", "User Two")
+	if err != nil {
+		t.Fatalf("Register u2: %v", err)
+	}
+	u3, _, err := env.svc.Register(ctx, "User3_"+suf, "u3."+suf+"@tersewire.local", "password123", "User Three")
+	if err != nil {
+		t.Fatalf("Register u3: %v", err)
+	}
+	cleanupUsers(t, env.pool, env.rdb, []int64{u1.ID, u2.ID, u3.ID}, []string{u1.Handle, u2.Handle, u3.Handle})
+
+	// UpdateProfile rejects bio links with 422 BIO_LINKS_FORBIDDEN.
+	badBio := "Check my site https://example.com"
+	if _, err := env.svc.UpdateProfile(ctx, u1.ID, ProfilePatch{Bio: &badBio}); !isAppErr(err, model.ErrCodeBioLinksForbidden) {
+		t.Fatalf("expected BIO_LINKS_FORBIDDEN on UpdateProfile, got %v", err)
+	}
+
+	// UpdateProfile rejects external avatar URLs and path traversal (Prime Directive #1: zero external assets).
+	extAvatar := "https://cdn.example.com/avatar.png"
+	if _, err := env.svc.UpdateProfile(ctx, u1.ID, ProfilePatch{AvatarURL: &extAvatar}); !isAppErr(err, model.ErrCodeValidationError) {
+		t.Fatalf("expected VALIDATION_ERROR for external avatar URL, got %v", err)
+	}
+	traversalBanner := "/media/../secret.png"
+	if _, err := env.svc.UpdateProfile(ctx, u1.ID, ProfilePatch{BannerURL: &traversalBanner}); !isAppErr(err, model.ErrCodeValidationError) {
+		t.Fatalf("expected VALIDATION_ERROR for path traversal banner URL, got %v", err)
+	}
+
+	// Valid UpdateProfile updates fields and invalidates Redis cache.
+	newName := "Ada Updated"
+	goodBio := "Go 1.24 + Postgres 16. @mentions #tersewire"
+	newLoc := "London"
+	localAvatar := "/media/1871520193847193601"
+	localBanner := "/media/1871520193847193602.png"
+	updated, err := env.svc.UpdateProfile(ctx, u1.ID, ProfilePatch{
+		DisplayName: &newName,
+		Bio:         &goodBio,
+		Location:    &newLoc,
+		AvatarURL:   &localAvatar,
+		BannerURL:   &localBanner,
+	})
+	if err != nil {
+		t.Fatalf("UpdateProfile valid failed: %v", err)
+	}
+	if updated.DisplayName != newName || updated.Bio != goodBio || updated.Location != newLoc || updated.AvatarURL != localAvatar || updated.BannerURL != localBanner {
+		t.Fatalf("unexpected updated user: %+v", updated)
+	}
+
+	// Re-fetch via GetByID and GetByHandle (case-insensitive) to verify fresh value after cache invalidation.
+	fetchedByID, err := env.svc.GetByID(ctx, u1.ID)
+	if err != nil || fetchedByID.Bio != goodBio {
+		t.Fatalf("GetByID after update mismatch: %+v err=%v", fetchedByID, err)
+	}
+	fetchedByHandle, err := env.svc.GetByHandle(ctx, strings.ToLower(u1.Handle))
+	if err != nil || fetchedByHandle.ID != u1.ID || fetchedByHandle.Bio != goodBio {
+		t.Fatalf("GetByHandle after update mismatch: %+v err=%v", fetchedByHandle, err)
+	}
+
+	// Evict u2 from Redis so BatchGetByIDs exercises mixed Redis-hit + PG-miss path.
+	env.svc.InvalidateUserCache(ctx, u2.ID)
+	batchIDs, err := env.svc.BatchGetByIDs(ctx, []int64{u1.ID, u2.ID, u3.ID, u1.ID, 999999999999})
+	if err != nil {
+		t.Fatalf("BatchGetByIDs failed: %v", err)
+	}
+	if len(batchIDs) != 3 {
+		t.Fatalf("expected 3 users in BatchGetByIDs, got %d", len(batchIDs))
+	}
+	if batchIDs[u1.ID].DisplayName != newName || batchIDs[u2.ID].Handle != u2.Handle || batchIDs[u3.ID].Handle != u3.Handle {
+		t.Fatalf("unexpected BatchGetByIDs payload: %+v", batchIDs)
+	}
+
+	// Evict handle cache for u3 so BatchGetByHandles exercises mixed cache + PG fallback.
+	_ = env.rdb.Del(ctx, handleCacheKey(strings.ToLower(u3.Handle))).Err()
+	batchHandles, err := env.svc.BatchGetByHandles(ctx, []string{
+		strings.ToUpper(u1.Handle),
+		"@" + strings.ToLower(u2.Handle),
+		u3.Handle,
+		"nonexistent_" + suf,
+	})
+	if err != nil {
+		t.Fatalf("BatchGetByHandles failed: %v", err)
+	}
+	if len(batchHandles) != 3 {
+		t.Fatalf("expected 3 users in BatchGetByHandles, got %d", len(batchHandles))
+	}
+	if batchHandles[strings.ToLower(u1.Handle)].ID != u1.ID ||
+		batchHandles[strings.ToLower(u2.Handle)].ID != u2.ID ||
+		batchHandles[strings.ToLower(u3.Handle)].ID != u3.ID {
+		t.Fatalf("unexpected BatchGetByHandles result: %+v", batchHandles)
+	}
+}
+
+func isAppErr(err error, code model.ErrorCode) bool {
+	var appErr *model.AppError
+	return errors.As(err, &appErr) && appErr.Code == code
+}
+
+func TestDummyArgon2HashIsValidPHC(t *testing.T) {
+	ok, err := VerifyPassword("some-random-password", dummyArgon2Hash)
+	if err != nil {
+		t.Fatalf("VerifyPassword rejected dummyArgon2Hash: %v", err)
+	}
+	if ok {
+		t.Fatal("dummyArgon2Hash must never authenticate a real password")
+	}
+}

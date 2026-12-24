@@ -1,0 +1,103 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: tersewire-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-tersewire}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tersewire}
+      POSTGRES_DB: ${POSTGRES_DB:-tersewire}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    command:
+      - "postgres"
+      - "-c"
+      - "max_connections=300"
+      - "-c"
+      - "shared_buffers=256MB"
+      - "-c"
+      - "effective_cache_size=768MB"
+      - "-c"
+      - "work_mem=4MB"
+      - "-c"
+      - "maintenance_work_mem=64MB"
+      - "-c"
+      - "wal_buffers=16MB"
+      - "-c"
+      - "checkpoint_completion_target=0.9"
+      - "-c"
+      - "random_page_cost=1.1"
+      - "-c"
+      - "effective_io_concurrency=200"
+    volumes:
+      - tersewire_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-tersewire} -d ${POSTGRES_DB:-tersewire}"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+      start_period: 5s
+
+  redis:
+    image: redis:7-alpine
+    container_name: tersewire-redis
+    restart: unless-stopped
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    command:
+      - "redis-server"
+      - "--appendonly"
+      - "yes"
+      - "--maxmemory"
+      - "512mb"
+      - "--maxmemory-policy"
+      - "allkeys-lru"
+      - "--save"
+      - "60"
+      - "1000"
+      - "--tcp-backlog"
+      - "511"
+    volumes:
+      - tersewire_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+      start_period: 3s
+
+  app:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: tersewire-app
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      PORT: 8080
+      DATABASE_URL: postgres://${POSTGRES_USER:-tersewire}:${POSTGRES_PASSWORD:-tersewire}@postgres:5432/${POSTGRES_DB:-tersewire}?sslmode=disable
+      REDIS_URL: redis://redis:6379/0
+      POST_MAX_CHARS: ${POST_MAX_CHARS:-256}
+      MAX_MEDIA_PER_POST: ${MAX_MEDIA_PER_POST:-4}
+      FANOUT_CELEBRITY_THRESHOLD: ${FANOUT_CELEBRITY_THRESHOLD:-500}
+      MEDIA_DIR: /data/media
+      STATIC_DIR: /app/web/dist
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      SESSION_TTL: ${SESSION_TTL:-720h}
+      DATACENTER_ID: ${DATACENTER_ID:-0}
+      WORKER_ID: ${WORKER_ID:-0}
+      RATE_LIMIT_RPS: ${RATE_LIMIT_RPS:-100}
+    volumes:
+      - tersewire_media:/data/media
+
+volumes:
+  tersewire_pgdata:
+  tersewire_redisdata:
+  tersewire_media:

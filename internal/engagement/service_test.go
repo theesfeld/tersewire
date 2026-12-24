@@ -1,0 +1,512 @@
+package engagement_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
+
+	"github.com/theesfeld/tersewire/internal/engagement"
+	"github.com/theesfeld/tersewire/internal/model"
+	"github.com/theesfeld/tersewire/internal/snowflake"
+	"github.com/theesfeld/tersewire/internal/storage"
+)
+
+type stubGraph struct {
+	mu      sync.RWMutex
+	blocked map[[2]int64]bool
+}
+
+func newStubGraph() *stubGraph {
+	return &stubGraph{blocked: make(map[[2]int64]bool)}
+}
+
+func (g *stubGraph) block(a, b int64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.blocked[[2]int64{a, b}] = true
+	g.blocked[[2]int64{b, a}] = true
+}
+
+func (g *stubGraph) IsBlockedEitherWay(_ context.Context, a, b int64) (bool, error) {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.blocked[[2]int64{a, b}], nil
+}
+
+type notifEvent struct {
+	recipientID int64
+	actorID     int64
+	notifType   string
+	postID      int64
+}
+
+type stubNotify struct {
+	mu     sync.Mutex
+	events []notifEvent
+}
+
+func (n *stubNotify) Notify(_ context.Context, recipientID, actorID int64, notifType string, postID *int64) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	var pid int64
+	if postID != nil {
+		pid = *postID
+	}
+	n.events = append(n.events, notifEvent{
+		recipientID: recipientID,
+		actorID:     actorID,
+		notifType:   notifType,
+		postID:      pid,
+	})
+	return nil
+}
+
+type engEnv struct {
+	ctx    context.Context
+	db     *pgxpool.Pool
+	rdb    *redis.Client
+	sf     *snowflake.Generator
+	graph  *stubGraph
+	notify *stubNotify
+	svc    *engagement.Service
+
+	mu         sync.Mutex
+	userIDs    []int64
+	postIDs    []int64
+	dedupKeys  []string
+	dirtyField []string
+}
+
+func setupEngagementEnv(t *testing.T) *engEnv {
+	t.Helper()
+
+	dbURL := os.Getenv("DATABASE_URL")
+	if dbURL == "" {
+		dbURL = "postgres://tersewire:tersewire@localhost:5432/tersewire?sslmode=disable"
+	}
+	redisURL := os.Getenv("REDIS_URL")
+	if redisURL == "" {
+		redisURL = "redis://localhost:6379/0"
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+
+	db, err := storage.NewPostgresPool(ctx, dbURL)
+	if err != nil {
+		t.Fatalf("NewPostgresPool: %v", err)
+	}
+	t.Cleanup(db.Close)
+
+	if err := storage.RunMigrations(ctx, db); err != nil {
+		t.Fatalf("RunMigrations: %v", err)
+	}
+
+	rdb, err := storage.NewRedisClient(ctx, redisURL)
+	if err != nil {
+		t.Fatalf("NewRedisClient: %v", err)
+	}
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	sf, err := snowflake.New(1, 12)
+	if err != nil {
+		t.Fatalf("snowflake.New: %v", err)
+	}
+
+	graph := newStubGraph()
+	notify := &stubNotify{}
+	svc := engagement.New(db, rdb, graph, notify)
+
+	env := &engEnv{
+		ctx:    ctx,
+		db:     db,
+		rdb:    rdb,
+		sf:     sf,
+		graph:  graph,
+		notify: notify,
+		svc:    svc,
+	}
+
+	t.Cleanup(func() {
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cleanCancel()
+
+		env.mu.Lock()
+		uids := append([]int64(nil), env.userIDs...)
+		pids := append([]int64(nil), env.postIDs...)
+		dkeys := append([]string(nil), env.dedupKeys...)
+		dfields := append([]string(nil), env.dirtyField...)
+		env.mu.Unlock()
+
+		if len(uids) > 0 {
+			_, _ = db.Exec(cleanCtx, `DELETE FROM users WHERE id = ANY($1::bigint[])`, uids)
+		}
+		var delKeys []string
+		for _, pid := range pids {
+			delKeys = append(delKeys, fmt.Sprintf("post:%d", pid))
+		}
+		delKeys = append(delKeys, dkeys...)
+		if len(delKeys) > 0 {
+			_ = rdb.Del(cleanCtx, delKeys...).Err()
+		}
+		if len(dfields) > 0 {
+			_ = rdb.HDel(cleanCtx, engagement.ViewsDirtyKey, dfields...).Err()
+		}
+	})
+
+	return env
+}
+
+func (e *engEnv) createUser(t *testing.T, prefix string) int64 {
+	t.Helper()
+	id := e.sf.MustNextID()
+	handle := fmt.Sprintf("%s_%d", prefix, id%100000000)
+	if len(handle) > 30 {
+		handle = handle[:30]
+	}
+	_, err := e.db.Exec(e.ctx, `
+		INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name)
+		VALUES ($1, $2, $3, $4, 'hash', $5)
+	`, id, handle, strings.ToLower(handle), handle+"@eng.test.local", "User "+prefix)
+	if err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+	e.mu.Lock()
+	e.userIDs = append(e.userIDs, id)
+	e.mu.Unlock()
+	return id
+}
+
+func (e *engEnv) createPost(t *testing.T, authorID int64, body string) int64 {
+	t.Helper()
+	id := e.sf.MustNextID()
+	_, err := e.db.Exec(e.ctx, `
+		INSERT INTO posts (id, author_id, body, conversation_id)
+		VALUES ($1, $2, $3, $1)
+	`, id, authorID, body)
+	if err != nil {
+		t.Fatalf("insert post: %v", err)
+	}
+	e.mu.Lock()
+	e.postIDs = append(e.postIDs, id)
+	e.dirtyField = append(e.dirtyField, fmt.Sprintf("%d", id))
+	e.mu.Unlock()
+	return id
+}
+
+func (e *engEnv) trackDedup(postID int64, viewerKey string) {
+	e.mu.Lock()
+	e.dedupKeys = append(e.dedupKeys, fmt.Sprintf("view:dedup:%d:%s", postID, viewerKey))
+	e.mu.Unlock()
+}
+
+func TestLikeAndUnlike(t *testing.T) {
+	env := setupEngagementEnv(t)
+	alice := env.createUser(t, "alice")
+	bob := env.createUser(t, "bob")
+	blocked := env.createUser(t, "blk")
+	postID := env.createPost(t, alice, "Hello likes")
+
+	// Seed a cached post entry to verify invalidation on like.
+	cacheKey := fmt.Sprintf("post:%d", postID)
+	if err := env.rdb.Set(env.ctx, cacheKey, `{"id":1}`, time.Minute).Err(); err != nil {
+		t.Fatalf("seed cache: %v", err)
+	}
+
+	// Bob likes post
+	liked, count, err := env.svc.Like(env.ctx, bob, postID)
+	if err != nil || !liked || count != 1 {
+		t.Fatalf("first Like: got (%v, %d, %v), want (true, 1, nil)", liked, count, err)
+	}
+	if exists, _ := env.rdb.Exists(env.ctx, cacheKey).Result(); exists != 0 {
+		t.Fatalf("expected post cache to be invalidated after Like")
+	}
+
+	// Idempotent duplicate like
+	liked, count, err = env.svc.Like(env.ctx, bob, postID)
+	if err != nil || !liked || count != 1 {
+		t.Fatalf("duplicate Like: got (%v, %d, %v), want (true, 1, nil)", liked, count, err)
+	}
+
+	// Only 1 LIKE notification sent to alice
+	env.notify.mu.Lock()
+	notifCount := len(env.notify.events)
+	env.notify.mu.Unlock()
+	if notifCount != 1 || env.notify.events[0].notifType != string(model.NotificationLike) || env.notify.events[0].recipientID != alice {
+		t.Fatalf("expected 1 LIKE notification for alice, got %+v", env.notify.events)
+	}
+
+	// Self-like increments count to 2 without sending self-notification
+	liked, count, err = env.svc.Like(env.ctx, alice, postID)
+	if err != nil || !liked || count != 2 {
+		t.Fatalf("self Like: got (%v, %d, %v), want (true, 2, nil)", liked, count, err)
+	}
+	env.notify.mu.Lock()
+	if len(env.notify.events) != 1 {
+		t.Fatalf("self-like must not emit notification, got %+v", env.notify.events)
+	}
+	env.notify.mu.Unlock()
+
+	// Blocked user cannot like
+	env.graph.block(alice, blocked)
+	_, _, err = env.svc.Like(env.ctx, blocked, postID)
+	var appErr *model.AppError
+	if !errors.As(err, &appErr) || appErr.Status != http.StatusForbidden || appErr.Code != model.ErrCodeBlocked {
+		t.Fatalf("expected 403 BLOCKED, got %v", err)
+	}
+
+	// Unlike + idempotent repeat unlike
+	liked, count, err = env.svc.Unlike(env.ctx, bob, postID)
+	if err != nil || liked || count != 1 {
+		t.Fatalf("first Unlike: got (%v, %d, %v), want (false, 1, nil)", liked, count, err)
+	}
+	liked, count, err = env.svc.Unlike(env.ctx, bob, postID)
+	if err != nil || liked || count != 1 {
+		t.Fatalf("duplicate Unlike: got (%v, %d, %v), want (false, 1, nil)", liked, count, err)
+	}
+
+	// Non-existent post returns 404
+	_, _, err = env.svc.Like(env.ctx, bob, env.sf.MustNextID())
+	if !errors.As(err, &appErr) || appErr.Status != http.StatusNotFound || appErr.Code != model.ErrCodeNotFound {
+		t.Fatalf("expected 404 NOT_FOUND, got %v", err)
+	}
+}
+
+func TestBookmarksListAndClear(t *testing.T) {
+	env := setupEngagementEnv(t)
+	alice := env.createUser(t, "alice")
+	bob := env.createUser(t, "bob")
+
+	p1 := env.createPost(t, alice, "Bookmark 1")
+	p2 := env.createPost(t, alice, "Bookmark 2")
+	p3 := env.createPost(t, alice, "Bookmark 3")
+
+	// Alice bookmarks p1, p2, p3 with distinct timestamps; bob also bookmarks p1.
+	for i, pid := range []int64{p1, p2, p3} {
+		bm, cnt, err := env.svc.Bookmark(env.ctx, alice, pid)
+		if err != nil || !bm || cnt != 1 {
+			t.Fatalf("Bookmark %d: got (%v, %d, %v)", i, bm, cnt, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Duplicate bookmark is idempotent
+	bm, cnt, err := env.svc.Bookmark(env.ctx, alice, p2)
+	if err != nil || !bm || cnt != 1 {
+		t.Fatalf("duplicate Bookmark: got (%v, %d, %v)", bm, cnt, err)
+	}
+	// Bob bookmarks p1 -> count becomes 2
+	bm, cnt, err = env.svc.Bookmark(env.ctx, bob, p1)
+	if err != nil || !bm || cnt != 2 {
+		t.Fatalf("bob Bookmark p1: got (%v, %d, %v)", bm, cnt, err)
+	}
+
+	// List alice's bookmarks with cursor pagination (limit 2 -> [p3, p2], then [p1])
+	page1, nextCur, hasMore, err := env.svc.ListBookmarkPostIDs(env.ctx, alice, 0, 2)
+	if err != nil {
+		t.Fatalf("ListBookmarkPostIDs page 1: %v", err)
+	}
+	if !hasMore || nextCur != p2 || len(page1) != 2 || page1[0] != p3 || page1[1] != p2 {
+		t.Fatalf("page 1 = %v (next=%d, more=%v), want [%d %d] (next=%d, more=true)", page1, nextCur, hasMore, p3, p2, p2)
+	}
+
+	page2, nextCur2, hasMore2, err := env.svc.ListBookmarkPostIDs(env.ctx, alice, nextCur, 2)
+	if err != nil {
+		t.Fatalf("ListBookmarkPostIDs page 2: %v", err)
+	}
+	if hasMore2 || nextCur2 != 0 || len(page2) != 1 || page2[0] != p1 {
+		t.Fatalf("page 2 = %v (next=%d, more=%v), want [%d] (next=0, more=false)", page2, nextCur2, hasMore2, p1)
+	}
+
+	// Unbookmark p3
+	bm, cnt, err = env.svc.Unbookmark(env.ctx, alice, p3)
+	if err != nil || bm || cnt != 0 {
+		t.Fatalf("Unbookmark p3: got (%v, %d, %v), want (false, 0, nil)", bm, cnt, err)
+	}
+
+	// Seed Redis cache on p1 & p2, then ClearBookmarks for alice
+	_ = env.rdb.Set(env.ctx, fmt.Sprintf("post:%d", p1), "cached", time.Minute).Err()
+	_ = env.rdb.Set(env.ctx, fmt.Sprintf("post:%d", p2), "cached", time.Minute).Err()
+
+	if err := env.svc.ClearBookmarks(env.ctx, alice); err != nil {
+		t.Fatalf("ClearBookmarks: %v", err)
+	}
+
+	// Alice now has 0 bookmarks; p1 bookmark_count decremented from 2 -> 1 (bob's kept), p2 from 1 -> 0!
+	remaining, _, _, err := env.svc.ListBookmarkPostIDs(env.ctx, alice, 0, 20)
+	if err != nil || len(remaining) != 0 {
+		t.Fatalf("expected 0 bookmarks after clear, got %v (err=%v)", remaining, err)
+	}
+
+	var p1Count, p2Count int
+	_ = env.db.QueryRow(env.ctx, `SELECT bookmark_count FROM posts WHERE id = $1`, p1).Scan(&p1Count)
+	_ = env.db.QueryRow(env.ctx, `SELECT bookmark_count FROM posts WHERE id = $1`, p2).Scan(&p2Count)
+	if p1Count != 1 || p2Count != 0 {
+		t.Fatalf("expected p1 bookmark_count=1 and p2 bookmark_count=0 after clear, got p1=%d p2=%d", p1Count, p2Count)
+	}
+	if exists, _ := env.rdb.Exists(env.ctx, fmt.Sprintf("post:%d", p1)).Result(); exists != 0 {
+		t.Fatalf("expected p1 cache to be invalidated on ClearBookmarks")
+	}
+}
+
+func TestViewsDedupAndBulkFlush(t *testing.T) {
+	env := setupEngagementEnv(t)
+	alice := env.createUser(t, "alice")
+	p1 := env.createPost(t, alice, "View post 1")
+	p2 := env.createPost(t, alice, "View post 2")
+
+	v1 := engagement.ViewerKeyForUser(env.sf.MustNextID())
+	v2 := engagement.ViewerKeyForAnon("198.51.100.10", "TersewireTest/1.0")
+	env.trackDedup(p1, v1)
+	env.trackDedup(p2, v1)
+	env.trackDedup(p1, v2)
+
+	// Same viewer views p1 twice in one batch + repeats in a second call -> only +1!
+	accepted, err := env.svc.RecordViews(env.ctx, []int64{p1, p1, p2}, v1)
+	if err != nil || accepted != 2 {
+		t.Fatalf("first RecordViews: got (%d, %v), want (2, nil)", accepted, err)
+	}
+	accepted, err = env.svc.RecordViews(env.ctx, []int64{p1}, v1)
+	if err != nil || accepted != 0 {
+		t.Fatalf("duplicate RecordViews same viewer: got (%d, %v), want (0, nil)", accepted, err)
+	}
+
+	// Second viewer views p1 -> +1 (total for p1 = 2, p2 = 1)
+	accepted, err = env.svc.RecordViews(env.ctx, []int64{p1}, v2)
+	if err != nil || accepted != 1 {
+		t.Fatalf("second viewer RecordViews: got (%d, %v), want (1, nil)", accepted, err)
+	}
+
+	// Seed Redis cache for p1 to confirm FlushViews invalidates it.
+	_ = env.rdb.Set(env.ctx, fmt.Sprintf("post:%d", p1), "cached", time.Minute).Err()
+
+	flushed, err := env.svc.FlushViews(env.ctx)
+	if err != nil || flushed < 3 {
+		t.Fatalf("FlushViews: got (%d, %v), want >= 3", flushed, err)
+	}
+
+	var c1, c2 int64
+	if err := env.db.QueryRow(env.ctx, `SELECT view_count FROM posts WHERE id = $1`, p1).Scan(&c1); err != nil {
+		t.Fatalf("query p1 view_count: %v", err)
+	}
+	if err := env.db.QueryRow(env.ctx, `SELECT view_count FROM posts WHERE id = $1`, p2).Scan(&c2); err != nil {
+		t.Fatalf("query p2 view_count: %v", err)
+	}
+	if c1 != 2 || c2 != 1 {
+		t.Fatalf("expected PG view_counts p1=2 p2=1, got p1=%d p2=%d", c1, c2)
+	}
+
+	if exists, _ := env.rdb.Exists(env.ctx, fmt.Sprintf("post:%d", p1)).Result(); exists != 0 {
+		t.Fatalf("expected p1 Redis cache invalidated after FlushViews")
+	}
+
+	// Verify 50-ID batch cap
+	batch60 := make([]int64, 60)
+	v3 := engagement.ViewerKeyForUser(env.sf.MustNextID())
+	for i := range batch60 {
+		batch60[i] = env.sf.MustNextID()
+		if i < 50 {
+			env.trackDedup(batch60[i], v3)
+		}
+	}
+	accepted, err = env.svc.RecordViews(env.ctx, batch60, v3)
+	if err != nil || accepted != engagement.MaxViewsBatch {
+		t.Fatalf("60-ID batch RecordViews: got (%d, %v), want (%d, nil)", accepted, err, engagement.MaxViewsBatch)
+	}
+	// Clean up synthetic dirty entries
+	_, _ = env.svc.FlushViews(env.ctx)
+}
+
+func TestStartFlusherAndHighConcurrencyStress(t *testing.T) {
+	env := setupEngagementEnv(t)
+	alice := env.createUser(t, "alice")
+	postID := env.createPost(t, alice, "High throughput target")
+
+	const numUsers = 25
+	likers := make([]int64, numUsers)
+	for i := 0; i < numUsers; i++ {
+		likers[i] = env.createUser(t, fmt.Sprintf("u%d", i))
+	}
+
+	flusherCtx, flusherCancel := context.WithCancel(env.ctx)
+	flusherDone := env.svc.StartFlusher(flusherCtx, 25*time.Millisecond)
+
+	const uniqueViewers = 200
+	var totalAccepted atomic.Int64
+	var wg sync.WaitGroup
+
+	// 200 unique viewers each fire 2 concurrent view requests (400 total calls -> exactly 200 accepted!)
+	for i := 0; i < uniqueViewers; i++ {
+		viewerKey := fmt.Sprintf("stress:%d:%d", postID, i)
+		env.trackDedup(postID, viewerKey)
+		for attempt := 0; attempt < 2; attempt++ {
+			wg.Add(1)
+			go func(vk string) {
+				defer wg.Done()
+				acc, err := env.svc.RecordViews(env.ctx, []int64{postID}, vk)
+				if err != nil {
+					t.Errorf("RecordViews(%s): %v", vk, err)
+					return
+				}
+				totalAccepted.Add(int64(acc))
+			}(viewerKey)
+		}
+	}
+
+	// Concurrently, 25 users each race 2 Like calls + 2 Bookmark calls on the same post.
+	for _, uid := range likers {
+		for attempt := 0; attempt < 2; attempt++ {
+			wg.Add(2)
+			go func(u int64) {
+				defer wg.Done()
+				if _, _, err := env.svc.Like(env.ctx, u, postID); err != nil {
+					t.Errorf("concurrent Like(%d): %v", u, err)
+				}
+			}(uid)
+			go func(u int64) {
+				defer wg.Done()
+				if _, _, err := env.svc.Bookmark(env.ctx, u, postID); err != nil {
+					t.Errorf("concurrent Bookmark(%d): %v", u, err)
+				}
+			}(uid)
+		}
+	}
+
+	wg.Wait()
+
+	// Cancel flusher and wait for final graceful flush to finish.
+	flusherCancel()
+	<-flusherDone
+
+	if got := totalAccepted.Load(); got != uniqueViewers {
+		t.Fatalf("totalAccepted = %d, want exactly %d", got, uniqueViewers)
+	}
+
+	var viewCount int64
+	var likeCount, bookmarkCount int
+	err := env.db.QueryRow(env.ctx, `
+		SELECT view_count, like_count, bookmark_count
+		FROM posts WHERE id = $1
+	`, postID).Scan(&viewCount, &likeCount, &bookmarkCount)
+	if err != nil {
+		t.Fatalf("query final stress counts: %v", err)
+	}
+	if viewCount != uniqueViewers {
+		t.Fatalf("PG view_count = %d, want %d", viewCount, uniqueViewers)
+	}
+	if likeCount != numUsers {
+		t.Fatalf("PG like_count = %d, want %d", likeCount, numUsers)
+	}
+	if bookmarkCount != numUsers {
+		t.Fatalf("PG bookmark_count = %d, want %d", bookmarkCount, numUsers)
+	}
+}

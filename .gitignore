@@ -1,0 +1,25 @@
+# Binaries & build outputs
+/bin/
+*.exe
+*.out
+*.test
+coverage.out
+
+# Environment & local data
+.env
+.env.local
+data/
+
+# Frontend
+web/node_modules/
+web/dist/
+web/.vite/
+web/*.tsbuildinfo
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.idea/
+.vscode/

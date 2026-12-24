@@ -1,0 +1,452 @@
+package notifications
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
+
+	"github.com/theesfeld/tersewire/internal/model"
+	"github.com/theesfeld/tersewire/internal/snowflake"
+	"github.com/theesfeld/tersewire/internal/storage"
+)
+
+const (
+	defaultTestDBURL    = "postgres://tersewire:tersewire@localhost:5432/tersewire?sslmode=disable"
+	defaultTestRedisURL = "redis://localhost:6379/0"
+)
+
+func testDatabaseURL() string {
+	if v := strings.TrimSpace(os.Getenv("DATABASE_URL")); v != "" {
+		return v
+	}
+	return defaultTestDBURL
+}
+
+func testRedisURL() string {
+	if v := strings.TrimSpace(os.Getenv("REDIS_URL")); v != "" {
+		return v
+	}
+	return defaultTestRedisURL
+}
+
+type stubUserBatcher struct {
+	calls atomic.Int32
+	users map[int64]*model.User
+}
+
+func (s *stubUserBatcher) BatchGetByIDs(_ context.Context, ids []int64) (map[int64]*model.User, error) {
+	s.calls.Add(1)
+	out := make(map[int64]*model.User, len(ids))
+	for _, id := range ids {
+		if u, ok := s.users[id]; ok {
+			out[id] = u
+		}
+	}
+	return out, nil
+}
+
+type stubPostHydrator struct {
+	calls atomic.Int32
+	posts map[int64]*model.Post
+}
+
+func (s *stubPostHydrator) HydratePosts(_ context.Context, postIDs []int64, _ *int64) (map[int64]*model.Post, error) {
+	s.calls.Add(1)
+	out := make(map[int64]*model.Post, len(postIDs))
+	for _, id := range postIDs {
+		if p, ok := s.posts[id]; ok {
+			out[id] = p
+		}
+	}
+	return out, nil
+}
+
+type stubBlockMuteChecker struct {
+	mu       sync.RWMutex
+	excluded map[int64]map[int64]struct{}
+}
+
+func newStubBlockMuteChecker() *stubBlockMuteChecker {
+	return &stubBlockMuteChecker{
+		excluded: make(map[int64]map[int64]struct{}),
+	}
+}
+
+func (s *stubBlockMuteChecker) Exclude(viewerID, actorID int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.excluded[viewerID] == nil {
+		s.excluded[viewerID] = make(map[int64]struct{})
+	}
+	s.excluded[viewerID][actorID] = struct{}{}
+}
+
+func (s *stubBlockMuteChecker) GetExcludedAuthorIDs(_ context.Context, viewerID int64) (map[int64]struct{}, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	src := s.excluded[viewerID]
+	out := make(map[int64]struct{}, len(src))
+	for k := range src {
+		out[k] = struct{}{}
+	}
+	return out, nil
+}
+
+func setupNotifTest(t *testing.T) (*Service, *pgxpool.Pool, *redis.Client, *snowflake.Generator) {
+	t.Helper()
+	ctx := context.Background()
+
+	pool, err := storage.NewPostgresPool(ctx, testDatabaseURL())
+	if err != nil {
+		t.Fatalf("connect postgres: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	if err := storage.RunMigrations(ctx, pool); err != nil {
+		t.Fatalf("run migrations: %v", err)
+	}
+
+	rdb, err := storage.NewRedisClient(ctx, testRedisURL())
+	if err != nil {
+		t.Fatalf("connect redis: %v", err)
+	}
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	sf, err := snowflake.New(1, 3)
+	if err != nil {
+		t.Fatalf("new snowflake: %v", err)
+	}
+
+	svc := New(pool, rdb, sf)
+	return svc, pool, rdb, sf
+}
+
+func insertNotifTestUser(t *testing.T, ctx context.Context, pool *pgxpool.Pool, sf *snowflake.Generator) *model.User {
+	t.Helper()
+	id := sf.MustNextID()
+	handle := fmt.Sprintf("ntest_%d", id%100000000)
+	_, err := pool.Exec(ctx, `
+		INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name)
+		VALUES ($1, $2, $3, $4, 'not-a-real-hash', $5)
+	`, id, handle, strings.ToLower(handle), handle+"@test.local", "User "+handle)
+	if err != nil {
+		t.Fatalf("insert test user: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id = $1`, id)
+	})
+	return &model.User{
+		ID:          id,
+		Handle:      handle,
+		DisplayName: "User " + handle,
+	}
+}
+
+func insertNotifTestPost(t *testing.T, ctx context.Context, pool *pgxpool.Pool, sf *snowflake.Generator, authorID int64, body string) *model.Post {
+	t.Helper()
+	id := sf.MustNextID()
+	_, err := pool.Exec(ctx, `
+		INSERT INTO posts (id, author_id, body, conversation_id)
+		VALUES ($1, $2, $3, $1)
+	`, id, authorID, body)
+	if err != nil {
+		t.Fatalf("insert test post: %v", err)
+	}
+	return &model.Post{
+		ID:             id,
+		AuthorID:       authorID,
+		Body:           body,
+		ConversationID: id,
+	}
+}
+
+func TestNotifyPublishesSSEAndSkipsSelfOrBlocked(t *testing.T) {
+	svc, pool, rdb, sf := setupNotifTest(t)
+	ctx := context.Background()
+
+	recipient := insertNotifTestUser(t, ctx, pool, sf)
+	actor := insertNotifTestUser(t, ctx, pool, sf)
+	blocked := insertNotifTestUser(t, ctx, pool, sf)
+	post := insertNotifTestPost(t, ctx, pool, sf, actor.ID, "hello @recipient")
+
+	blocker := newStubBlockMuteChecker()
+	blocker.Exclude(recipient.ID, blocked.ID)
+	svc.SetBlockMuteChecker(blocker)
+
+	// Subscribe to recipient's SSE Redis Pub/Sub channel before triggering Notify.
+	channel := fmt.Sprintf("sse:user:%d", recipient.ID)
+	pubsub := rdb.Subscribe(ctx, channel)
+	t.Cleanup(func() { _ = pubsub.Close() })
+	if _, err := pubsub.Receive(ctx); err != nil {
+		t.Fatalf("subscribe %s: %v", channel, err)
+	}
+
+	// Self-notification should be skipped cleanly.
+	if err := svc.Notify(ctx, recipient.ID, recipient.ID, string(model.NotificationLike), &post.ID); err != nil {
+		t.Fatalf("self notify returned err: %v", err)
+	}
+
+	// Blocked actor notification should be skipped cleanly.
+	if err := svc.Notify(ctx, recipient.ID, blocked.ID, string(model.NotificationFollow), nil); err != nil {
+		t.Fatalf("blocked notify returned err: %v", err)
+	}
+
+	// Invalid type should return 422 validation error.
+	err := svc.Notify(ctx, recipient.ID, actor.ID, "UNKNOWN_TYPE", nil)
+	var appErr *model.AppError
+	if !errors.As(err, &appErr) || appErr.Status != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 AppError for invalid type, got %v", err)
+	}
+
+	// Valid notification should persist and publish to Redis Pub/Sub.
+	if err := svc.Notify(ctx, recipient.ID, actor.ID, string(model.NotificationReply), &post.ID); err != nil {
+		t.Fatalf("Notify REPLY failed: %v", err)
+	}
+
+	select {
+	case msg := <-pubsub.Channel():
+		var ev model.TimelineEvent
+		if err := json.Unmarshal([]byte(msg.Payload), &ev); err != nil {
+			t.Fatalf("unmarshal TimelineEvent: %v", err)
+		}
+		if ev.Type != model.EventNotification {
+			t.Fatalf("event type = %q, want %q", ev.Type, model.EventNotification)
+		}
+		if ev.NotificationID == nil || *ev.NotificationID <= 0 {
+			t.Fatalf("expected positive notification_id, got %v", ev.NotificationID)
+		}
+		if ev.AuthorID == nil || *ev.AuthorID != actor.ID {
+			t.Fatalf("author_id = %v, want %d", ev.AuthorID, actor.ID)
+		}
+		if ev.PostID == nil || *ev.PostID != post.ID {
+			t.Fatalf("post_id = %v, want %d", ev.PostID, post.ID)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for SSE event on %s", channel)
+	}
+
+	unread, err := svc.UnreadCount(ctx, recipient.ID)
+	if err != nil {
+		t.Fatalf("UnreadCount: %v", err)
+	}
+	if unread != 1 {
+		t.Fatalf("UnreadCount = %d, want 1", unread)
+	}
+}
+
+func TestListFilterPaginationBatchHydrationAndReadState(t *testing.T) {
+	svc, pool, _, sf := setupNotifTest(t)
+	ctx := context.Background()
+
+	recipient := insertNotifTestUser(t, ctx, pool, sf)
+	actor1 := insertNotifTestUser(t, ctx, pool, sf)
+	actor2 := insertNotifTestUser(t, ctx, pool, sf)
+	post1 := insertNotifTestPost(t, ctx, pool, sf, actor1.ID, "first post")
+	post2 := insertNotifTestPost(t, ctx, pool, sf, actor2.ID, "second post")
+
+	userBatcher := &stubUserBatcher{
+		users: map[int64]*model.User{
+			actor1.ID: actor1,
+			actor2.ID: actor2,
+		},
+	}
+	postHydrator := &stubPostHydrator{
+		posts: map[int64]*model.Post{
+			post1.ID: post1,
+			post2.ID: post2,
+		},
+	}
+	blocker := newStubBlockMuteChecker()
+	svc.SetDependencies(userBatcher, postHydrator, blocker)
+
+	// Insert 6 chronological notifications covering all 6 types.
+	seq := []struct {
+		actorID int64
+		nType   model.NotificationType
+		postID  *int64
+	}{
+		{actor1.ID, model.NotificationFollow, nil},
+		{actor2.ID, model.NotificationLike, &post1.ID},
+		{actor1.ID, model.NotificationMention, &post1.ID},
+		{actor2.ID, model.NotificationRepost, &post2.ID},
+		{actor1.ID, model.NotificationReply, &post2.ID},
+		{actor2.ID, model.NotificationQuote, &post2.ID},
+	}
+	for _, s := range seq {
+		if err := svc.Notify(ctx, recipient.ID, s.actorID, string(s.nType), s.postID); err != nil {
+			t.Fatalf("Notify %s: %v", s.nType, err)
+		}
+	}
+
+	// Paginate all notifications with limit=2 (3 pages total, strictly reverse-chronological).
+	page1, err := svc.List(ctx, recipient.ID, "all", 0, 2)
+	if err != nil {
+		t.Fatalf("List page1: %v", err)
+	}
+	if len(page1.Items) != 2 || !page1.HasMore || page1.NextCursor == "" {
+		t.Fatalf("unexpected page1: len=%d hasMore=%v next=%q", len(page1.Items), page1.HasMore, page1.NextCursor)
+	}
+	if page1.Items[0].Type != model.NotificationQuote || page1.Items[1].Type != model.NotificationReply {
+		t.Fatalf("unexpected page1 types: %s, %s", page1.Items[0].Type, page1.Items[1].Type)
+	}
+	if page1.Items[0].Actor == nil || page1.Items[0].Actor.ID != actor2.ID {
+		t.Fatalf("expected hydrated actor2, got %+v", page1.Items[0].Actor)
+	}
+	if page1.Items[0].Post == nil || page1.Items[0].Post.ID != post2.ID {
+		t.Fatalf("expected hydrated post2, got %+v", page1.Items[0].Post)
+	}
+	// Verify single batch call per List (ZERO N+1).
+	if userBatcher.calls.Load() != 1 || postHydrator.calls.Load() != 1 {
+		t.Fatalf("expected 1 batch call each, got users=%d posts=%d", userBatcher.calls.Load(), postHydrator.calls.Load())
+	}
+
+	cursor1, err := snowflake.ParseID(page1.NextCursor)
+	if err != nil {
+		t.Fatalf("parse cursor1: %v", err)
+	}
+	page2, err := svc.List(ctx, recipient.ID, "all", cursor1, 2)
+	if err != nil {
+		t.Fatalf("List page2: %v", err)
+	}
+	if len(page2.Items) != 2 || !page2.HasMore {
+		t.Fatalf("unexpected page2: len=%d hasMore=%v", len(page2.Items), page2.HasMore)
+	}
+	if page2.Items[0].Type != model.NotificationRepost || page2.Items[1].Type != model.NotificationMention {
+		t.Fatalf("unexpected page2 types: %s, %s", page2.Items[0].Type, page2.Items[1].Type)
+	}
+
+	cursor2, err := snowflake.ParseID(page2.NextCursor)
+	if err != nil {
+		t.Fatalf("parse cursor2: %v", err)
+	}
+	page3, err := svc.List(ctx, recipient.ID, "all", cursor2, 2)
+	if err != nil {
+		t.Fatalf("List page3: %v", err)
+	}
+	if len(page3.Items) != 2 || page3.HasMore || page3.NextCursor != "" {
+		t.Fatalf("unexpected page3: len=%d hasMore=%v next=%q", len(page3.Items), page3.HasMore, page3.NextCursor)
+	}
+	if page3.Items[0].Type != model.NotificationLike || page3.Items[1].Type != model.NotificationFollow {
+		t.Fatalf("unexpected page3 types: %s, %s", page3.Items[0].Type, page3.Items[1].Type)
+	}
+	if page3.Items[1].Post != nil {
+		t.Fatalf("FOLLOW notification should have nil Post, got %+v", page3.Items[1].Post)
+	}
+
+	// Mentions filter returns ONLY REPLY and MENTION in reverse-chronological order.
+	mentions, err := svc.List(ctx, recipient.ID, "mentions", 0, 20)
+	if err != nil {
+		t.Fatalf("List mentions: %v", err)
+	}
+	if len(mentions.Items) != 2 {
+		t.Fatalf("mentions len = %d, want 2", len(mentions.Items))
+	}
+	if mentions.Items[0].Type != model.NotificationReply || mentions.Items[1].Type != model.NotificationMention {
+		t.Fatalf("unexpected mentions order/types: %+v", mentions.Items)
+	}
+
+	// Invalid filter returns 422.
+	if _, err := svc.List(ctx, recipient.ID, "bogus", 0, 10); err == nil {
+		t.Fatalf("expected error for invalid filter")
+	}
+
+	// MarkReadUpTo marks older notifications read and leaves newer ones unread.
+	allBefore, err := svc.List(ctx, recipient.ID, "all", 0, 20)
+	if err != nil {
+		t.Fatalf("List all: %v", err)
+	}
+	// Items are sorted newest-first: [0]=newest .. [5]=oldest.
+	// Mark up to index 3 (marks indices 3, 4, 5 read -> 3 unread remaining).
+	if err := svc.MarkReadUpTo(ctx, recipient.ID, allBefore.Items[3].ID); err != nil {
+		t.Fatalf("MarkReadUpTo: %v", err)
+	}
+	unread, err := svc.UnreadCount(ctx, recipient.ID)
+	if err != nil {
+		t.Fatalf("UnreadCount after MarkReadUpTo: %v", err)
+	}
+	if unread != 3 {
+		t.Fatalf("UnreadCount = %d, want 3", unread)
+	}
+
+	// Post-hoc mute/block of actor2 hides actor2's notifications from both List and UnreadCount.
+	// Remaining unread notifications are: [0] QUOTE (actor2), [1] REPLY (actor1), [2] REPOST (actor2).
+	// Excluding actor2 leaves 1 unread (REPLY from actor1) and 3 total visible items from actor1.
+	blocker.Exclude(recipient.ID, actor2.ID)
+	unreadFiltered, err := svc.UnreadCount(ctx, recipient.ID)
+	if err != nil {
+		t.Fatalf("UnreadCount filtered: %v", err)
+	}
+	if unreadFiltered != 1 {
+		t.Fatalf("filtered UnreadCount = %d, want 1", unreadFiltered)
+	}
+	visible, err := svc.List(ctx, recipient.ID, "all", 0, 20)
+	if err != nil {
+		t.Fatalf("List filtered: %v", err)
+	}
+	if len(visible.Items) != 3 {
+		t.Fatalf("filtered list len = %d, want 3", len(visible.Items))
+	}
+	for _, item := range visible.Items {
+		if item.Actor != nil && item.Actor.ID == actor2.ID {
+			t.Fatalf("excluded actor2 leaked into notification list")
+		}
+	}
+
+	// MarkAllRead clears remaining unread notifications.
+	if err := svc.MarkAllRead(ctx, recipient.ID); err != nil {
+		t.Fatalf("MarkAllRead: %v", err)
+	}
+	unreadAfterAll, err := svc.UnreadCount(ctx, recipient.ID)
+	if err != nil {
+		t.Fatalf("UnreadCount after MarkAllRead: %v", err)
+	}
+	if unreadAfterAll != 0 {
+		t.Fatalf("UnreadCount = %d, want 0", unreadAfterAll)
+	}
+}
+
+func TestNotifyConcurrent(t *testing.T) {
+	svc, pool, _, sf := setupNotifTest(t)
+	ctx := context.Background()
+
+	recipient := insertNotifTestUser(t, ctx, pool, sf)
+	actor := insertNotifTestUser(t, ctx, pool, sf)
+
+	const n = 20
+	var wg sync.WaitGroup
+	errCh := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := svc.Notify(ctx, recipient.ID, actor.ID, string(model.NotificationFollow), nil); err != nil {
+				errCh <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Fatalf("concurrent Notify failed: %v", err)
+	}
+
+	unread, err := svc.UnreadCount(ctx, recipient.ID)
+	if err != nil {
+		t.Fatalf("UnreadCount: %v", err)
+	}
+	if unread != n {
+		t.Fatalf("UnreadCount = %d, want %d", unread, n)
+	}
+}

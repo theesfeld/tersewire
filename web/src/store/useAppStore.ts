@@ -1,0 +1,1173 @@
+import { create } from 'zustand';
+import { api, isAPIError } from '../api/client';
+import { timelineStream } from '../api/stream';
+import type {
+  AccentColor,
+  ActiveTag,
+  FontSizeMode,
+  Media,
+  Post,
+  ServerConfig,
+  SignupRequest,
+  ThemeMode,
+  User,
+} from '../types/api';
+
+export type FontSize = FontSizeMode;
+export type FeedKey = 'following' | 'latest';
+
+export interface AuthModalState {
+  open: boolean;
+  mode: 'login' | 'signup';
+}
+
+export interface ComposeModalState {
+  open: boolean;
+  replyTo: Post | null;
+  quoteOf: Post | null;
+}
+
+export interface LightboxState {
+  media: Media[];
+  index: number;
+}
+
+export interface ToastItem {
+  id: string;
+  message: string;
+  tone?: 'default' | 'error';
+}
+
+export const DEFAULT_SERVER_CONFIG: ServerConfig = {
+  name: 'Tersewire',
+  max_post_chars: 256,
+  max_media_per_post: 4,
+  bio_links_allowed: false,
+  feed_order: 'reverse_chronological',
+};
+
+const STORAGE_KEYS = {
+  theme: 'tw_theme',
+  accent: 'tw_accent',
+  fontSize: 'tw_font_size',
+} as const;
+
+const THEME_COLORS: Record<ThemeMode, string> = {
+  'lights-out': '#000000',
+  dim: '#15202B',
+  light: '#FFFFFF',
+};
+
+const VALID_THEMES = new Set<ThemeMode>(['lights-out', 'dim', 'light']);
+const VALID_ACCENTS = new Set<AccentColor>([
+  'blue',
+  'yellow',
+  'pink',
+  'purple',
+  'orange',
+  'green',
+]);
+const VALID_FONT_SIZES = new Set<FontSize>(['compact', 'default', 'large']);
+
+function readStoredTheme(): ThemeMode {
+  try {
+    const value = localStorage.getItem(STORAGE_KEYS.theme) as ThemeMode | null;
+    if (value && VALID_THEMES.has(value)) return value;
+  } catch {
+    // Storage unavailable
+  }
+  return 'lights-out';
+}
+
+function readStoredAccent(): AccentColor {
+  try {
+    const value = localStorage.getItem(STORAGE_KEYS.accent) as AccentColor | null;
+    if (value && VALID_ACCENTS.has(value)) return value;
+  } catch {
+    // Storage unavailable
+  }
+  return 'blue';
+}
+
+function readStoredFontSize(): FontSize {
+  try {
+    const value = localStorage.getItem(STORAGE_KEYS.fontSize) as FontSize | null;
+    if (value && VALID_FONT_SIZES.has(value)) return value;
+  } catch {
+    // Storage unavailable
+  }
+  return 'default';
+}
+
+function applyThemeToDocument(theme: ThemeMode): void {
+  if (typeof document === 'undefined') return;
+  document.documentElement.dataset.theme = theme;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) {
+    meta.setAttribute('content', THEME_COLORS[theme]);
+  }
+  try {
+    localStorage.setItem(STORAGE_KEYS.theme, theme);
+  } catch {
+    // Storage unavailable
+  }
+}
+
+function applyAccentToDocument(accent: AccentColor): void {
+  if (typeof document === 'undefined') return;
+  document.documentElement.dataset.accent = accent;
+  try {
+    localStorage.setItem(STORAGE_KEYS.accent, accent);
+  } catch {
+    // Storage unavailable
+  }
+}
+
+function applyFontSizeToDocument(fontSize: FontSize): void {
+  if (typeof document === 'undefined') return;
+  document.documentElement.dataset.fontSize = fontSize;
+  try {
+    localStorage.setItem(STORAGE_KEYS.fontSize, fontSize);
+  } catch {
+    // Storage unavailable
+  }
+}
+
+function mergeUser(existing: User | undefined, incoming: User): User {
+  if (!existing) return incoming;
+  return {
+    ...existing,
+    ...incoming,
+    is_following: incoming.is_following !== undefined ? incoming.is_following : existing.is_following,
+    is_followed_by:
+      incoming.is_followed_by !== undefined ? incoming.is_followed_by : existing.is_followed_by,
+    is_blocking: incoming.is_blocking !== undefined ? incoming.is_blocking : existing.is_blocking,
+    is_muting: incoming.is_muting !== undefined ? incoming.is_muting : existing.is_muting,
+  };
+}
+
+function addUserToMaps(
+  usersByHandle: Record<string, User>,
+  usersById: Record<string, User>,
+  incoming: User | undefined,
+): User | undefined {
+  if (!incoming || !incoming.id || !incoming.handle) return incoming;
+  const handleKey = incoming.handle.toLowerCase();
+  const prev = usersById[incoming.id] ?? usersByHandle[handleKey];
+  const merged = mergeUser(prev, incoming);
+
+  // Clean up old handle key if the user somehow changed handle
+  if (prev && prev.handle.toLowerCase() !== handleKey) {
+    delete usersByHandle[prev.handle.toLowerCase()];
+  }
+
+  usersById[merged.id] = merged;
+  usersByHandle[handleKey] = merged;
+  return merged;
+}
+
+function patchPostInMap(
+  posts: Record<string, Post>,
+  targetId: string,
+  updater: (post: Post) => Post,
+): Record<string, Post> {
+  const target = posts[targetId];
+  if (!target) return posts;
+
+  const updatedTarget = updater(target);
+  const next: Record<string, Post> = {
+    ...posts,
+    [targetId]: updatedTarget,
+  };
+
+  // Sync any embedded repost_of / quote_of snapshots pointing to targetId
+  for (const [id, entry] of Object.entries(next)) {
+    if (id === targetId) continue;
+    let changed = false;
+    let nextRepostOf = entry.repost_of;
+    let nextQuoteOf = entry.quote_of;
+
+    if (entry.repost_of?.id === targetId) {
+      nextRepostOf = updatedTarget;
+      changed = true;
+    }
+    if (entry.quote_of?.id === targetId) {
+      nextQuoteOf = updatedTarget;
+      changed = true;
+    }
+
+    if (changed) {
+      next[id] = {
+        ...entry,
+        repost_of: nextRepostOf,
+        quote_of: nextQuoteOf,
+      };
+    }
+  }
+
+  return next;
+}
+
+function getErrorMessage(err: unknown, fallback: string): string {
+  if (isAPIError(err) && err.message) {
+    return err.message;
+  }
+  if (err instanceof Error && err.message) {
+    return err.message;
+  }
+  return fallback;
+}
+
+const inFlightActions = new Set<string>();
+const toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
+let toastCounter = 0;
+
+export interface AppState {
+  // Server config & auth
+  config: ServerConfig;
+  currentUser: User | null;
+  authChecked: boolean;
+  authModal: AuthModalState;
+
+  // Display preferences
+  theme: ThemeMode;
+  accent: AccentColor;
+  fontSize: FontSize;
+
+  // Normalized entities
+  posts: Record<string, Post>;
+  usersByHandle: Record<string, User>;
+  usersById: Record<string, User>;
+
+  // Live counters & explore state
+  pendingNewPosts: { following: number; latest: number };
+  unreadNotifications: number;
+  activeTags: ActiveTag[];
+
+  // Global modals, overlays & focus
+  composeModal: ComposeModalState;
+  displayModalOpen: boolean;
+  shortcutsModalOpen: boolean;
+  lightbox: LightboxState | null;
+  toasts: ToastItem[];
+  focusedPostId: string | null;
+
+  // Auth modal & user setters
+  openAuthModal: (mode?: 'login' | 'signup') => void;
+  closeAuthModal: () => void;
+  setCurrentUser: (user: User | null) => void;
+
+  // Display setters
+  setTheme: (theme: ThemeMode) => void;
+  setAccent: (accent: AccentColor) => void;
+  setFontSize: (fontSize: FontSize) => void;
+
+  // Entity mutations
+  upsertPosts: (posts: Post[]) => void;
+  upsertUsers: (users: User[]) => void;
+  removePost: (postId: string) => void;
+
+  // Lifecycle & auth actions
+  bootstrap: () => Promise<void>;
+  login: (identifier: string, password: string) => Promise<User>;
+  register: (dto: SignupRequest) => Promise<User>;
+  logout: () => Promise<void>;
+
+  // Optimistic post & social actions
+  toggleLike: (postId: string) => Promise<void>;
+  toggleRepost: (postId: string) => Promise<void>;
+  toggleBookmark: (postId: string) => Promise<void>;
+  deletePost: (postId: string) => Promise<void>;
+  toggleFollow: (handle: string) => Promise<void>;
+  toggleMute: (handle: string) => Promise<void>;
+  toggleBlock: (handle: string) => Promise<void>;
+
+  // Live counters & tags
+  bumpPendingNewPosts: (feed: FeedKey, delta?: number) => void;
+  clearPendingNewPosts: (feed: FeedKey) => void;
+  setUnreadNotifications: (n: number) => void;
+  fetchActiveTags: () => Promise<void>;
+
+  // Global modals, overlays & focus
+  openCompose: (opts?: { replyTo?: Post | null; quoteOf?: Post | null }) => void;
+  closeCompose: () => void;
+  setDisplayModalOpen: (v: boolean) => void;
+  setShortcutsModalOpen: (v: boolean) => void;
+  openLightbox: (media: Media[], index?: number) => void;
+  closeLightbox: () => void;
+  addToast: (message: string, tone?: 'default' | 'error') => string;
+  dismissToast: (id: string) => void;
+  setFocusedPostId: (id: string | null) => void;
+}
+
+export const useAppStore = create<AppState>((set, get) => ({
+  config: DEFAULT_SERVER_CONFIG,
+  currentUser: null,
+  authChecked: false,
+  authModal: { open: false, mode: 'login' },
+
+  theme: readStoredTheme(),
+  accent: readStoredAccent(),
+  fontSize: readStoredFontSize(),
+
+  posts: {},
+  usersByHandle: {},
+  usersById: {},
+
+  pendingNewPosts: { following: 0, latest: 0 },
+  unreadNotifications: 0,
+  activeTags: [],
+
+  composeModal: { open: false, replyTo: null, quoteOf: null },
+  displayModalOpen: false,
+  shortcutsModalOpen: false,
+  lightbox: null,
+  toasts: [],
+  focusedPostId: null,
+
+  openAuthModal: (mode = 'login') => set({ authModal: { open: true, mode } }),
+
+  closeAuthModal: () =>
+    set((state) => ({
+      authModal: { ...state.authModal, open: false },
+    })),
+
+  setCurrentUser: (user) =>
+    set((state) => {
+      if (!user) {
+        return { currentUser: null };
+      }
+      const usersByHandle = { ...state.usersByHandle };
+      const usersById = { ...state.usersById };
+      const merged = addUserToMaps(usersByHandle, usersById, user) ?? user;
+      return {
+        currentUser: merged,
+        usersByHandle,
+        usersById,
+      };
+    }),
+
+  setTheme: (theme) => {
+    applyThemeToDocument(theme);
+    set({ theme });
+  },
+
+  setAccent: (accent) => {
+    applyAccentToDocument(accent);
+    set({ accent });
+  },
+
+  setFontSize: (fontSize) => {
+    applyFontSizeToDocument(fontSize);
+    set({ fontSize });
+  },
+
+  upsertUsers: (users) => {
+    if (users.length === 0) return;
+    set((state) => {
+      const usersByHandle = { ...state.usersByHandle };
+      const usersById = { ...state.usersById };
+      let currentUser = state.currentUser;
+
+      for (const user of users) {
+        const merged = addUserToMaps(usersByHandle, usersById, user);
+        if (merged && currentUser && merged.id === currentUser.id) {
+          currentUser = merged;
+        }
+      }
+
+      return { usersByHandle, usersById, currentUser };
+    });
+  },
+
+  upsertPosts: (incomingPosts) => {
+    if (incomingPosts.length === 0) return;
+    set((state) => {
+      const posts = { ...state.posts };
+      const usersByHandle = { ...state.usersByHandle };
+      const usersById = { ...state.usersById };
+      let currentUser = state.currentUser;
+
+      const normalizeAndInsert = (post: Post): Post => {
+        const normalizedAuthor =
+          addUserToMaps(usersByHandle, usersById, post.author) ?? post.author;
+        if (normalizedAuthor && currentUser && normalizedAuthor.id === currentUser.id) {
+          currentUser = normalizedAuthor;
+        }
+
+        let normalizedRepostOf = post.repost_of;
+        if (post.repost_of) {
+          normalizedRepostOf = normalizeAndInsert(post.repost_of);
+        }
+
+        let normalizedQuoteOf = post.quote_of;
+        if (post.quote_of) {
+          normalizedQuoteOf = normalizeAndInsert(post.quote_of);
+        }
+
+        const normalized: Post = {
+          ...post,
+          author: normalizedAuthor,
+          repost_of: normalizedRepostOf,
+          quote_of: normalizedQuoteOf,
+        };
+        posts[normalized.id] = normalized;
+        return normalized;
+      };
+
+      for (const post of incomingPosts) {
+        if (post && post.id) {
+          normalizeAndInsert(post);
+        }
+      }
+
+      return { posts, usersByHandle, usersById, currentUser };
+    });
+  },
+
+  removePost: (postId) => {
+    set((state) => {
+      const posts = { ...state.posts };
+      let changed = false;
+
+      if (postId in posts) {
+        delete posts[postId];
+        changed = true;
+      }
+
+      // Remove pure repost wrappers referencing the deleted post
+      for (const [id, entry] of Object.entries(posts)) {
+        if (entry.repost_of_id === postId) {
+          delete posts[id];
+          changed = true;
+        } else if (entry.quote_of_id === postId && entry.quote_of) {
+          posts[id] = { ...entry, quote_of: undefined };
+          changed = true;
+        }
+      }
+
+      if (!changed && state.focusedPostId !== postId) {
+        return state;
+      }
+
+      return {
+        posts,
+        focusedPostId: state.focusedPostId === postId ? null : state.focusedPostId,
+      };
+    });
+  },
+
+  bootstrap: async () => {
+    const [configRes, meRes, tagsRes] = await Promise.allSettled([
+      api.getConfig(),
+      api.getMe(),
+      api.getActiveTags(),
+    ]);
+
+    const config =
+      configRes.status === 'fulfilled' && configRes.value
+        ? configRes.value
+        : DEFAULT_SERVER_CONFIG;
+
+    const currentUser =
+      meRes.status === 'fulfilled' && meRes.value?.user ? meRes.value.user : null;
+
+    const activeTags =
+      tagsRes.status === 'fulfilled' && Array.isArray(tagsRes.value?.tags)
+        ? tagsRes.value.tags
+        : [];
+
+    set((state) => {
+      const usersByHandle = { ...state.usersByHandle };
+      const usersById = { ...state.usersById };
+      const mergedUser = currentUser
+        ? (addUserToMaps(usersByHandle, usersById, currentUser) ?? currentUser)
+        : null;
+
+      return {
+        config,
+        currentUser: mergedUser,
+        authChecked: true,
+        activeTags,
+        usersByHandle,
+        usersById,
+      };
+    });
+
+    if (currentUser) {
+      api
+        .getUnreadNotificationCount()
+        .then(({ unread_count }) => {
+          set({ unreadNotifications: unread_count });
+        })
+        .catch(() => {
+          // Non-critical during bootstrap
+        });
+    }
+  },
+
+  login: async (identifier, password) => {
+    const { user } = await api.login({ identifier, password });
+    set((state) => {
+      const usersByHandle = { ...state.usersByHandle };
+      const usersById = { ...state.usersById };
+      const merged = addUserToMaps(usersByHandle, usersById, user) ?? user;
+      return {
+        currentUser: merged,
+        authChecked: true,
+        authModal: { ...state.authModal, open: false },
+        usersByHandle,
+        usersById,
+      };
+    });
+
+    timelineStream.reconnect();
+    api
+      .getUnreadNotificationCount()
+      .then(({ unread_count }) => set({ unreadNotifications: unread_count }))
+      .catch(() => {});
+
+    return user;
+  },
+
+  register: async (dto) => {
+    const { user } = await api.register(dto);
+    set((state) => {
+      const usersByHandle = { ...state.usersByHandle };
+      const usersById = { ...state.usersById };
+      const merged = addUserToMaps(usersByHandle, usersById, user) ?? user;
+      return {
+        currentUser: merged,
+        authChecked: true,
+        authModal: { ...state.authModal, open: false },
+        usersByHandle,
+        usersById,
+      };
+    });
+
+    timelineStream.reconnect();
+    return user;
+  },
+
+  logout: async () => {
+    try {
+      await api.logout();
+    } catch {
+      // Clear local session state even if server session already expired
+    }
+
+    set((state) => {
+      // Clear viewer-relative flags from normalized entities
+      const posts: Record<string, Post> = {};
+      for (const [id, post] of Object.entries(state.posts)) {
+        posts[id] = {
+          ...post,
+          liked: false,
+          reposted: false,
+          bookmarked: false,
+          repost_of: post.repost_of
+            ? { ...post.repost_of, liked: false, reposted: false, bookmarked: false }
+            : undefined,
+          quote_of: post.quote_of
+            ? { ...post.quote_of, liked: false, reposted: false, bookmarked: false }
+            : undefined,
+        };
+      }
+
+      const usersByHandle: Record<string, User> = {};
+      const usersById: Record<string, User> = {};
+      for (const user of Object.values(state.usersById)) {
+        const cleaned: User = {
+          ...user,
+          is_following: undefined,
+          is_followed_by: undefined,
+          is_blocking: undefined,
+          is_muting: undefined,
+        };
+        usersById[cleaned.id] = cleaned;
+        usersByHandle[cleaned.handle.toLowerCase()] = cleaned;
+      }
+
+      return {
+        currentUser: null,
+        unreadNotifications: 0,
+        pendingNewPosts: { following: 0, latest: state.pendingNewPosts.latest },
+        composeModal: { open: false, replyTo: null, quoteOf: null },
+        posts,
+        usersByHandle,
+        usersById,
+      };
+    });
+
+    timelineStream.reconnect();
+    get().addToast('Signed out');
+  },
+
+  toggleLike: async (postId) => {
+    const state = get();
+    if (!state.currentUser) {
+      state.openAuthModal('login');
+      return;
+    }
+
+    const post = state.posts[postId];
+    if (!post) return;
+
+    const actionKey = `like:${postId}`;
+    if (inFlightActions.has(actionKey)) return;
+    inFlightActions.add(actionKey);
+
+    const prevLiked = post.liked;
+    const prevCount = post.like_count;
+    const nextLiked = !prevLiked;
+    const nextCount = Math.max(0, prevCount + (nextLiked ? 1 : -1));
+
+    set((s) => ({
+      posts: patchPostInMap(s.posts, postId, (p) => ({
+        ...p,
+        liked: nextLiked,
+        like_count: nextCount,
+      })),
+    }));
+
+    try {
+      const res = nextLiked ? await api.likePost(postId) : await api.unlikePost(postId);
+      set((s) => ({
+        posts: patchPostInMap(s.posts, postId, (p) => ({
+          ...p,
+          liked: res.liked,
+          like_count: res.like_count,
+        })),
+      }));
+    } catch (err) {
+      set((s) => ({
+        posts: patchPostInMap(s.posts, postId, (p) => ({
+          ...p,
+          liked: prevLiked,
+          like_count: prevCount,
+        })),
+      }));
+      if (isAPIError(err) && err.status === 401) {
+        get().openAuthModal('login');
+      } else {
+        get().addToast(getErrorMessage(err, 'Could not update like'), 'error');
+      }
+    } finally {
+      inFlightActions.delete(actionKey);
+    }
+  },
+
+  toggleRepost: async (postId) => {
+    const state = get();
+    if (!state.currentUser) {
+      state.openAuthModal('login');
+      return;
+    }
+
+    const post = state.posts[postId];
+    if (!post) return;
+
+    const actionKey = `repost:${postId}`;
+    if (inFlightActions.has(actionKey)) return;
+    inFlightActions.add(actionKey);
+
+    const prevReposted = post.reposted;
+    const prevCount = post.repost_count;
+    const nextReposted = !prevReposted;
+    const nextCount = Math.max(0, prevCount + (nextReposted ? 1 : -1));
+
+    set((s) => ({
+      posts: patchPostInMap(s.posts, postId, (p) => ({
+        ...p,
+        reposted: nextReposted,
+        repost_count: nextCount,
+      })),
+    }));
+
+    try {
+      const res = nextReposted ? await api.repostPost(postId) : await api.unrepostPost(postId);
+      if (res.repost) {
+        get().upsertPosts([res.repost]);
+      }
+      set((s) => ({
+        posts: patchPostInMap(s.posts, postId, (p) => ({
+          ...p,
+          reposted: res.reposted,
+          repost_count: res.repost_count,
+        })),
+      }));
+    } catch (err) {
+      set((s) => ({
+        posts: patchPostInMap(s.posts, postId, (p) => ({
+          ...p,
+          reposted: prevReposted,
+          repost_count: prevCount,
+        })),
+      }));
+      if (isAPIError(err) && err.status === 401) {
+        get().openAuthModal('login');
+      } else {
+        get().addToast(getErrorMessage(err, 'Could not update repost'), 'error');
+      }
+    } finally {
+      inFlightActions.delete(actionKey);
+    }
+  },
+
+  toggleBookmark: async (postId) => {
+    const state = get();
+    if (!state.currentUser) {
+      state.openAuthModal('login');
+      return;
+    }
+
+    const post = state.posts[postId];
+    if (!post) return;
+
+    const actionKey = `bookmark:${postId}`;
+    if (inFlightActions.has(actionKey)) return;
+    inFlightActions.add(actionKey);
+
+    const prevBookmarked = post.bookmarked;
+    const prevCount = post.bookmark_count;
+    const nextBookmarked = !prevBookmarked;
+    const nextCount = Math.max(0, prevCount + (nextBookmarked ? 1 : -1));
+
+    set((s) => ({
+      posts: patchPostInMap(s.posts, postId, (p) => ({
+        ...p,
+        bookmarked: nextBookmarked,
+        bookmark_count: nextCount,
+      })),
+    }));
+
+    try {
+      const res = nextBookmarked
+        ? await api.bookmarkPost(postId)
+        : await api.unbookmarkPost(postId);
+      set((s) => ({
+        posts: patchPostInMap(s.posts, postId, (p) => ({
+          ...p,
+          bookmarked: res.bookmarked,
+          bookmark_count: res.bookmark_count,
+        })),
+      }));
+      get().addToast(res.bookmarked ? 'Added to your Bookmarks' : 'Removed from your Bookmarks');
+    } catch (err) {
+      set((s) => ({
+        posts: patchPostInMap(s.posts, postId, (p) => ({
+          ...p,
+          bookmarked: prevBookmarked,
+          bookmark_count: prevCount,
+        })),
+      }));
+      if (isAPIError(err) && err.status === 401) {
+        get().openAuthModal('login');
+      } else {
+        get().addToast(getErrorMessage(err, 'Could not update bookmark'), 'error');
+      }
+    } finally {
+      inFlightActions.delete(actionKey);
+    }
+  },
+
+  deletePost: async (postId) => {
+    const state = get();
+    if (!state.currentUser) {
+      state.openAuthModal('login');
+      return;
+    }
+
+    const actionKey = `delete:${postId}`;
+    if (inFlightActions.has(actionKey)) return;
+    inFlightActions.add(actionKey);
+
+    const prevPost = state.posts[postId];
+    const prevCurrentUser = state.currentUser;
+    const isOwnPost = prevPost && prevPost.author_id === prevCurrentUser.id;
+
+    // Optimistically remove
+    state.removePost(postId);
+    if (isOwnPost) {
+      const decremented: User = {
+        ...prevCurrentUser,
+        post_count: Math.max(0, prevCurrentUser.post_count - 1),
+      };
+      get().setCurrentUser(decremented);
+    }
+
+    try {
+      await api.deletePost(postId);
+      get().addToast('Your post was deleted');
+    } catch (err) {
+      if (prevPost) {
+        get().upsertPosts([prevPost]);
+      }
+      if (isOwnPost) {
+        get().setCurrentUser(prevCurrentUser);
+      }
+      if (isAPIError(err) && err.status === 401) {
+        get().openAuthModal('login');
+      } else {
+        get().addToast(getErrorMessage(err, 'Could not delete post'), 'error');
+      }
+    } finally {
+      inFlightActions.delete(actionKey);
+    }
+  },
+
+  toggleFollow: async (handle) => {
+    const state = get();
+    if (!state.currentUser) {
+      state.openAuthModal('login');
+      return;
+    }
+
+    const handleKey = handle.toLowerCase();
+    if (state.currentUser.handle.toLowerCase() === handleKey) {
+      return;
+    }
+
+    const actionKey = `follow:${handleKey}`;
+    if (inFlightActions.has(actionKey)) return;
+    inFlightActions.add(actionKey);
+
+    const target = state.usersByHandle[handleKey];
+    const prevFollowing = Boolean(target?.is_following);
+    const nextFollowing = !prevFollowing;
+    const prevTarget = target;
+    const prevMe = state.currentUser;
+
+    // Optimistic update
+    set((s) => {
+      const usersByHandle = { ...s.usersByHandle };
+      const usersById = { ...s.usersById };
+      let currentUser = s.currentUser;
+
+      if (target) {
+        const updatedTarget: User = {
+          ...target,
+          is_following: nextFollowing,
+          follower_count: Math.max(0, target.follower_count + (nextFollowing ? 1 : -1)),
+        };
+        usersByHandle[handleKey] = updatedTarget;
+        usersById[updatedTarget.id] = updatedTarget;
+      }
+
+      if (currentUser) {
+        const updatedMe: User = {
+          ...currentUser,
+          following_count: Math.max(0, currentUser.following_count + (nextFollowing ? 1 : -1)),
+        };
+        currentUser = updatedMe;
+        usersByHandle[updatedMe.handle.toLowerCase()] = updatedMe;
+        usersById[updatedMe.id] = updatedMe;
+      }
+
+      return { usersByHandle, usersById, currentUser };
+    });
+
+    try {
+      const res = nextFollowing ? await api.followUser(handle) : await api.unfollowUser(handle);
+      set((s) => {
+        const currentTarget = s.usersByHandle[handleKey];
+        if (!currentTarget) return s;
+        const usersByHandle = { ...s.usersByHandle };
+        const usersById = { ...s.usersById };
+        const synced: User = { ...currentTarget, is_following: res.following };
+        usersByHandle[handleKey] = synced;
+        usersById[synced.id] = synced;
+        return { usersByHandle, usersById };
+      });
+    } catch (err) {
+      // Rollback
+      set((s) => {
+        const usersByHandle = { ...s.usersByHandle };
+        const usersById = { ...s.usersById };
+        if (prevTarget) {
+          usersByHandle[handleKey] = prevTarget;
+          usersById[prevTarget.id] = prevTarget;
+        }
+        usersByHandle[prevMe.handle.toLowerCase()] = prevMe;
+        usersById[prevMe.id] = prevMe;
+        return { usersByHandle, usersById, currentUser: prevMe };
+      });
+
+      if (isAPIError(err) && err.status === 401) {
+        get().openAuthModal('login');
+      } else {
+        get().addToast(getErrorMessage(err, 'Could not update follow status'), 'error');
+      }
+    } finally {
+      inFlightActions.delete(actionKey);
+    }
+  },
+
+  toggleMute: async (handle) => {
+    const state = get();
+    if (!state.currentUser) {
+      state.openAuthModal('login');
+      return;
+    }
+
+    const handleKey = handle.toLowerCase();
+    if (state.currentUser.handle.toLowerCase() === handleKey) {
+      return;
+    }
+
+    const actionKey = `mute:${handleKey}`;
+    if (inFlightActions.has(actionKey)) return;
+    inFlightActions.add(actionKey);
+
+    const target = state.usersByHandle[handleKey];
+    const prevMuting = Boolean(target?.is_muting);
+    const nextMuting = !prevMuting;
+    const prevTarget = target;
+
+    if (target) {
+      set((s) => {
+        const usersByHandle = { ...s.usersByHandle };
+        const usersById = { ...s.usersById };
+        const updated: User = { ...target, is_muting: nextMuting };
+        usersByHandle[handleKey] = updated;
+        usersById[updated.id] = updated;
+        return { usersByHandle, usersById };
+      });
+    }
+
+    try {
+      const res = nextMuting ? await api.muteUser(handle) : await api.unmuteUser(handle);
+      set((s) => {
+        const currentTarget = s.usersByHandle[handleKey];
+        if (!currentTarget) return s;
+        const usersByHandle = { ...s.usersByHandle };
+        const usersById = { ...s.usersById };
+        const synced: User = { ...currentTarget, is_muting: res.muting };
+        usersByHandle[handleKey] = synced;
+        usersById[synced.id] = synced;
+        return { usersByHandle, usersById };
+      });
+      get().addToast(res.muting ? `Muted @${handle}` : `Unmuted @${handle}`);
+    } catch (err) {
+      if (prevTarget) {
+        set((s) => {
+          const usersByHandle = { ...s.usersByHandle };
+          const usersById = { ...s.usersById };
+          usersByHandle[handleKey] = prevTarget;
+          usersById[prevTarget.id] = prevTarget;
+          return { usersByHandle, usersById };
+        });
+      }
+      if (isAPIError(err) && err.status === 401) {
+        get().openAuthModal('login');
+      } else {
+        get().addToast(getErrorMessage(err, 'Could not update mute status'), 'error');
+      }
+    } finally {
+      inFlightActions.delete(actionKey);
+    }
+  },
+
+  toggleBlock: async (handle) => {
+    const state = get();
+    if (!state.currentUser) {
+      state.openAuthModal('login');
+      return;
+    }
+
+    const handleKey = handle.toLowerCase();
+    if (state.currentUser.handle.toLowerCase() === handleKey) {
+      return;
+    }
+
+    const actionKey = `block:${handleKey}`;
+    if (inFlightActions.has(actionKey)) return;
+    inFlightActions.add(actionKey);
+
+    const target = state.usersByHandle[handleKey];
+    const prevBlocking = Boolean(target?.is_blocking);
+    const nextBlocking = !prevBlocking;
+    const prevTarget = target;
+    const prevMe = state.currentUser;
+
+    // Optimistic update: blocking atomically removes mutual follows
+    set((s) => {
+      const usersByHandle = { ...s.usersByHandle };
+      const usersById = { ...s.usersById };
+      let currentUser = s.currentUser;
+
+      if (target) {
+        const wasFollowing = Boolean(target.is_following);
+        const wasFollowedBy = Boolean(target.is_followed_by);
+        const updatedTarget: User = {
+          ...target,
+          is_blocking: nextBlocking,
+          is_following: nextBlocking ? false : target.is_following,
+          is_followed_by: nextBlocking ? false : target.is_followed_by,
+          follower_count:
+            nextBlocking && wasFollowing
+              ? Math.max(0, target.follower_count - 1)
+              : target.follower_count,
+          following_count:
+            nextBlocking && wasFollowedBy
+              ? Math.max(0, target.following_count - 1)
+              : target.following_count,
+        };
+        usersByHandle[handleKey] = updatedTarget;
+        usersById[updatedTarget.id] = updatedTarget;
+
+        if (currentUser && nextBlocking && (wasFollowing || wasFollowedBy)) {
+          const updatedMe: User = {
+            ...currentUser,
+            following_count: wasFollowing
+              ? Math.max(0, currentUser.following_count - 1)
+              : currentUser.following_count,
+            follower_count: wasFollowedBy
+              ? Math.max(0, currentUser.follower_count - 1)
+              : currentUser.follower_count,
+          };
+          currentUser = updatedMe;
+          usersByHandle[updatedMe.handle.toLowerCase()] = updatedMe;
+          usersById[updatedMe.id] = updatedMe;
+        }
+      }
+
+      return { usersByHandle, usersById, currentUser };
+    });
+
+    try {
+      const res = nextBlocking ? await api.blockUser(handle) : await api.unblockUser(handle);
+      set((s) => {
+        const currentTarget = s.usersByHandle[handleKey];
+        if (!currentTarget) return s;
+        const usersByHandle = { ...s.usersByHandle };
+        const usersById = { ...s.usersById };
+        const synced: User = {
+          ...currentTarget,
+          is_blocking: res.blocking,
+          is_following: res.blocking ? false : currentTarget.is_following,
+          is_followed_by: res.blocking ? false : currentTarget.is_followed_by,
+        };
+        usersByHandle[handleKey] = synced;
+        usersById[synced.id] = synced;
+        return { usersByHandle, usersById };
+      });
+      get().addToast(res.blocking ? `Blocked @${handle}` : `Unblocked @${handle}`);
+    } catch (err) {
+      set((s) => {
+        const usersByHandle = { ...s.usersByHandle };
+        const usersById = { ...s.usersById };
+        if (prevTarget) {
+          usersByHandle[handleKey] = prevTarget;
+          usersById[prevTarget.id] = prevTarget;
+        }
+        usersByHandle[prevMe.handle.toLowerCase()] = prevMe;
+        usersById[prevMe.id] = prevMe;
+        return { usersByHandle, usersById, currentUser: prevMe };
+      });
+
+      if (isAPIError(err) && err.status === 401) {
+        get().openAuthModal('login');
+      } else {
+        get().addToast(getErrorMessage(err, 'Could not update block status'), 'error');
+      }
+    } finally {
+      inFlightActions.delete(actionKey);
+    }
+  },
+
+  bumpPendingNewPosts: (feed, delta = 1) =>
+    set((state) => ({
+      pendingNewPosts: {
+        ...state.pendingNewPosts,
+        [feed]: Math.max(0, state.pendingNewPosts[feed] + delta),
+      },
+    })),
+
+  clearPendingNewPosts: (feed) =>
+    set((state) => {
+      if (state.pendingNewPosts[feed] === 0) return state;
+      return {
+        pendingNewPosts: {
+          ...state.pendingNewPosts,
+          [feed]: 0,
+        },
+      };
+    }),
+
+  setUnreadNotifications: (n) => set({ unreadNotifications: Math.max(0, n) }),
+
+  fetchActiveTags: async () => {
+    try {
+      const { tags } = await api.getActiveTags();
+      set({ activeTags: Array.isArray(tags) ? tags : [] });
+    } catch {
+      // Preserve previously loaded tags on transient network error
+    }
+  },
+
+  openCompose: (opts) => {
+    const state = get();
+    if (!state.currentUser) {
+      state.openAuthModal('login');
+      return;
+    }
+    set({
+      composeModal: {
+        open: true,
+        replyTo: opts?.replyTo ?? null,
+        quoteOf: opts?.quoteOf ?? null,
+      },
+    });
+  },
+
+  closeCompose: () =>
+    set({
+      composeModal: { open: false, replyTo: null, quoteOf: null },
+    }),
+
+  setDisplayModalOpen: (v) => set({ displayModalOpen: v }),
+
+  setShortcutsModalOpen: (v) => set({ shortcutsModalOpen: v }),
+
+  openLightbox: (media, index = 0) => {
+    if (!media || media.length === 0) return;
+    const clampedIndex = Math.max(0, Math.min(index, media.length - 1));
+    set({ lightbox: { media, index: clampedIndex } });
+  },
+
+  closeLightbox: () => set({ lightbox: null }),
+
+  addToast: (message, tone = 'default') => {
+    toastCounter += 1;
+    const id = `tw-toast-${Date.now()}-${toastCounter}`;
+    const durationMs = tone === 'error' ? 4500 : 3000;
+
+    set((state) => {
+      const next = [...state.toasts, { id, message, tone }];
+      // Cap simultaneous toasts to keep UI crisp
+      return { toasts: next.slice(-4) };
+    });
+
+    const timer = setTimeout(() => {
+      toastTimers.delete(id);
+      get().dismissToast(id);
+    }, durationMs);
+    toastTimers.set(id, timer);
+
+    return id;
+  },
+
+  dismissToast: (id) => {
+    const timer = toastTimers.get(id);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      toastTimers.delete(id);
+    }
+    set((state) => ({
+      toasts: state.toasts.filter((t) => t.id !== id),
+    }));
+  },
+
+  setFocusedPostId: (id) => set({ focusedPostId: id }),
+}));
