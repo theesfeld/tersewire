@@ -757,3 +757,349 @@ func TestFlushViewsAndClearBookmarksSortedNoDeadlock(t *testing.T) {
 	}
 }
 
+func TestEngagementLockOrderPostsBeforeLikesAndBookmarksNoDeadlock(t *testing.T) {
+	env := setupEngagementEnv(t)
+	alice := env.createUser(t, "dag_alice")
+	bob := env.createUser(t, "dag_bob")
+	carol := env.createUser(t, "dag_carol")
+
+	// 1. Like vs concurrent tx locking posts FOR UPDATE -> likes
+	t.Run("Like", func(t *testing.T) {
+		postID := env.createPost(t, alice, "Like lock order test")
+
+		txA, err := env.db.Begin(env.ctx)
+		if err != nil {
+			t.Fatalf("begin txA: %v", err)
+		}
+		defer func() { _ = txA.Rollback(env.ctx) }()
+
+		var lockedID int64
+		if err := txA.QueryRow(env.ctx, `SELECT id FROM posts WHERE id = $1 FOR UPDATE`, postID).Scan(&lockedID); err != nil {
+			t.Fatalf("txA lock post: %v", err)
+		}
+
+		type likeRes struct {
+			liked bool
+			count int
+			err   error
+		}
+		done := make(chan likeRes, 1)
+		go func() {
+			l, c, e := env.svc.Like(env.ctx, bob, postID)
+			done <- likeRes{liked: l, count: c, err: e}
+		}()
+
+		// Give Like time to reach its first lock (must block on posts BEFORE touching likes).
+		time.Sleep(80 * time.Millisecond)
+
+		// Probe the exact (bob, postID) likes tuple under a savepoint: on inverted
+		// likes -> posts ordering, Like would already hold an uncommitted insert on
+		// (bob, postID) while blocked on posts, causing an immediate 40P01 deadlock.
+		if _, err := txA.Exec(env.ctx, `SAVEPOINT probe_like`); err != nil {
+			t.Fatalf("txA savepoint: %v", err)
+		}
+		if _, err := txA.Exec(env.ctx, `INSERT INTO likes (user_id, post_id) VALUES ($1, $2)`, bob, postID); err != nil {
+			t.Fatalf("txA probe insert like (deadlock if Like touched likes before posts): %v", err)
+		}
+		if _, err := txA.Exec(env.ctx, `ROLLBACK TO SAVEPOINT probe_like`); err != nil {
+			t.Fatalf("txA rollback savepoint: %v", err)
+		}
+		if err := txA.Commit(env.ctx); err != nil {
+			t.Fatalf("txA commit: %v", err)
+		}
+
+		res := <-done
+		if res.err != nil || !res.liked || res.count != 1 {
+			t.Fatalf("Like after txA commit: got (%v, %d, %v), want (true, 1, nil)", res.liked, res.count, res.err)
+		}
+		var likeCount int
+		if err := env.db.QueryRow(env.ctx, `SELECT like_count FROM posts WHERE id = $1`, postID).Scan(&likeCount); err != nil || likeCount != 1 {
+			t.Fatalf("post like_count = %d (err=%v), want 1", likeCount, err)
+		}
+	})
+
+	// 2. Unlike vs concurrent tx locking posts FOR UPDATE -> likes FOR UPDATE
+	t.Run("Unlike", func(t *testing.T) {
+		postID := env.createPost(t, alice, "Unlike lock order test")
+		if _, _, err := env.svc.Like(env.ctx, bob, postID); err != nil {
+			t.Fatalf("seed bob Like: %v", err)
+		}
+		if _, _, err := env.svc.Like(env.ctx, carol, postID); err != nil {
+			t.Fatalf("seed carol Like: %v", err)
+		}
+
+		txA, err := env.db.Begin(env.ctx)
+		if err != nil {
+			t.Fatalf("begin txA: %v", err)
+		}
+		defer func() { _ = txA.Rollback(env.ctx) }()
+
+		var lockedID int64
+		if err := txA.QueryRow(env.ctx, `SELECT id FROM posts WHERE id = $1 FOR UPDATE`, postID).Scan(&lockedID); err != nil {
+			t.Fatalf("txA lock post: %v", err)
+		}
+
+		type unlikeRes struct {
+			liked bool
+			count int
+			err   error
+		}
+		done := make(chan unlikeRes, 1)
+		go func() {
+			l, c, e := env.svc.Unlike(env.ctx, bob, postID)
+			done <- unlikeRes{liked: l, count: c, err: e}
+		}()
+
+		time.Sleep(80 * time.Millisecond)
+
+		var uid int64
+		if err := txA.QueryRow(env.ctx, `SELECT user_id FROM likes WHERE user_id = $1 AND post_id = $2 FOR UPDATE`, bob, postID).Scan(&uid); err != nil {
+			t.Fatalf("txA lock likes row (deadlock if Unlike deleted likes before locking posts): %v", err)
+		}
+		if err := txA.Commit(env.ctx); err != nil {
+			t.Fatalf("txA commit: %v", err)
+		}
+
+		res := <-done
+		if res.err != nil || res.liked || res.count != 1 {
+			t.Fatalf("Unlike after txA commit: got (%v, %d, %v), want (false, 1, nil)", res.liked, res.count, res.err)
+		}
+		var likeCount int
+		if err := env.db.QueryRow(env.ctx, `SELECT like_count FROM posts WHERE id = $1`, postID).Scan(&likeCount); err != nil || likeCount != 1 {
+			t.Fatalf("post like_count = %d (err=%v), want 1", likeCount, err)
+		}
+	})
+
+	// 3. Bookmark vs concurrent tx locking posts FOR UPDATE -> bookmarks
+	t.Run("Bookmark", func(t *testing.T) {
+		postID := env.createPost(t, alice, "Bookmark lock order test")
+
+		txA, err := env.db.Begin(env.ctx)
+		if err != nil {
+			t.Fatalf("begin txA: %v", err)
+		}
+		defer func() { _ = txA.Rollback(env.ctx) }()
+
+		var lockedID int64
+		if err := txA.QueryRow(env.ctx, `SELECT id FROM posts WHERE id = $1 FOR UPDATE`, postID).Scan(&lockedID); err != nil {
+			t.Fatalf("txA lock post: %v", err)
+		}
+
+		type bmRes struct {
+			bm    bool
+			count int
+			err   error
+		}
+		done := make(chan bmRes, 1)
+		go func() {
+			b, c, e := env.svc.Bookmark(env.ctx, bob, postID)
+			done <- bmRes{bm: b, count: c, err: e}
+		}()
+
+		time.Sleep(80 * time.Millisecond)
+
+		if _, err := txA.Exec(env.ctx, `SAVEPOINT probe_bm`); err != nil {
+			t.Fatalf("txA savepoint: %v", err)
+		}
+		if _, err := txA.Exec(env.ctx, `INSERT INTO bookmarks (user_id, post_id) VALUES ($1, $2)`, bob, postID); err != nil {
+			t.Fatalf("txA probe insert bookmark (deadlock if Bookmark touched bookmarks before posts): %v", err)
+		}
+		if _, err := txA.Exec(env.ctx, `ROLLBACK TO SAVEPOINT probe_bm`); err != nil {
+			t.Fatalf("txA rollback savepoint: %v", err)
+		}
+		if err := txA.Commit(env.ctx); err != nil {
+			t.Fatalf("txA commit: %v", err)
+		}
+
+		res := <-done
+		if res.err != nil || !res.bm || res.count != 1 {
+			t.Fatalf("Bookmark after txA commit: got (%v, %d, %v), want (true, 1, nil)", res.bm, res.count, res.err)
+		}
+		var bmCount int
+		if err := env.db.QueryRow(env.ctx, `SELECT bookmark_count FROM posts WHERE id = $1`, postID).Scan(&bmCount); err != nil || bmCount != 1 {
+			t.Fatalf("post bookmark_count = %d (err=%v), want 1", bmCount, err)
+		}
+	})
+
+	// 4. Unbookmark vs concurrent tx locking posts FOR UPDATE -> bookmarks FOR UPDATE
+	t.Run("Unbookmark", func(t *testing.T) {
+		postID := env.createPost(t, alice, "Unbookmark lock order test")
+		if _, _, err := env.svc.Bookmark(env.ctx, bob, postID); err != nil {
+			t.Fatalf("seed bob Bookmark: %v", err)
+		}
+		if _, _, err := env.svc.Bookmark(env.ctx, carol, postID); err != nil {
+			t.Fatalf("seed carol Bookmark: %v", err)
+		}
+
+		txA, err := env.db.Begin(env.ctx)
+		if err != nil {
+			t.Fatalf("begin txA: %v", err)
+		}
+		defer func() { _ = txA.Rollback(env.ctx) }()
+
+		var lockedID int64
+		if err := txA.QueryRow(env.ctx, `SELECT id FROM posts WHERE id = $1 FOR UPDATE`, postID).Scan(&lockedID); err != nil {
+			t.Fatalf("txA lock post: %v", err)
+		}
+
+		type bmRes struct {
+			bm    bool
+			count int
+			err   error
+		}
+		done := make(chan bmRes, 1)
+		go func() {
+			b, c, e := env.svc.Unbookmark(env.ctx, bob, postID)
+			done <- bmRes{bm: b, count: c, err: e}
+		}()
+
+		time.Sleep(80 * time.Millisecond)
+
+		var uid int64
+		if err := txA.QueryRow(env.ctx, `SELECT user_id FROM bookmarks WHERE user_id = $1 AND post_id = $2 FOR UPDATE`, bob, postID).Scan(&uid); err != nil {
+			t.Fatalf("txA lock bookmarks row (deadlock if Unbookmark deleted bookmarks before locking posts): %v", err)
+		}
+		if err := txA.Commit(env.ctx); err != nil {
+			t.Fatalf("txA commit: %v", err)
+		}
+
+		res := <-done
+		if res.err != nil || res.bm || res.count != 1 {
+			t.Fatalf("Unbookmark after txA commit: got (%v, %d, %v), want (false, 1, nil)", res.bm, res.count, res.err)
+		}
+		var bmCount int
+		if err := env.db.QueryRow(env.ctx, `SELECT bookmark_count FROM posts WHERE id = $1`, postID).Scan(&bmCount); err != nil || bmCount != 1 {
+			t.Fatalf("post bookmark_count = %d (err=%v), want 1", bmCount, err)
+		}
+	})
+
+	// 5. ClearBookmarks vs concurrent tx locking posts (id ASC) FOR UPDATE -> bookmarks FOR UPDATE
+	t.Run("ClearBookmarks", func(t *testing.T) {
+		p1 := env.createPost(t, alice, "ClearBM 1")
+		p2 := env.createPost(t, alice, "ClearBM 2")
+		p3 := env.createPost(t, alice, "ClearBM 3")
+
+		for _, pid := range []int64{p3, p1, p2} {
+			if _, _, err := env.svc.Bookmark(env.ctx, bob, pid); err != nil {
+				t.Fatalf("bob Bookmark(%d): %v", pid, err)
+			}
+		}
+		if _, _, err := env.svc.Bookmark(env.ctx, carol, p2); err != nil {
+			t.Fatalf("carol Bookmark(p2): %v", err)
+		}
+
+		txA, err := env.db.Begin(env.ctx)
+		if err != nil {
+			t.Fatalf("begin txA: %v", err)
+		}
+		defer func() { _ = txA.Rollback(env.ctx) }()
+
+		if _, err := txA.Exec(env.ctx, `
+			SELECT id FROM posts WHERE id = ANY($1::bigint[]) ORDER BY id ASC FOR UPDATE
+		`, []int64{p1, p2, p3}); err != nil {
+			t.Fatalf("txA lock posts: %v", err)
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- env.svc.ClearBookmarks(env.ctx, bob)
+		}()
+
+		time.Sleep(80 * time.Millisecond)
+
+		// Lock bob's bookmarks rows while holding posts FOR UPDATE: would deadlock if
+		// ClearBookmarks deleted bookmarks before locking posts.
+		if _, err := txA.Exec(env.ctx, `
+			SELECT post_id FROM bookmarks WHERE user_id = $1 ORDER BY post_id ASC FOR UPDATE
+		`, bob); err != nil {
+			t.Fatalf("txA lock bookmarks (deadlock if ClearBookmarks mutated bookmarks before posts): %v", err)
+		}
+		if err := txA.Commit(env.ctx); err != nil {
+			t.Fatalf("txA commit: %v", err)
+		}
+
+		if err := <-done; err != nil {
+			t.Fatalf("ClearBookmarks after txA commit: %v", err)
+		}
+
+		remaining, _, _, err := env.svc.ListBookmarkPostIDs(env.ctx, bob, 0, 20)
+		if err != nil || len(remaining) != 0 {
+			t.Fatalf("expected 0 bookmarks for bob, got %v (err=%v)", remaining, err)
+		}
+		wantCounts := map[int64]int{p1: 0, p2: 1, p3: 0}
+		for pid, want := range wantCounts {
+			var got int
+			if err := env.db.QueryRow(env.ctx, `SELECT bookmark_count FROM posts WHERE id = $1`, pid).Scan(&got); err != nil {
+				t.Fatalf("query bookmark_count(%d): %v", pid, err)
+			}
+			if got != want {
+				t.Fatalf("post %d bookmark_count = %d, want %d", pid, got, want)
+			}
+		}
+
+		// Calling ClearBookmarks when 0 bookmarks exist must be a clean no-op.
+		if err := env.svc.ClearBookmarks(env.ctx, bob); err != nil {
+			t.Fatalf("empty ClearBookmarks: %v", err)
+		}
+	})
+
+	// 6. ClearBookmarks savepoint retry catches a lower-ID bookmark inserted while waiting on higher-ID post lock
+	t.Run("ClearBookmarksSavepointRetryLowerPostID", func(t *testing.T) {
+		pLow := env.createPost(t, alice, "ClearBM low")
+		pHigh := env.createPost(t, alice, "ClearBM high")
+		if pLow >= pHigh {
+			t.Fatalf("expected snowflake pLow (%d) < pHigh (%d)", pLow, pHigh)
+		}
+
+		if _, _, err := env.svc.Bookmark(env.ctx, bob, pHigh); err != nil {
+			t.Fatalf("seed bob Bookmark(pHigh): %v", err)
+		}
+
+		txA, err := env.db.Begin(env.ctx)
+		if err != nil {
+			t.Fatalf("begin txA: %v", err)
+		}
+		defer func() { _ = txA.Rollback(env.ctx) }()
+
+		var lockedID int64
+		if err := txA.QueryRow(env.ctx, `SELECT id FROM posts WHERE id = $1 FOR UPDATE`, pHigh).Scan(&lockedID); err != nil {
+			t.Fatalf("txA lock pHigh: %v", err)
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- env.svc.ClearBookmarks(env.ctx, bob)
+		}()
+
+		// Wait until ClearBookmarks has snapshotted [pHigh] and blocked on pHigh FOR NO KEY UPDATE.
+		time.Sleep(80 * time.Millisecond)
+
+		// Concurrently bookmark pLow (< pHigh) and commit while ClearBookmarks is blocked on pHigh.
+		if bm, cnt, err := env.svc.Bookmark(env.ctx, bob, pLow); err != nil || !bm || cnt != 1 {
+			t.Fatalf("concurrent Bookmark(pLow): got (%v, %d, %v)", bm, cnt, err)
+		}
+
+		if err := txA.Commit(env.ctx); err != nil {
+			t.Fatalf("txA commit: %v", err)
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("ClearBookmarks with concurrent lower-ID bookmark: %v", err)
+		}
+
+		remaining, _, _, err := env.svc.ListBookmarkPostIDs(env.ctx, bob, 0, 20)
+		if err != nil || len(remaining) != 0 {
+			t.Fatalf("expected 0 bookmarks after savepoint retry, got %v (err=%v)", remaining, err)
+		}
+		for _, pid := range []int64{pLow, pHigh} {
+			var got int
+			if err := env.db.QueryRow(env.ctx, `SELECT bookmark_count FROM posts WHERE id = $1`, pid).Scan(&got); err != nil {
+				t.Fatalf("query bookmark_count(%d): %v", pid, err)
+			}
+			if got != 0 {
+				t.Fatalf("post %d bookmark_count = %d, want 0", pid, got)
+			}
+		}
+	})
+}
+
+

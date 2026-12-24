@@ -138,6 +138,8 @@ func (s *Service) Like(ctx context.Context, userID, postID int64) (liked bool, c
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Acquire Tier 1 posts FOR NO KEY UPDATE BEFORE mutating Tier 2 likes
+	// so Like strictly follows global posts -> likes lock ordering.
 	var (
 		authorID     int64
 		currentCount int
@@ -150,6 +152,7 @@ func (s *Service) Like(ctx context.Context, userID, postID int64) (liked bool, c
 		WHERE p.id = $1
 		  AND p.deleted_at IS NULL
 		  AND u.suspended_at IS NULL
+		FOR NO KEY UPDATE OF p
 	`, postID).Scan(&authorID, &currentCount, &isProtected)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -234,11 +237,14 @@ func (s *Service) Unlike(ctx context.Context, userID, postID int64) (liked bool,
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Acquire Tier 1 posts FOR NO KEY UPDATE BEFORE deleting Tier 2 likes
+	// so Unlike strictly follows global posts -> likes lock ordering.
 	var currentCount int
 	err = tx.QueryRow(ctx, `
 		SELECT like_count
 		FROM posts
 		WHERE id = $1 AND deleted_at IS NULL
+		FOR NO KEY UPDATE
 	`, postID).Scan(&currentCount)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -289,6 +295,8 @@ func (s *Service) Bookmark(ctx context.Context, userID, postID int64) (bookmarke
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Acquire Tier 1 posts FOR NO KEY UPDATE BEFORE mutating Tier 2 bookmarks
+	// so Bookmark strictly follows global posts -> bookmarks lock ordering.
 	var (
 		authorID     int64
 		currentCount int
@@ -301,6 +309,7 @@ func (s *Service) Bookmark(ctx context.Context, userID, postID int64) (bookmarke
 		WHERE p.id = $1
 		  AND p.deleted_at IS NULL
 		  AND u.suspended_at IS NULL
+		FOR NO KEY UPDATE OF p
 	`, postID).Scan(&authorID, &currentCount, &isProtected)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -381,11 +390,14 @@ func (s *Service) Unbookmark(ctx context.Context, userID, postID int64) (bookmar
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Acquire Tier 1 posts FOR NO KEY UPDATE BEFORE deleting Tier 2 bookmarks
+	// so Unbookmark strictly follows global posts -> bookmarks lock ordering.
 	var currentCount int
 	err = tx.QueryRow(ctx, `
 		SELECT bookmark_count
 		FROM posts
 		WHERE id = $1 AND deleted_at IS NULL
+		FOR NO KEY UPDATE
 	`, postID).Scan(&currentCount)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -427,9 +439,9 @@ func (s *Service) Unbookmark(ctx context.Context, userID, postID int64) (bookmar
 	return false, finalCount, nil
 }
 
-// ClearBookmarks atomically deletes all bookmarks for userID, decrements
-// bookmark_count on all affected posts in strict post_id ASC lock order,
-// and invalidates Redis caches.
+// ClearBookmarks atomically deletes all bookmarks for userID, locking affected posts
+// in strict post_id ASC FOR NO KEY UPDATE order BEFORE mutating bookmarks, then
+// decrements bookmark_count on deleted posts and invalidates Redis caches.
 func (s *Service) ClearBookmarks(ctx context.Context, userID int64) error {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
@@ -437,11 +449,115 @@ func (s *Service) ClearBookmarks(ctx context.Context, userID int64) error {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// 1. Snapshot user's bookmarked post IDs (unlocked), then acquire Tier 1
+	// posts (id ASC) FOR NO KEY UPDATE locks BEFORE deleting Tier 2 bookmarks.
+	// If a concurrent Bookmark adds a new post_id before we lock, roll back to
+	// the savepoint and re-lock the expanded set in strict posts.id ASC order.
+	const maxClearBookmarkLockAttempts = 8
+	candidateSet := make(map[int64]struct{})
+	var lockedPostIDs []int64
+
+	for attempt := 0; attempt < maxClearBookmarkLockAttempts; attempt++ {
+		if attempt == 0 {
+			rows, err := tx.Query(ctx, `
+				SELECT post_id
+				FROM bookmarks
+				WHERE user_id = $1
+				ORDER BY post_id ASC
+			`, userID)
+			if err != nil {
+				return fmt.Errorf("list bookmarks to clear: %w", err)
+			}
+			for rows.Next() {
+				var pid int64
+				if scanErr := rows.Scan(&pid); scanErr != nil {
+					rows.Close()
+					return fmt.Errorf("scan bookmark post id to clear: %w", scanErr)
+				}
+				candidateSet[pid] = struct{}{}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return fmt.Errorf("iterate bookmark post ids to clear: %w", err)
+			}
+			rows.Close()
+
+			if len(candidateSet) == 0 {
+				if err := tx.Commit(ctx); err != nil {
+					return fmt.Errorf("commit empty clear bookmarks tx: %w", err)
+				}
+				return nil
+			}
+		}
+
+		lockedPostIDs = lockedPostIDs[:0]
+		for pid := range candidateSet {
+			lockedPostIDs = append(lockedPostIDs, pid)
+		}
+		slices.Sort(lockedPostIDs)
+
+		if _, err := tx.Exec(ctx, `SAVEPOINT before_clear_bookmarks_post_locks`); err != nil {
+			return fmt.Errorf("create clear bookmarks savepoint: %w", err)
+		}
+
+		if _, err := tx.Exec(ctx, `
+			SELECT id
+			FROM posts
+			WHERE id = ANY($1::bigint[])
+			ORDER BY id ASC
+			FOR NO KEY UPDATE
+		`, lockedPostIDs); err != nil {
+			return fmt.Errorf("lock posts for clear bookmarks: %w", err)
+		}
+
+		recheckRows, err := tx.Query(ctx, `
+			SELECT post_id
+			FROM bookmarks
+			WHERE user_id = $1
+			  AND NOT (post_id = ANY($2::bigint[]))
+			ORDER BY post_id ASC
+		`, userID, lockedPostIDs)
+		if err != nil {
+			return fmt.Errorf("recheck bookmarks to clear: %w", err)
+		}
+		addedNew := false
+		for recheckRows.Next() {
+			var pid int64
+			if scanErr := recheckRows.Scan(&pid); scanErr != nil {
+				recheckRows.Close()
+				return fmt.Errorf("scan rechecked bookmark post id: %w", scanErr)
+			}
+			if _, exists := candidateSet[pid]; !exists {
+				candidateSet[pid] = struct{}{}
+				addedNew = true
+			}
+		}
+		if err := recheckRows.Err(); err != nil {
+			recheckRows.Close()
+			return fmt.Errorf("iterate rechecked bookmark post ids: %w", err)
+		}
+		recheckRows.Close()
+
+		if addedNew && attempt+1 < maxClearBookmarkLockAttempts {
+			if _, err := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT before_clear_bookmarks_post_locks`); err != nil {
+				return fmt.Errorf("rollback clear bookmarks savepoint: %w", err)
+			}
+			continue
+		}
+
+		if _, err := tx.Exec(ctx, `RELEASE SAVEPOINT before_clear_bookmarks_post_locks`); err != nil {
+			return fmt.Errorf("release clear bookmarks savepoint: %w", err)
+		}
+		break
+	}
+
+	// 2. Delete only bookmarks whose posts rows are already locked FOR NO KEY UPDATE.
 	rows, err := tx.Query(ctx, `
 		DELETE FROM bookmarks
 		WHERE user_id = $1
+		  AND post_id = ANY($2::bigint[])
 		RETURNING post_id
-	`, userID)
+	`, userID, lockedPostIDs)
 	if err != nil {
 		return fmt.Errorf("clear bookmarks: %w", err)
 	}
@@ -462,20 +578,11 @@ func (s *Service) ClearBookmarks(ctx context.Context, userID int64) error {
 	rows.Close()
 
 	if len(affectedIDs) > 0 {
-		// Sort post IDs strictly ASC so posts row locks follow global id ASC order.
 		slices.Sort(affectedIDs)
 		if _, err := tx.Exec(ctx, `
-			WITH locked AS (
-				SELECT id
-				FROM posts
-				WHERE id = ANY($1::bigint[])
-				ORDER BY id ASC
-				FOR NO KEY UPDATE
-			)
-			UPDATE posts p
-			SET bookmark_count = GREATEST(p.bookmark_count - 1, 0)
-			FROM locked l
-			WHERE p.id = l.id
+			UPDATE posts
+			SET bookmark_count = GREATEST(bookmark_count - 1, 0)
+			WHERE id = ANY($1::bigint[])
 		`, affectedIDs); err != nil {
 			return fmt.Errorf("decrement cleared bookmark counts: %w", err)
 		}

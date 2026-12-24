@@ -305,32 +305,6 @@ func (s *Service) CreatePost(ctx context.Context, authorID int64, req CreatePost
 		return nil, fmt.Errorf("marshal entities: %w", err)
 	}
 
-	// Resolve @mentions to user IDs before opening the DB transaction.
-	var mentionedUserIDs []int64
-	if len(entities.Mentions) > 0 && s.users != nil {
-		lowerHandles := make([]string, len(entities.Mentions))
-		for i, h := range entities.Mentions {
-			lowerHandles[i] = strings.ToLower(h)
-		}
-		resolved, err := s.users.BatchGetByHandles(ctx, lowerHandles)
-		if err != nil {
-			return nil, fmt.Errorf("resolve mentions: %w", err)
-		}
-		seenUIDs := make(map[int64]struct{}, len(resolved))
-		for _, h := range entities.Mentions {
-			u, ok := resolved[strings.ToLower(h)]
-			if !ok {
-				u = resolved[h]
-			}
-			if u != nil {
-				if _, dup := seenUIDs[u.ID]; !dup {
-					seenUIDs[u.ID] = struct{}{}
-					mentionedUserIDs = append(mentionedUserIDs, u.ID)
-				}
-			}
-		}
-	}
-
 	postID, err := s.sf.NextID()
 	if err != nil {
 		return nil, fmt.Errorf("generate post snowflake: %w", err)
@@ -485,6 +459,92 @@ func (s *Service) CreatePost(ctx context.Context, authorID int64, req CreatePost
 		}
 		if quoteOfID != nil && !livePosts[*quoteOfID] {
 			return nil, model.ErrNotFound("Quoted post not found")
+		}
+	}
+
+	// Resolve @mentions inside tx and lock ALL referenced users rows (authorID,
+	// inReplyToUserID, mentionedUserIDs) in strict global users.id ASC FOR KEY SHARE order
+	// BEFORE INSERT INTO posts / INSERT INTO post_mentions so FK locks never invert against
+	// DeleteUserAccount or Flock (users id ASC FOR UPDATE).
+	var candidateMentionIDs []int64
+	if len(entities.Mentions) > 0 {
+		lowerHandles := make([]string, len(entities.Mentions))
+		for i, h := range entities.Mentions {
+			lowerHandles[i] = strings.ToLower(h)
+		}
+		mRows, err := tx.Query(ctx, `
+			SELECT id
+			FROM users
+			WHERE handle_lower = ANY($1::text[])
+		`, lowerHandles)
+		if err != nil {
+			return nil, fmt.Errorf("resolve mentions: %w", err)
+		}
+		for mRows.Next() {
+			var uid int64
+			if scanErr := mRows.Scan(&uid); scanErr != nil {
+				mRows.Close()
+				return nil, fmt.Errorf("scan mentioned user id: %w", scanErr)
+			}
+			candidateMentionIDs = append(candidateMentionIDs, uid)
+		}
+		if err := mRows.Err(); err != nil {
+			mRows.Close()
+			return nil, fmt.Errorf("iterate mentioned user ids: %w", err)
+		}
+		mRows.Close()
+		slices.Sort(candidateMentionIDs)
+		candidateMentionIDs = slices.Compact(candidateMentionIDs)
+	}
+
+	userLockIDs := make([]int64, 0, 2+len(candidateMentionIDs))
+	userLockIDs = append(userLockIDs, authorID)
+	if inReplyToUserID != nil {
+		userLockIDs = append(userLockIDs, *inReplyToUserID)
+	}
+	userLockIDs = append(userLockIDs, candidateMentionIDs...)
+	slices.Sort(userLockIDs)
+	userLockIDs = slices.Compact(userLockIDs)
+
+	userLockRows, err := tx.Query(ctx, `
+		SELECT id
+		FROM users
+		WHERE id = ANY($1::bigint[])
+		ORDER BY id ASC
+		FOR KEY SHARE
+	`, userLockIDs)
+	if err != nil {
+		return nil, fmt.Errorf("lock referenced users: %w", err)
+	}
+	lockedUsers := make(map[int64]bool, len(userLockIDs))
+	for userLockRows.Next() {
+		var uid int64
+		if scanErr := userLockRows.Scan(&uid); scanErr != nil {
+			userLockRows.Close()
+			return nil, fmt.Errorf("scan locked user id: %w", scanErr)
+		}
+		lockedUsers[uid] = true
+	}
+	if err := userLockRows.Err(); err != nil {
+		userLockRows.Close()
+		return nil, fmt.Errorf("iterate locked user ids: %w", err)
+	}
+	userLockRows.Close()
+
+	if !lockedUsers[authorID] {
+		return nil, model.ErrNotFound("Author not found")
+	}
+	if inReplyToUserID != nil && !lockedUsers[*inReplyToUserID] {
+		return nil, model.ErrNotFound("Parent post not found")
+	}
+
+	var mentionedUserIDs []int64
+	if len(candidateMentionIDs) > 0 {
+		mentionedUserIDs = make([]int64, 0, len(candidateMentionIDs))
+		for _, uid := range candidateMentionIDs {
+			if lockedUsers[uid] {
+				mentionedUserIDs = append(mentionedUserIDs, uid)
+			}
 		}
 	}
 

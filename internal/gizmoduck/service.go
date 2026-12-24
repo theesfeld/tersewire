@@ -863,12 +863,21 @@ func (s *Service) PinPost(ctx context.Context, userID, postID int64) error {
 		return model.ErrNotFound("Post not found")
 	}
 
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin pin post tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Acquire Tier 1 posts FOR KEY SHARE BEFORE Tier 5 users UPDATE so the FK
+	// check on users.pinned_post_id never inverts posts -> users lock order.
 	var authorID int64
 	var repostOfID *int64
-	err := s.db.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		SELECT author_id, repost_of_id
 		FROM posts
 		WHERE id = $1 AND deleted_at IS NULL
+		FOR KEY SHARE
 	`, postID).Scan(&authorID, &repostOfID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -883,12 +892,16 @@ func (s *Service) PinPost(ctx context.Context, userID, postID int64) error {
 		return model.ErrValidation("Cannot pin a repost")
 	}
 
-	tag, err := s.db.Exec(ctx, `UPDATE users SET pinned_post_id = $1 WHERE id = $2`, postID, userID)
+	tag, err := tx.Exec(ctx, `UPDATE users SET pinned_post_id = $1 WHERE id = $2`, postID, userID)
 	if err != nil {
 		return fmt.Errorf("pin post: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
 		return model.ErrNotFound("User not found")
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit pin post tx: %w", err)
 	}
 
 	s.InvalidateUserCache(ctx, userID)

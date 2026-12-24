@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -86,6 +87,7 @@ func (s *Service) VotePoll(ctx context.Context, userID, postID int64, optionPosi
 		FROM polls pl
 		JOIN posts p ON p.id = pl.post_id
 		WHERE pl.post_id = $1 AND p.deleted_at IS NULL
+		FOR KEY SHARE OF p, pl
 	`, postID).Scan(&authorID, &expiresAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -103,18 +105,21 @@ func (s *Service) VotePoll(ctx context.Context, userID, postID int64, optionPosi
 		return nil, model.ErrPollClosed("This poll has closed")
 	}
 
-	var optExists bool
+	// Lock the target poll_options row (Tier 3) BEFORE INSERT INTO poll_votes (which
+	// acquires FK FOR KEY SHARE on users(user_id), Tier 5) so VotePoll strictly obeys
+	// global posts -> poll_options -> users lock ordering against DeleteUserAccount.
+	var pollOptionID int64
 	err = tx.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM poll_options
-			WHERE poll_id = $1 AND position = $2
-		)
-	`, postID, int16(optionPosition)).Scan(&optExists)
+		SELECT id
+		FROM poll_options
+		WHERE poll_id = $1 AND position = $2
+		FOR NO KEY UPDATE
+	`, postID, int16(optionPosition)).Scan(&pollOptionID)
 	if err != nil {
-		return nil, fmt.Errorf("check poll option exists: %w", err)
-	}
-	if !optExists {
-		return nil, model.ErrValidation("Poll option does not exist")
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, model.ErrValidation("Poll option does not exist")
+		}
+		return nil, fmt.Errorf("lock poll option: %w", err)
 	}
 
 	var recordedPos int16
@@ -134,8 +139,8 @@ func (s *Service) VotePoll(ctx context.Context, userID, postID int64, optionPosi
 	if _, err := tx.Exec(ctx, `
 		UPDATE poll_options
 		SET vote_count = vote_count + 1
-		WHERE poll_id = $1 AND position = $2
-	`, postID, recordedPos); err != nil {
+		WHERE id = $1
+	`, pollOptionID); err != nil {
 		return nil, fmt.Errorf("increment poll option vote_count: %w", err)
 	}
 
@@ -283,32 +288,6 @@ func (s *Service) EditPost(ctx context.Context, userID, postID int64, newBody st
 		return nil, fmt.Errorf("marshal edited entities: %w", err)
 	}
 
-	// Resolve @mentions to user IDs before opening the DB transaction.
-	var mentionedUserIDs []int64
-	if len(entities.Mentions) > 0 && s.users != nil {
-		lowerHandles := make([]string, len(entities.Mentions))
-		for i, h := range entities.Mentions {
-			lowerHandles[i] = strings.ToLower(h)
-		}
-		resolved, err := s.users.BatchGetByHandles(ctx, lowerHandles)
-		if err != nil {
-			return nil, fmt.Errorf("resolve edited mentions: %w", err)
-		}
-		seenUIDs := make(map[int64]struct{}, len(resolved))
-		for _, h := range entities.Mentions {
-			u, ok := resolved[strings.ToLower(h)]
-			if !ok {
-				u = resolved[h]
-			}
-			if u != nil {
-				if _, dup := seenUIDs[u.ID]; !dup {
-					seenUIDs[u.ID] = struct{}{}
-					mentionedUserIDs = append(mentionedUserIDs, u.ID)
-				}
-			}
-		}
-	}
-
 	editID, err := s.sf.NextID()
 	if err != nil {
 		return nil, fmt.Errorf("generate post_edit snowflake: %w", err)
@@ -400,13 +379,74 @@ func (s *Service) EditPost(ctx context.Context, userID, postID int64, newBody st
 	if _, err := tx.Exec(ctx, `DELETE FROM post_mentions WHERE post_id = $1`, postID); err != nil {
 		return nil, fmt.Errorf("clear post_mentions on edit: %w", err)
 	}
-	if len(mentionedUserIDs) > 0 {
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO post_mentions (mentioned_user_id, post_id)
-			SELECT uid, $2 FROM unnest($1::bigint[]) AS uid
-			ON CONFLICT (mentioned_user_id, post_id) DO NOTHING
-		`, mentionedUserIDs, postID); err != nil {
-			return nil, fmt.Errorf("reinsert post_mentions on edit: %w", err)
+	if len(entities.Mentions) > 0 {
+		lowerHandles := make([]string, len(entities.Mentions))
+		for i, h := range entities.Mentions {
+			lowerHandles[i] = strings.ToLower(h)
+		}
+		mRows, err := tx.Query(ctx, `
+			SELECT id
+			FROM users
+			WHERE handle_lower = ANY($1::text[])
+		`, lowerHandles)
+		if err != nil {
+			return nil, fmt.Errorf("resolve edited mentions: %w", err)
+		}
+		var candidateMentionIDs []int64
+		for mRows.Next() {
+			var uid int64
+			if scanErr := mRows.Scan(&uid); scanErr != nil {
+				mRows.Close()
+				return nil, fmt.Errorf("scan edited mention user id: %w", scanErr)
+			}
+			candidateMentionIDs = append(candidateMentionIDs, uid)
+		}
+		if err := mRows.Err(); err != nil {
+			mRows.Close()
+			return nil, fmt.Errorf("iterate edited mention user ids: %w", err)
+		}
+		mRows.Close()
+
+		if len(candidateMentionIDs) > 0 {
+			slices.Sort(candidateMentionIDs)
+			candidateMentionIDs = slices.Compact(candidateMentionIDs)
+
+			// Lock mentioned users in strict global users.id ASC FOR KEY SHARE order
+			// AFTER posts(postID) FOR UPDATE and BEFORE INSERT INTO post_mentions.
+			lockRows, err := tx.Query(ctx, `
+				SELECT id
+				FROM users
+				WHERE id = ANY($1::bigint[])
+				ORDER BY id ASC
+				FOR KEY SHARE
+			`, candidateMentionIDs)
+			if err != nil {
+				return nil, fmt.Errorf("lock edited mention users: %w", err)
+			}
+			mentionedUserIDs := make([]int64, 0, len(candidateMentionIDs))
+			for lockRows.Next() {
+				var uid int64
+				if scanErr := lockRows.Scan(&uid); scanErr != nil {
+					lockRows.Close()
+					return nil, fmt.Errorf("scan locked edited mention user id: %w", scanErr)
+				}
+				mentionedUserIDs = append(mentionedUserIDs, uid)
+			}
+			if err := lockRows.Err(); err != nil {
+				lockRows.Close()
+				return nil, fmt.Errorf("iterate locked edited mention user ids: %w", err)
+			}
+			lockRows.Close()
+
+			if len(mentionedUserIDs) > 0 {
+				if _, err := tx.Exec(ctx, `
+					INSERT INTO post_mentions (mentioned_user_id, post_id)
+					SELECT uid, $2 FROM unnest($1::bigint[]) AS uid
+					ON CONFLICT (mentioned_user_id, post_id) DO NOTHING
+				`, mentionedUserIDs, postID); err != nil {
+					return nil, fmt.Errorf("reinsert post_mentions on edit: %w", err)
+				}
+			}
 		}
 	}
 

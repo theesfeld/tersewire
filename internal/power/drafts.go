@@ -29,6 +29,7 @@ const (
 	draftClaimTimeout        = 10 * time.Second
 	draftPublishTimeout      = 30 * time.Second
 	draftFinalizeTimeout     = 10 * time.Second
+	draftClaimLeaseDuration  = 5 * time.Minute
 )
 
 // DraftInput holds the payload for creating or updating a post draft or scheduled post.
@@ -181,6 +182,33 @@ func (s *Service) CreateDraft(ctx context.Context, authorID int64, in DraftInput
 	return d, nil
 }
 
+func (s *Service) inspectDraftMutationError(ctx context.Context, authorID, draftID int64) error {
+	var (
+		publishedPostID *int64
+		claimedAt       *time.Time
+		dbNow           time.Time
+	)
+	err := s.db.QueryRow(ctx, `
+		SELECT published_post_id, claimed_at, NOW()
+		FROM post_drafts
+		WHERE id = $1 AND author_id = $2
+	`, draftID, authorID).Scan(&publishedPostID, &claimedAt, &dbNow)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return model.ErrNotFound("Draft not found")
+		}
+		return fmt.Errorf("inspect draft state: %w", err)
+	}
+	if publishedPostID != nil {
+		return model.ErrConflict("Scheduled post has already been published")
+	}
+	if claimedAt != nil && !claimedAt.Before(dbNow.Add(-draftClaimLeaseDuration)) {
+		return model.ErrConflict("Scheduled post is currently being published")
+	}
+	// Draft exists and is still unpublished, meaning the mutation lost a tight race against an active lease.
+	return model.ErrConflict("Scheduled post is currently being published")
+}
+
 // UpdateDraft updates an unpublished draft owned by authorID.
 // Editing a previously failed scheduled draft resets its failure state so it can be retried.
 func (s *Service) UpdateDraft(ctx context.Context, authorID, draftID int64, in DraftInput) (*model.PostDraft, error) {
@@ -206,15 +234,16 @@ func (s *Service) UpdateDraft(ctx context.Context, authorID, draftID int64, in D
 		WHERE id = $8
 		  AND author_id = $9
 		  AND published_post_id IS NULL
+		  AND (claimed_at IS NULL OR claimed_at < NOW() - make_interval(secs => $10))
 		RETURNING id, author_id, body, media_ids, in_reply_to_post_id, quote_of_id,
 		          poll_options, poll_duration_min, scheduled_at, published_post_id,
 		          updated_at, created_at
-	`, in.Body, mediaJSON, in.InReplyToPostID, in.QuoteOfID, pollJSON, in.PollDurationMin, scheduledAt, draftID, authorID)
+	`, in.Body, mediaJSON, in.InReplyToPostID, in.QuoteOfID, pollJSON, in.PollDurationMin, scheduledAt, draftID, authorID, draftClaimLeaseDuration.Seconds())
 
 	d, err := scanDraft(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, model.ErrNotFound("Draft not found or already published")
+			return nil, s.inspectDraftMutationError(ctx, authorID, draftID)
 		}
 		return nil, fmt.Errorf("update draft: %w", err)
 	}
@@ -228,12 +257,13 @@ func (s *Service) DeleteDraft(ctx context.Context, authorID, draftID int64) erro
 		WHERE id = $1
 		  AND author_id = $2
 		  AND published_post_id IS NULL
-	`, draftID, authorID)
+		  AND (claimed_at IS NULL OR claimed_at < NOW() - make_interval(secs => $3))
+	`, draftID, authorID, draftClaimLeaseDuration.Seconds())
 	if err != nil {
 		return fmt.Errorf("delete draft: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
-		return model.ErrNotFound("Draft not found")
+		return s.inspectDraftMutationError(ctx, authorID, draftID)
 	}
 	return nil
 }
@@ -363,11 +393,11 @@ func (s *Service) claimNextDueDraft(ctx context.Context, skippedIDs []int64) (dr
 			  AND failed_at IS NULL
 			  AND scheduled_at IS NOT NULL
 			  AND scheduled_at <= NOW()
-			  AND (claimed_at IS NULL OR claimed_at < NOW() - INTERVAL '5 minutes')
+			  AND (claimed_at IS NULL OR claimed_at < NOW() - make_interval(secs => $1))
 			ORDER BY scheduled_at ASC, id ASC
 			LIMIT 1
 			FOR UPDATE SKIP LOCKED
-		`)
+		`, draftClaimLeaseDuration.Seconds())
 	} else {
 		row = tx.QueryRow(claimCtx, `
 			SELECT id, author_id, body, media_ids, in_reply_to_post_id, quote_of_id,
@@ -378,12 +408,12 @@ func (s *Service) claimNextDueDraft(ctx context.Context, skippedIDs []int64) (dr
 			  AND failed_at IS NULL
 			  AND scheduled_at IS NOT NULL
 			  AND scheduled_at <= NOW()
-			  AND (claimed_at IS NULL OR claimed_at < NOW() - INTERVAL '5 minutes')
+			  AND (claimed_at IS NULL OR claimed_at < NOW() - make_interval(secs => $2))
 			  AND NOT (id = ANY($1::bigint[]))
 			ORDER BY scheduled_at ASC, id ASC
 			LIMIT 1
 			FOR UPDATE SKIP LOCKED
-		`, skippedIDs)
+		`, skippedIDs, draftClaimLeaseDuration.Seconds())
 	}
 
 	draft, err = scanDraft(row)
@@ -499,15 +529,20 @@ func (s *Service) claimAndPublishOne(ctx context.Context, skippedIDs []int64, pu
 		return draft.ID, true, fmt.Errorf("publish scheduled draft %d: %w", draft.ID, pubErr)
 	}
 
-	if _, err := s.db.Exec(finalizeCtx, `
+	tag, err := s.db.Exec(finalizeCtx, `
 		UPDATE post_drafts
-		SET published_post_id = $2,
+		SET published_post_id = $1,
 		    claimed_at        = NULL,
 		    updated_at        = NOW()
-		WHERE id = $1
+		WHERE id = $2
 		  AND published_post_id IS NULL
-	`, draft.ID, postID); err != nil {
+		  AND claimed_at = $3
+	`, postID, draft.ID, leaseToken)
+	if err != nil {
 		return draft.ID, true, fmt.Errorf("mark scheduled draft %d published: %w", draft.ID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return draft.ID, true, fmt.Errorf("scheduled draft %d publish lease lost before finalization", draft.ID)
 	}
 
 	return draft.ID, true, nil

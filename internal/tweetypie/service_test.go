@@ -1168,3 +1168,127 @@ func TestCreatePostReplyAndQuoteLockOrderingAndDeletedTargets(t *testing.T) {
 		}
 	}
 }
+
+func TestCreatePostUsersAscendingLockOrderNoDeadlock(t *testing.T) {
+	env := setupTweetypieEnv(t)
+
+	lowUser := env.createUser(t, "u_low")
+	midUser := env.createUser(t, "u_mid")
+	highUser := env.createUser(t, "u_high")
+	if !(lowUser.ID < midUser.ID && midUser.ID < highUser.ID) {
+		t.Fatalf("expected strict user ID ordering low < mid < high, got %d, %d, %d", lowUser.ID, midUser.ID, highUser.ID)
+	}
+
+	lowPost, err := env.svc.CreatePost(env.ctx, lowUser.ID, tweetypie.CreatePostInput{
+		Body: "Root post by lowest-ID user",
+	})
+	if err != nil {
+		t.Fatalf("CreatePost lowPost: %v", err)
+	}
+
+	// 1. Deterministic lock-order proof against DeleteUserAccount/Flock (users.id ASC FOR UPDATE):
+	//    Tx A locks users(lowUser) FOR UPDATE FIRST, lets CreatePost(author=highUser, reply=lowPost,
+	//    mentions=[highUser, midUser, lowUser]) start, and THEN locks users(midUser) and users(highUser) FOR UPDATE.
+	//    If CreatePost acquired FK FOR KEY SHARE on users(highUser) before users(lowUser),
+	//    PostgreSQL would abort with 40P01 deadlock!
+	txA, err := env.db.Begin(env.ctx)
+	if err != nil {
+		t.Fatalf("begin txA: %v", err)
+	}
+	defer func() { _ = txA.Rollback(env.ctx) }()
+
+	var lockedID int64
+	if err := txA.QueryRow(env.ctx, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, lowUser.ID).Scan(&lockedID); err != nil {
+		t.Fatalf("txA lock lowUser: %v", err)
+	}
+
+	type createRes struct {
+		post *model.Post
+		err  error
+	}
+	createCh := make(chan createRes, 1)
+	go func() {
+		p, cErr := env.svc.CreatePost(env.ctx, highUser.ID, tweetypie.CreatePostInput{
+			Body:            fmt.Sprintf("Replying with reverse mentions @%s @%s @%s", highUser.Handle, midUser.Handle, lowUser.Handle),
+			InReplyToPostID: &lowPost.ID,
+		})
+		createCh <- createRes{post: p, err: cErr}
+	}()
+
+	// Give CreatePost time to lock lowPost (Tier 1) and block on users(lowUser) FOR KEY SHARE (Tier 5).
+	time.Sleep(60 * time.Millisecond)
+
+	// Now txA locks midUser and highUser in ascending users.id order and commits.
+	if err := txA.QueryRow(env.ctx, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, midUser.ID).Scan(&lockedID); err != nil {
+		t.Fatalf("txA lock midUser (deadlock indicates CreatePost inverted users.id ASC lock order!): %v", err)
+	}
+	if err := txA.QueryRow(env.ctx, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, highUser.ID).Scan(&lockedID); err != nil {
+		t.Fatalf("txA lock highUser (deadlock indicates CreatePost inverted users.id ASC lock order!): %v", err)
+	}
+	if err := txA.Commit(env.ctx); err != nil {
+		t.Fatalf("commit txA: %v", err)
+	}
+
+	res := <-createCh
+	if res.err != nil {
+		t.Fatalf("CreatePost failed under users.id ASC contention: %v", res.err)
+	}
+	var mentionCnt int
+	if err := env.db.QueryRow(env.ctx, `SELECT COUNT(*) FROM post_mentions WHERE post_id = $1`, res.post.ID).Scan(&mentionCnt); err != nil {
+		t.Fatalf("count post_mentions: %v", err)
+	}
+	if mentionCnt != 3 {
+		t.Fatalf("expected 3 post_mentions rows, got %d", mentionCnt)
+	}
+
+	// 2. Concurrent storm: highUser replying to lowPost and mentioning lowUser/midUser
+	//    concurrently with users(id ASC) FOR UPDATE transactions must never deadlock (40P01).
+	const workers = 8
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*2)
+	allUIDs := []int64{lowUser.ID, midUser.ID, highUser.ID}
+
+	for i := 0; i < workers; i++ {
+		wg.Add(2)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			if _, cErr := env.svc.CreatePost(env.ctx, highUser.ID, tweetypie.CreatePostInput{
+				Body:            fmt.Sprintf("Storm #%d @%s @%s", idx, midUser.Handle, lowUser.Handle),
+				InReplyToPostID: &lowPost.ID,
+			}); cErr != nil {
+				errCh <- fmt.Errorf("CreatePost storm %d: %w", idx, cErr)
+			}
+		}(i)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			tx, bErr := env.db.Begin(env.ctx)
+			if bErr != nil {
+				errCh <- fmt.Errorf("begin locker %d: %w", idx, bErr)
+				return
+			}
+			defer func() { _ = tx.Rollback(env.ctx) }()
+			rows, qErr := tx.Query(env.ctx, `SELECT id FROM users WHERE id = ANY($1::bigint[]) ORDER BY id ASC FOR UPDATE`, allUIDs)
+			if qErr != nil {
+				errCh <- fmt.Errorf("lock users ASC %d: %w", idx, qErr)
+				return
+			}
+			for rows.Next() {
+				var id int64
+				_ = rows.Scan(&id)
+			}
+			rows.Close()
+			if cErr := tx.Commit(env.ctx); cErr != nil {
+				errCh <- fmt.Errorf("commit locker %d: %w", idx, cErr)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent CreatePost vs users(id ASC) FOR UPDATE failed: %v", err)
+	}
+}

@@ -688,4 +688,138 @@ func TestCreateSessionHonorsLiveSessionTTLHours(t *testing.T) {
 	}
 }
 
+func TestPinPostLockOrderNoDeadlockAndValidation(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+	suf := uniqueSuffix()
+
+	alice, _, err := env.svc.Register(ctx, "pin_a_"+suf, "pin_a_"+suf+"@tersewire.local", "password1234", "Pin Alice")
+	if err != nil {
+		t.Fatalf("Register alice: %v", err)
+	}
+	bob, _, err := env.svc.Register(ctx, "pin_b_"+suf, "pin_b_"+suf+"@tersewire.local", "password1234", "Pin Bob")
+	if err != nil {
+		t.Fatalf("Register bob: %v", err)
+	}
+	cleanupUsers(t, env.pool, env.rdb, []int64{alice.ID, bob.ID}, []string{alice.Handle, bob.Handle})
+
+	alicePostID := env.sf.MustNextID()
+	bobPostID := env.sf.MustNextID()
+	deletedPostID := env.sf.MustNextID()
+	repostID := env.sf.MustNextID()
+	emptyEntities := []byte(`{"mentions":[],"hashtags":[],"urls":[]}`)
+
+	if _, err := env.pool.Exec(ctx, `
+		INSERT INTO posts (id, author_id, body, entities, conversation_id)
+		VALUES ($1, $2, 'Alice pin target', $3, $1),
+		       ($4, $5, 'Bob foreign post', $3, $4)
+	`, alicePostID, alice.ID, emptyEntities, bobPostID, bob.ID); err != nil {
+		t.Fatalf("insert test posts: %v", err)
+	}
+	if _, err := env.pool.Exec(ctx, `
+		INSERT INTO posts (id, author_id, body, entities, conversation_id, deleted_at)
+		VALUES ($1, $2, 'Already deleted', $3, $1, NOW())
+	`, deletedPostID, alice.ID, emptyEntities); err != nil {
+		t.Fatalf("insert deleted post: %v", err)
+	}
+	if _, err := env.pool.Exec(ctx, `
+		INSERT INTO posts (id, author_id, body, entities, conversation_id, repost_of_id)
+		VALUES ($1, $2, '', $3, $1, $4)
+	`, repostID, alice.ID, emptyEntities, bobPostID); err != nil {
+		t.Fatalf("insert repost: %v", err)
+	}
+
+	// Reject deleted, foreign, repost, and non-existent posts.
+	if err := env.svc.PinPost(ctx, alice.ID, deletedPostID); !isAppErr(err, model.ErrCodeNotFound) {
+		t.Fatalf("expected NOT_FOUND pinning deleted post, got %v", err)
+	}
+	if err := env.svc.PinPost(ctx, alice.ID, bobPostID); !isAppErr(err, model.ErrCodeForbidden) {
+		t.Fatalf("expected FORBIDDEN pinning foreign post, got %v", err)
+	}
+	if err := env.svc.PinPost(ctx, alice.ID, repostID); !isAppErr(err, model.ErrCodeValidationError) {
+		t.Fatalf("expected VALIDATION_ERROR pinning repost, got %v", err)
+	}
+	if err := env.svc.PinPost(ctx, alice.ID, env.sf.MustNextID()); !isAppErr(err, model.ErrCodeNotFound) {
+		t.Fatalf("expected NOT_FOUND pinning missing post, got %v", err)
+	}
+
+	// 1. Concurrent tx locking posts(alicePostID) FOR UPDATE -> users(alice.ID) FOR UPDATE
+	// must NEVER deadlock with PinPost(alice.ID, alicePostID).
+	txA, err := env.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin txA: %v", err)
+	}
+	defer func() { _ = txA.Rollback(ctx) }()
+
+	var lockedID int64
+	if err := txA.QueryRow(ctx, `SELECT id FROM posts WHERE id = $1 FOR UPDATE`, alicePostID).Scan(&lockedID); err != nil {
+		t.Fatalf("txA lock post: %v", err)
+	}
+
+	pinDone := make(chan error, 1)
+	go func() {
+		pinDone <- env.svc.PinPost(ctx, alice.ID, alicePostID)
+	}()
+
+	// Allow PinPost to reach its posts FOR KEY SHARE lock (must block BEFORE locking users).
+	time.Sleep(80 * time.Millisecond)
+
+	if err := txA.QueryRow(ctx, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, alice.ID).Scan(&lockedID); err != nil {
+		t.Fatalf("txA lock user (deadlock if PinPost locked users before posts): %v", err)
+	}
+	if err := txA.Commit(ctx); err != nil {
+		t.Fatalf("txA commit: %v", err)
+	}
+
+	if err := <-pinDone; err != nil {
+		t.Fatalf("PinPost after txA commit: %v", err)
+	}
+	gotUser, err := env.svc.GetByID(ctx, alice.ID)
+	if err != nil || gotUser.PinnedPostID == nil || *gotUser.PinnedPostID != alicePostID {
+		t.Fatalf("expected PinnedPostID=%d, got user=%+v err=%v", alicePostID, gotUser, err)
+	}
+
+	// 2. Concurrent soft-delete holding posts FOR UPDATE -> users FOR UPDATE must cause
+	// waiting PinPost to re-evaluate deleted_at IS NULL and cleanly return 404 NOT_FOUND.
+	txB, err := env.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin txB: %v", err)
+	}
+	defer func() { _ = txB.Rollback(ctx) }()
+
+	if err := txB.QueryRow(ctx, `SELECT id FROM posts WHERE id = $1 FOR UPDATE`, alicePostID).Scan(&lockedID); err != nil {
+		t.Fatalf("txB lock post: %v", err)
+	}
+	if _, err := txB.Exec(ctx, `UPDATE posts SET deleted_at = NOW() WHERE id = $1`, alicePostID); err != nil {
+		t.Fatalf("txB soft-delete post: %v", err)
+	}
+
+	pinDeletedDone := make(chan error, 1)
+	go func() {
+		pinDeletedDone <- env.svc.PinPost(ctx, alice.ID, alicePostID)
+	}()
+
+	time.Sleep(80 * time.Millisecond)
+
+	if err := txB.QueryRow(ctx, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, alice.ID).Scan(&lockedID); err != nil {
+		t.Fatalf("txB lock user: %v", err)
+	}
+	if _, err := txB.Exec(ctx, `UPDATE users SET pinned_post_id = NULL WHERE id = $1`, alice.ID); err != nil {
+		t.Fatalf("txB clear pinned_post_id: %v", err)
+	}
+	if err := txB.Commit(ctx); err != nil {
+		t.Fatalf("txB commit: %v", err)
+	}
+	env.svc.InvalidateUserCache(ctx, alice.ID)
+
+	if err := <-pinDeletedDone; !isAppErr(err, model.ErrCodeNotFound) {
+		t.Fatalf("expected NOT_FOUND when post was concurrently soft-deleted, got %v", err)
+	}
+	gotAfterDelete, err := env.svc.GetByID(ctx, alice.ID)
+	if err != nil || gotAfterDelete.PinnedPostID != nil {
+		t.Fatalf("expected nil PinnedPostID after concurrent soft-delete, got %+v err=%v", gotAfterDelete, err)
+	}
+}
+
+
 

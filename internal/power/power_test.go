@@ -1736,19 +1736,249 @@ func TestPublishDueScheduledSingleConnPoolNoDeadlock(t *testing.T) {
 		t.Fatalf("actively leased draft %d must NOT be double-claimed", dActiveLease.ID)
 	}
 
-	// Verify UpdateDraft clears claimed_at so editing a leased/rescheduled draft makes it claimable again.
+	// Active lease must guard against UpdateDraft (409 Conflict); once expired, UpdateDraft succeeds and clears claimed_at.
 	if _, err := svc1.UpdateDraft(env.ctx, alice, dActiveLease.ID, power.DraftInput{
-		Body:        "Edited active lease draft",
+		Body:        "Should fail while actively leased",
+		ScheduledAt: &future,
+	}); !isAppErr(err, http.StatusConflict, model.ErrCodeConflict) {
+		t.Fatalf("expected 409 conflict updating actively leased draft, got %v", err)
+	}
+	if _, err := pool1.Exec(env.ctx, `
+		UPDATE post_drafts SET claimed_at = NOW() - INTERVAL '6 minutes' WHERE id = $1
+	`, dActiveLease.ID); err != nil {
+		t.Fatalf("expire dActiveLease: %v", err)
+	}
+	if _, err := svc1.UpdateDraft(env.ctx, alice, dActiveLease.ID, power.DraftInput{
+		Body:        "Edited after lease expiry",
 		ScheduledAt: &future,
 	}); err != nil {
-		t.Fatalf("UpdateDraft clearing lease: %v", err)
+		t.Fatalf("UpdateDraft after lease expiry: %v", err)
 	}
 	var claimedAt *time.Time
 	if err := pool1.QueryRow(env.ctx, `SELECT claimed_at FROM post_drafts WHERE id = $1`, dActiveLease.ID).Scan(&claimedAt); err != nil {
 		t.Fatalf("query claimed_at after UpdateDraft: %v", err)
 	}
 	if claimedAt != nil {
-		t.Fatalf("expected UpdateDraft to clear claimed_at, got %v", claimedAt)
+		t.Fatalf("expected UpdateDraft to clear expired claimed_at, got %v", claimedAt)
+	}
+}
+
+func TestDraftActiveLeaseGuardsAndStaleWorkerFinalization(t *testing.T) {
+	env := setupPowerEnv(t)
+	alice := env.createUser(t, "alice_lease_guard")
+	future := time.Now().UTC().Add(1 * time.Hour)
+
+	// 1. Fresh claimed_at rejects both UpdateDraft and DeleteDraft with 409 Conflict.
+	d1, err := env.svc.CreateDraft(env.ctx, alice, power.DraftInput{
+		Body:        "Original leased body",
+		ScheduledAt: &future,
+	})
+	if err != nil {
+		t.Fatalf("CreateDraft d1: %v", err)
+	}
+	if _, err := env.pool.Exec(env.ctx, `UPDATE post_drafts SET claimed_at = NOW() WHERE id = $1`, d1.ID); err != nil {
+		t.Fatalf("stamp fresh lease on d1: %v", err)
+	}
+
+	_, updErr := env.svc.UpdateDraft(env.ctx, alice, d1.ID, power.DraftInput{
+		Body:        "Attempted overwrite while leased",
+		ScheduledAt: &future,
+	})
+	if !isAppErr(updErr, http.StatusConflict, model.ErrCodeConflict) || !strings.Contains(updErr.Error(), "currently being published") {
+		t.Fatalf("expected 409 Conflict (currently being published) on UpdateDraft, got %v", updErr)
+	}
+	delErr := env.svc.DeleteDraft(env.ctx, alice, d1.ID)
+	if !isAppErr(delErr, http.StatusConflict, model.ErrCodeConflict) || !strings.Contains(delErr.Error(), "currently being published") {
+		t.Fatalf("expected 409 Conflict (currently being published) on DeleteDraft, got %v", delErr)
+	}
+
+	// Verify d1 remained untouched in DB.
+	var bodyAfter string
+	var claimedAfter *time.Time
+	if err := env.pool.QueryRow(env.ctx, `SELECT body, claimed_at FROM post_drafts WHERE id = $1`, d1.ID).Scan(&bodyAfter, &claimedAfter); err != nil {
+		t.Fatalf("query d1 after blocked mutations: %v", err)
+	}
+	if bodyAfter != "Original leased body" || claimedAfter == nil {
+		t.Fatalf("expected d1 unchanged while actively leased, got body=%q claimed_at=%v", bodyAfter, claimedAfter)
+	}
+
+	// 2. Once lease expires (>5m), UpdateDraft succeeds and clears claimed_at; DeleteDraft also succeeds.
+	if _, err := env.pool.Exec(env.ctx, `UPDATE post_drafts SET claimed_at = NOW() - INTERVAL '6 minutes' WHERE id = $1`, d1.ID); err != nil {
+		t.Fatalf("expire d1 lease: %v", err)
+	}
+	updated, err := env.svc.UpdateDraft(env.ctx, alice, d1.ID, power.DraftInput{
+		Body:        "Updated after expiry",
+		ScheduledAt: &future,
+	})
+	if err != nil || updated.Body != "Updated after expiry" {
+		t.Fatalf("expected UpdateDraft after lease expiry to succeed, got %+v err=%v", updated, err)
+	}
+	if err := env.pool.QueryRow(env.ctx, `SELECT claimed_at FROM post_drafts WHERE id = $1`, d1.ID).Scan(&claimedAfter); err != nil {
+		t.Fatalf("query d1 claimed_at after update: %v", err)
+	}
+	if claimedAfter != nil {
+		t.Fatalf("expected claimed_at cleared after UpdateDraft, got %v", claimedAfter)
+	}
+
+	// Stamp expired lease again and verify DeleteDraft succeeds.
+	if _, err := env.pool.Exec(env.ctx, `UPDATE post_drafts SET claimed_at = NOW() - INTERVAL '6 minutes' WHERE id = $1`, d1.ID); err != nil {
+		t.Fatalf("set expired lease for delete: %v", err)
+	}
+	if err := env.svc.DeleteDraft(env.ctx, alice, d1.ID); err != nil {
+		t.Fatalf("expected DeleteDraft after lease expiry to succeed, got %v", err)
+	}
+
+	// 3. Already-published draft returns 409 Conflict ("already been published") on UpdateDraft and DeleteDraft.
+	dPub, err := env.svc.CreateDraft(env.ctx, alice, power.DraftInput{Body: "Already published", ScheduledAt: &future})
+	if err != nil {
+		t.Fatalf("CreateDraft dPub: %v", err)
+	}
+	if _, err := env.pool.Exec(env.ctx, `UPDATE post_drafts SET published_post_id = $2 WHERE id = $1`, dPub.ID, env.sf.MustNextID()); err != nil {
+		t.Fatalf("mark dPub published: %v", err)
+	}
+	if _, err := env.svc.UpdateDraft(env.ctx, alice, dPub.ID, power.DraftInput{Body: "Edit published"}); !isAppErr(err, http.StatusConflict, model.ErrCodeConflict) || !strings.Contains(err.Error(), "already been published") {
+		t.Fatalf("expected 409 Conflict (already been published) on UpdateDraft, got %v", err)
+	}
+	if err := env.svc.DeleteDraft(env.ctx, alice, dPub.ID); !isAppErr(err, http.StatusConflict, model.ErrCodeConflict) || !strings.Contains(err.Error(), "already been published") {
+		t.Fatalf("expected 409 Conflict (already been published) on DeleteDraft, got %v", err)
+	}
+
+	// 4. Expired worker cannot overwrite a fresh worker's lease or published_post_id!
+	dWorkerRace, err := env.svc.CreateDraft(env.ctx, alice, power.DraftInput{Body: "Worker lease race", ScheduledAt: &future})
+	if err != nil {
+		t.Fatalf("CreateDraft dWorkerRace: %v", err)
+	}
+	if _, err := env.pool.Exec(env.ctx, `UPDATE post_drafts SET scheduled_at = NOW() - INTERVAL '2 minutes' WHERE id = $1`, dWorkerRace.ID); err != nil {
+		t.Fatalf("backdate dWorkerRace: %v", err)
+	}
+
+	workerAClaimed := make(chan struct{})
+	releaseWorkerA := make(chan struct{})
+	workerBClaimed := make(chan struct{})
+	releaseWorkerB := make(chan struct{})
+
+	stalePostID := env.sf.MustNextID()
+	freshPostID := env.sf.MustNextID()
+
+	type pubRes struct {
+		n   int
+		err error
+	}
+	resA := make(chan pubRes, 1)
+	go func() {
+		n, pErr := env.svc.PublishDueScheduled(env.ctx, func(_ context.Context, d model.PostDraft) (int64, error) {
+			if d.ID != dWorkerRace.ID {
+				return env.sf.MustNextID(), nil
+			}
+			close(workerAClaimed)
+			<-releaseWorkerA
+			return stalePostID, nil
+		})
+		resA <- pubRes{n: n, err: pErr}
+	}()
+
+	<-workerAClaimed
+
+	// While Worker A is stalled in publishFn, its lease expires (>5m) and Worker B legitimately claims it.
+	if _, err := env.pool.Exec(env.ctx, `UPDATE post_drafts SET claimed_at = NOW() - INTERVAL '6 minutes' WHERE id = $1`, dWorkerRace.ID); err != nil {
+		t.Fatalf("expire worker A lease: %v", err)
+	}
+
+	resB := make(chan pubRes, 1)
+	go func() {
+		n, pErr := env.svc.PublishDueScheduled(env.ctx, func(_ context.Context, d model.PostDraft) (int64, error) {
+			if d.ID != dWorkerRace.ID {
+				return env.sf.MustNextID(), nil
+			}
+			close(workerBClaimed)
+			<-releaseWorkerB
+			return freshPostID, nil
+		})
+		resB <- pubRes{n: n, err: pErr}
+	}()
+
+	<-workerBClaimed
+
+	// Release stale Worker A first; its finalization UPDATE must match 0 rows and preserve Worker B's fresh lease!
+	close(releaseWorkerA)
+	gotA := <-resA
+	if gotA.n != 0 || gotA.err == nil {
+		t.Fatalf("expected stale Worker A to fail finalization with n=0 and lease-lost error, got n=%d err=%v", gotA.n, gotA.err)
+	}
+
+	var midPubID *int64
+	var midClaimedAt *time.Time
+	if err := env.pool.QueryRow(env.ctx, `SELECT published_post_id, claimed_at FROM post_drafts WHERE id = $1`, dWorkerRace.ID).Scan(&midPubID, &midClaimedAt); err != nil {
+		t.Fatalf("query dWorkerRace after stale worker A: %v", err)
+	}
+	if midPubID != nil || midClaimedAt == nil {
+		t.Fatalf("stale Worker A corrupted Worker B's fresh lease: published_post_id=%v claimed_at=%v", midPubID, midClaimedAt)
+	}
+
+	// Now release Worker B; it owns the current lease token and must finalize cleanly.
+	close(releaseWorkerB)
+	gotB := <-resB
+	if gotB.n != 1 || gotB.err != nil {
+		t.Fatalf("expected Worker B to publish cleanly (n=1, err=nil), got n=%d err=%v", gotB.n, gotB.err)
+	}
+
+	var finalPubID *int64
+	var finalClaimedAt *time.Time
+	if err := env.pool.QueryRow(env.ctx, `SELECT published_post_id, claimed_at FROM post_drafts WHERE id = $1`, dWorkerRace.ID).Scan(&finalPubID, &finalClaimedAt); err != nil {
+		t.Fatalf("query dWorkerRace final state: %v", err)
+	}
+	if finalPubID == nil || *finalPubID != freshPostID || finalClaimedAt != nil {
+		t.Fatalf("expected final published_post_id=%d and claimed_at=nil, got pub=%v claimed_at=%v", freshPostID, finalPubID, finalClaimedAt)
+	}
+
+	// 5. Expired worker also cannot overwrite a draft edited via UpdateDraft after lease expiry!
+	dEditRace, err := env.svc.CreateDraft(env.ctx, alice, power.DraftInput{Body: "Pre-edit body", ScheduledAt: &future})
+	if err != nil {
+		t.Fatalf("CreateDraft dEditRace: %v", err)
+	}
+	if _, err := env.pool.Exec(env.ctx, `UPDATE post_drafts SET scheduled_at = NOW() - INTERVAL '2 minutes' WHERE id = $1`, dEditRace.ID); err != nil {
+		t.Fatalf("backdate dEditRace: %v", err)
+	}
+
+	editWorkerClaimed := make(chan struct{})
+	releaseEditWorker := make(chan struct{})
+	resEditW := make(chan pubRes, 1)
+	go func() {
+		n, pErr := env.svc.PublishDueScheduled(env.ctx, func(_ context.Context, d model.PostDraft) (int64, error) {
+			if d.ID != dEditRace.ID {
+				return env.sf.MustNextID(), nil
+			}
+			close(editWorkerClaimed)
+			<-releaseEditWorker
+			return env.sf.MustNextID(), nil
+		})
+		resEditW <- pubRes{n: n, err: pErr}
+	}()
+
+	<-editWorkerClaimed
+	if _, err := env.pool.Exec(env.ctx, `UPDATE post_drafts SET claimed_at = NOW() - INTERVAL '6 minutes' WHERE id = $1`, dEditRace.ID); err != nil {
+		t.Fatalf("expire dEditRace lease: %v", err)
+	}
+	if _, err := env.svc.UpdateDraft(env.ctx, alice, dEditRace.ID, power.DraftInput{
+		Body:        "Post-expiry edited body",
+		ScheduledAt: &future,
+	}); err != nil {
+		t.Fatalf("UpdateDraft after expiry on dEditRace: %v", err)
+	}
+
+	close(releaseEditWorker)
+	gotEditW := <-resEditW
+	if gotEditW.n != 0 || gotEditW.err == nil {
+		t.Fatalf("expected stale worker after UpdateDraft to lose lease (n=0, err!=nil), got n=%d err=%v", gotEditW.n, gotEditW.err)
+	}
+
+	var editRaceBody string
+	var editRacePubID *int64
+	if err := env.pool.QueryRow(env.ctx, `SELECT body, published_post_id FROM post_drafts WHERE id = $1`, dEditRace.ID).Scan(&editRaceBody, &editRacePubID); err != nil {
+		t.Fatalf("query dEditRace final state: %v", err)
+	}
+	if editRaceBody != "Post-expiry edited body" || editRacePubID != nil {
+		t.Fatalf("stale worker overwrote edited draft! body=%q published_post_id=%v", editRaceBody, editRacePubID)
 	}
 }
 

@@ -1240,6 +1240,145 @@ func TestConcurrentRepostVsDeletePostAndReplyQuoteLockOrder(t *testing.T) {
 	}
 }
 
+func TestVotePollAndEditPostGlobalLockOrderNoDeadlock(t *testing.T) {
+	env := setupTweetypieEnv(t)
+	ctx := env.ctx
+
+	author := env.createUser(t, "v2lock_author")
+	voter := env.createUser(t, "v2lock_voter")
+	u1 := env.createUser(t, "v2lock_u1")
+	u2 := env.createUser(t, "v2lock_u2")
+	u3 := env.createUser(t, "v2lock_u3")
+	if !(u1.ID < u2.ID && u2.ID < u3.ID) {
+		t.Fatalf("expected strict user ID ordering u1 < u2 < u3, got %d, %d, %d", u1.ID, u2.ID, u3.ID)
+	}
+
+	// 1. VotePoll deterministic lock-order proof against DeleteUserAccount (poll_options -> users):
+	//    Tx A locks poll_options(opt0) FOR UPDATE FIRST, lets VotePoll(voter, pollPost, 0) start,
+	//    and THEN locks users(voter) FOR UPDATE.
+	//    If VotePoll inserted into poll_votes (locking users(voter) FOR KEY SHARE) before locking
+	//    poll_options, PostgreSQL would abort with 40P01 deadlock!
+	pollPost, err := env.svc.CreatePost(ctx, author.ID, tweetypie.CreatePostInput{
+		Body: "Lock-order poll?",
+		Poll: &model.CreatePollInput{
+			Options:     []string{"Option Zero", "Option One"},
+			DurationMin: 120,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreatePost pollPost: %v", err)
+	}
+
+	var opt0ID int64
+	if err := env.db.QueryRow(ctx, `
+		SELECT id FROM poll_options WHERE poll_id = $1 AND position = 0
+	`, pollPost.ID).Scan(&opt0ID); err != nil {
+		t.Fatalf("lookup poll_options id: %v", err)
+	}
+
+	txA, err := env.db.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin txA: %v", err)
+	}
+	defer func() { _ = txA.Rollback(ctx) }()
+
+	var lockedID int64
+	if err := txA.QueryRow(ctx, `SELECT id FROM poll_options WHERE id = $1 FOR UPDATE`, opt0ID).Scan(&lockedID); err != nil {
+		t.Fatalf("txA lock poll_options: %v", err)
+	}
+
+	type voteRes struct {
+		poll *model.Poll
+		err  error
+	}
+	voteCh := make(chan voteRes, 1)
+	go func() {
+		p, vErr := env.svc.VotePoll(ctx, voter.ID, pollPost.ID, 0)
+		voteCh <- voteRes{poll: p, err: vErr}
+	}()
+
+	// Give VotePoll time to lock posts/polls (Tier 1) and block on poll_options FOR NO KEY UPDATE (Tier 3).
+	time.Sleep(60 * time.Millisecond)
+
+	// Now txA locks users(voter) FOR UPDATE (Tier 5, matching DeleteUserAccount poll_options -> users) and commits.
+	if err := txA.QueryRow(ctx, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, voter.ID).Scan(&lockedID); err != nil {
+		t.Fatalf("txA lock users(voter) (deadlock indicates VotePoll inverted poll_options -> users lock order!): %v", err)
+	}
+	if err := txA.Commit(ctx); err != nil {
+		t.Fatalf("commit txA: %v", err)
+	}
+
+	vres := <-voteCh
+	if vres.err != nil {
+		t.Fatalf("VotePoll failed under poll_options -> users contention: %v", vres.err)
+	}
+	if vres.poll == nil || vres.poll.TotalVotes != 1 || vres.poll.Options[0].VoteCount != 1 {
+		t.Fatalf("unexpected VotePoll result: %+v", vres.poll)
+	}
+
+	// 2. EditPost deterministic multi-mention lock-order proof (posts -> users id ASC):
+	//    Tx B locks users(u1) FOR UPDATE FIRST, lets EditPost mentioning [@u3, @u1, @u2]
+	//    (arbitrary descending/mixed order in body) start, and THEN locks users(u2) and users(u3) FOR UPDATE.
+	//    If EditPost acquired FK FOR KEY SHARE on users(u3) before users(u1),
+	//    PostgreSQL would abort with 40P01 deadlock!
+	editablePost, err := env.svc.CreatePost(ctx, author.ID, tweetypie.CreatePostInput{
+		Body: "Initial body before multi-mention edit",
+	})
+	if err != nil {
+		t.Fatalf("CreatePost editablePost: %v", err)
+	}
+
+	txB, err := env.db.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin txB: %v", err)
+	}
+	defer func() { _ = txB.Rollback(ctx) }()
+
+	if err := txB.QueryRow(ctx, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, u1.ID).Scan(&lockedID); err != nil {
+		t.Fatalf("txB lock u1: %v", err)
+	}
+
+	type editRes struct {
+		post *model.Post
+		err  error
+	}
+	editCh := make(chan editRes, 1)
+	go func() {
+		p, eErr := env.svc.EditPost(ctx, author.ID, editablePost.ID, fmt.Sprintf("Edited ping @%s @%s @%s", u3.Handle, u1.Handle, u2.Handle), 15)
+		editCh <- editRes{post: p, err: eErr}
+	}()
+
+	// Give EditPost time to lock posts(editablePost) FOR UPDATE (Tier 1) and block on users(u1) FOR KEY SHARE (Tier 5).
+	time.Sleep(60 * time.Millisecond)
+
+	// Now txB locks u2 and u3 in ascending users.id order and commits.
+	if err := txB.QueryRow(ctx, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, u2.ID).Scan(&lockedID); err != nil {
+		t.Fatalf("txB lock u2 (deadlock indicates EditPost inverted users.id ASC lock order!): %v", err)
+	}
+	if err := txB.QueryRow(ctx, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, u3.ID).Scan(&lockedID); err != nil {
+		t.Fatalf("txB lock u3 (deadlock indicates EditPost inverted users.id ASC lock order!): %v", err)
+	}
+	if err := txB.Commit(ctx); err != nil {
+		t.Fatalf("commit txB: %v", err)
+	}
+
+	eres := <-editCh
+	if eres.err != nil {
+		t.Fatalf("EditPost failed under multi-mention users.id ASC contention: %v", eres.err)
+	}
+
+	var mentionCnt int
+	if err := env.db.QueryRow(ctx, `
+		SELECT COUNT(*) FROM post_mentions
+		WHERE post_id = $1 AND mentioned_user_id = ANY($2::bigint[])
+	`, editablePost.ID, []int64{u1.ID, u2.ID, u3.ID}).Scan(&mentionCnt); err != nil {
+		t.Fatalf("count post_mentions after EditPost: %v", err)
+	}
+	if mentionCnt != 3 {
+		t.Fatalf("expected 3 post_mentions rows after EditPost, got %d", mentionCnt)
+	}
+}
+
 
 
 

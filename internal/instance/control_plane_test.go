@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -15,11 +16,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/theesfeld/tersewire/internal/config"
 	"github.com/theesfeld/tersewire/internal/engagement"
+	"github.com/theesfeld/tersewire/internal/gizmoduck"
 	"github.com/theesfeld/tersewire/internal/model"
+	"github.com/theesfeld/tersewire/internal/power"
 	"github.com/theesfeld/tersewire/internal/snowflake"
 	"github.com/theesfeld/tersewire/internal/tweetypie"
 )
@@ -1207,7 +1211,7 @@ func TestDeleteUserAccountConcurrentEPQAndLockOrdering(t *testing.T) {
 			}
 		}()
 
-		// Goroutine 3: Concurrent Unlike(doomedID, survPostID)
+		// Goroutine 3: Concurrent Unlike(doomedID, survPostID) obeying Tier 1 posts -> Tier 2 likes
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -1218,6 +1222,11 @@ func TestDeleteUserAccountConcurrentEPQAndLockOrdering(t *testing.T) {
 				return
 			}
 			defer func() { _ = tx.Rollback(ctx) }()
+			var lockedPID int64
+			if lErr := tx.QueryRow(ctx, `SELECT id FROM posts WHERE id = $1 FOR NO KEY UPDATE`, survPostID).Scan(&lockedPID); lErr != nil {
+				errCh <- lErr
+				return
+			}
 			tag, dErr := tx.Exec(ctx, `DELETE FROM likes WHERE user_id = $1 AND post_id = $2`, doomedID, survPostID)
 			if dErr != nil {
 				errCh <- dErr
@@ -1234,7 +1243,7 @@ func TestDeleteUserAccountConcurrentEPQAndLockOrdering(t *testing.T) {
 			}
 		}()
 
-		// Goroutine 4: Concurrent Unbookmark(doomedID, survPostID)
+		// Goroutine 4: Concurrent Unbookmark(doomedID, survPostID) obeying Tier 1 posts -> Tier 2 bookmarks
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -1245,6 +1254,11 @@ func TestDeleteUserAccountConcurrentEPQAndLockOrdering(t *testing.T) {
 				return
 			}
 			defer func() { _ = tx.Rollback(ctx) }()
+			var lockedPID int64
+			if lErr := tx.QueryRow(ctx, `SELECT id FROM posts WHERE id = $1 FOR NO KEY UPDATE`, survPostID).Scan(&lockedPID); lErr != nil {
+				errCh <- lErr
+				return
+			}
 			tag, dErr := tx.Exec(ctx, `DELETE FROM bookmarks WHERE user_id = $1 AND post_id = $2`, doomedID, survPostID)
 			if dErr != nil {
 				errCh <- dErr
@@ -1624,6 +1638,705 @@ func TestDeleteUserAccountConcurrentPostsGlobalLockOrder(t *testing.T) {
 	}
 }
 
+func isPGCode(err error, code string) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == code
+}
 
+// TestDeleteUserAccountConcurrentEngagementOnOwnedPosts is a regression test for Pass 3 Finding 1:
+// racing DeleteUserAccount against Unlike, Unbookmark, and ClearBookmarks on targetID's own posts
+// must never AB-BA deadlock (40P01) on posts <-> likes/bookmarks and must keep surviving counters exact.
+func TestDeleteUserAccountConcurrentEngagementOnOwnedPosts(t *testing.T) {
+	iso := setupIsolatedDB(t)
+	ctx := context.Background()
 
+	svc, err := New(ctx, iso.pool, t.TempDir(), "", "external", "external", "", 256, false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	svc.SetRedis(iso.rdb)
+	engSvc := engagement.New(iso.pool, iso.rdb, nil, nil)
 
+	if _, err := iso.pool.Exec(ctx, `
+		INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role)
+		VALUES (900, 'sa900', 'sa900', 'sa900@local.test', 'h', 'SA', 'superadmin')
+	`); err != nil {
+		t.Fatalf("seed superadmin: %v", err)
+	}
+
+	const rounds = 12
+	for round := 0; round < rounds; round++ {
+		baseUID := int64(910 + round*10)
+		bobID := baseUID + 1
+		carolID := baseUID + 2
+		doomedID := baseUID + 5
+
+		basePID := int64(2100000 + round*100)
+		doomedPost1 := basePID + 10
+		survPost := basePID + 20
+		doomedPost2 := basePID + 30
+
+		hBob := fmt.Sprintf("f1_bob_%d", round)
+		hCarol := fmt.Sprintf("f1_carol_%d", round)
+		hDoomed := fmt.Sprintf("f1_doomed_%d", round)
+
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role)
+			VALUES
+				($1, $4, $4, $7, 'h', 'Bob',    'user'),
+				($2, $5, $5, $8, 'h', 'Carol',  'user'),
+				($3, $6, $6, $9, 'h', 'Doomed', 'user')
+		`, bobID, carolID, doomedID, hBob, hCarol, hDoomed,
+			hBob+"@local.test", hCarol+"@local.test", hDoomed+"@local.test"); err != nil {
+			t.Fatalf("round %d seed users: %v", round, err)
+		}
+
+		// Interleave post IDs (doomed1 < surv < doomed2) so ClearBookmarks spans both doomed and surviving posts.
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO posts (id, author_id, body, conversation_id, like_count, bookmark_count)
+			VALUES
+				($1, $4, 'doomed post 1',  $1, 1, 2),
+				($2, $5, 'surviving post', $2, 0, 2),
+				($3, $4, 'doomed post 2',  $3, 1, 2)
+		`, doomedPost1, survPost, doomedPost2, doomedID, bobID); err != nil {
+			t.Fatalf("round %d seed posts: %v", round, err)
+		}
+
+		// Bob liked & bookmarked doomed posts; Carol bookmarked doomedPost1, survPost, and doomedPost2.
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO likes (user_id, post_id)
+			VALUES ($1, $2), ($1, $3)
+		`, bobID, doomedPost1, doomedPost2); err != nil {
+			t.Fatalf("round %d seed likes: %v", round, err)
+		}
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO bookmarks (user_id, post_id)
+			VALUES ($1, $3), ($1, $5), ($2, $3), ($2, $4), ($2, $5)
+		`, bobID, carolID, doomedPost1, survPost, doomedPost2); err != nil {
+			t.Fatalf("round %d seed bookmarks: %v", round, err)
+		}
+
+		startCh := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan error, 5)
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if dErr := svc.DeleteUserAccount(ctx, 900, doomedID); dErr != nil {
+				errCh <- fmt.Errorf("DeleteUserAccount: %w", dErr)
+			}
+		}()
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if _, _, uErr := engSvc.Unlike(ctx, bobID, doomedPost1); uErr != nil && !isAppErr(uErr, http.StatusNotFound, model.ErrCodeNotFound) {
+				errCh <- fmt.Errorf("Unlike: %w", uErr)
+			}
+		}()
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if _, _, uErr := engSvc.Unbookmark(ctx, bobID, doomedPost2); uErr != nil && !isAppErr(uErr, http.StatusNotFound, model.ErrCodeNotFound) {
+				errCh <- fmt.Errorf("Unbookmark: %w", uErr)
+			}
+		}()
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if cErr := engSvc.ClearBookmarks(ctx, carolID); cErr != nil {
+				errCh <- fmt.Errorf("ClearBookmarks: %w", cErr)
+			}
+		}()
+
+		close(startCh)
+		wg.Wait()
+		close(errCh)
+
+		for gErr := range errCh {
+			t.Fatalf("round %d unexpected concurrent error: %v", round, gErr)
+		}
+
+		// Verify surviving post bookmark_count decremented exactly once (2 -> 1) by Carol's ClearBookmarks.
+		var survBMCount int
+		if err := iso.pool.QueryRow(ctx, `SELECT bookmark_count FROM posts WHERE id = $1`, survPost).Scan(&survBMCount); err != nil {
+			t.Fatalf("round %d query survPost: %v", round, err)
+		}
+		if survBMCount != 1 {
+			t.Fatalf("round %d survPost bookmark_count = %d, want 1", round, survBMCount)
+		}
+
+		var remaining int
+		if err := iso.pool.QueryRow(ctx, `
+			SELECT
+				(SELECT COUNT(*) FROM likes WHERE post_id = ANY($1::bigint[]) OR user_id = $2)
+				+ (SELECT COUNT(*) FROM bookmarks WHERE post_id = ANY($1::bigint[]) OR user_id = $2)
+				+ (SELECT COUNT(*) FROM posts WHERE author_id = $2)
+		`, []int64{doomedPost1, doomedPost2}, doomedID).Scan(&remaining); err != nil {
+			t.Fatalf("round %d check cleanup: %v", round, err)
+		}
+		if remaining != 0 {
+			t.Fatalf("round %d expected 0 leftover doomed likes/bookmarks/posts, got %d", round, remaining)
+		}
+	}
+}
+
+// TestDeleteUserAccountConcurrentReferencingPostMutations is a regression test for Pass 3 Finding 2:
+// racing DeleteUserAccount against CreatePost, EditPost (mentioning targetID), and Repost on other
+// users' posts that reference targetID or targetID's live/soft-deleted posts must never AB-BA deadlock
+// (40P01) on users <-> posts and must cleanly NULL out ON DELETE SET NULL FKs.
+func TestDeleteUserAccountConcurrentReferencingPostMutations(t *testing.T) {
+	iso := setupIsolatedDB(t)
+	ctx := context.Background()
+
+	svc, err := New(ctx, iso.pool, t.TempDir(), "", "external", "external", "", 256, false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	svc.SetRedis(iso.rdb)
+
+	sf, err := snowflake.New(3, 23)
+	if err != nil {
+		t.Fatalf("snowflake.New: %v", err)
+	}
+	cfg := &config.Config{PostMaxChars: 256, MaxMediaPerPost: 4}
+	userSvc := gizmoduck.New(iso.pool, iso.rdb, sf, cfg)
+	tpSvc := tweetypie.New(iso.pool, iso.rdb, sf, cfg, userSvc, nil, nil, nil, nil)
+
+	if _, err := iso.pool.Exec(ctx, `
+		INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role)
+		VALUES (1100, 'sa1100', 'sa1100', 'sa1100@local.test', 'h', 'SA', 'superadmin')
+	`); err != nil {
+		t.Fatalf("seed superadmin: %v", err)
+	}
+
+	const rounds = 12
+	for round := 0; round < rounds; round++ {
+		baseUID := int64(1110 + round*10)
+		// Place bobID < doomedID to stress users(id ASC) alongside referencing posts.
+		bobID := baseUID + 1
+		doomedID := baseUID + 5
+
+		basePID := int64(2200000 + round*100)
+		doomedLivePID := basePID + 10
+		doomedSoftDelPID := basePID + 20
+		bobReplyPID := basePID + 30
+		bobQuotePID := basePID + 40
+		bobSoftRefPID := basePID + 50
+		bobSoftRepostPID := basePID + 60
+
+		hBob := fmt.Sprintf("f2_bob_%d", round)
+		hDoomed := fmt.Sprintf("f2_doomed_%d", round)
+
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role, follower_count, following_count, post_count)
+			VALUES
+				($1, $3, $3, $5, 'h', 'Bob',    'user', 0, 1, 2),
+				($2, $4, $4, $6, 'h', 'Doomed', 'user', 1, 0, 1)
+		`, bobID, doomedID, hBob, hDoomed, hBob+"@local.test", hDoomed+"@local.test"); err != nil {
+			t.Fatalf("round %d seed users: %v", round, err)
+		}
+
+		// Bob follows Doomed so DeleteUserAccount locks both users(bob) and users(doomed) in Tier 5.
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO flock_edges (source_id, destination_id, edge_type, state, position)
+			VALUES ($1, $2, 'FOLLOW', 1, 1)
+		`, bobID, doomedID); err != nil {
+			t.Fatalf("round %d seed follow: %v", round, err)
+		}
+
+		// Doomed has 1 live post and 1 already-soft-deleted post.
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO posts (id, author_id, body, conversation_id, deleted_at)
+			VALUES
+				($1, $3, 'doomed live post',    $1, NULL),
+				($2, $3, 'doomed deleted post', $2, NOW())
+		`, doomedLivePID, doomedSoftDelPID, doomedID); err != nil {
+			t.Fatalf("round %d seed doomed posts: %v", round, err)
+		}
+
+		// Bob has live reply + live quote + soft-deleted reply + soft-deleted bare repost referencing Doomed/Doomed's posts.
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO posts (id, author_id, body, conversation_id, in_reply_to_post_id, in_reply_to_user_id, quote_of_id, repost_of_id, deleted_at)
+			VALUES
+				($1, $5, 'bob reply to doomed',        $7, $7,   $6,   NULL, NULL, NULL),
+				($2, $5, 'bob quote of doomed',        $2, NULL, NULL, $7,   NULL, NULL),
+				($3, $5, 'bob soft-deleted reply ref', $8, $8,   $6,   NULL, NULL, NOW()),
+				($4, $5, '',                           $4, NULL, NULL, NULL, $7,   NOW())
+		`, bobReplyPID, bobQuotePID, bobSoftRefPID, bobSoftRepostPID, bobID, doomedID, doomedLivePID, doomedSoftDelPID); err != nil {
+			t.Fatalf("round %d seed bob referencing posts: %v", round, err)
+		}
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO post_mentions (mentioned_user_id, post_id) VALUES ($1, $2)
+		`, doomedID, bobReplyPID); err != nil {
+			t.Fatalf("round %d seed post_mentions: %v", round, err)
+		}
+
+		startCh := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan error, 5)
+		var bobCreated atomic.Int32
+
+		// 1. DeleteUserAccount(doomedID)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if dErr := svc.DeleteUserAccount(ctx, 1100, doomedID); dErr != nil {
+				errCh <- fmt.Errorf("DeleteUserAccount: %w", dErr)
+			}
+		}()
+
+		// 2. Concurrent CreatePost(bob, reply to bobReplyPID) — Trigger A1
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			parent := bobReplyPID
+			if _, cErr := tpSvc.CreatePost(ctx, bobID, tweetypie.CreatePostInput{
+				Body:            fmt.Sprintf("follow-up reply round %d", round),
+				InReplyToPostID: &parent,
+			}); cErr == nil {
+				bobCreated.Add(1)
+			} else {
+				errCh <- fmt.Errorf("CreatePost: %w", cErr)
+			}
+		}()
+
+		// 3. Concurrent Repost(bob, bobQuotePID) — Trigger A2
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if _, rErr := tpSvc.Repost(ctx, bobID, bobQuotePID); rErr == nil {
+				bobCreated.Add(1)
+			} else {
+				errCh <- fmt.Errorf("Repost: %w", rErr)
+			}
+		}()
+
+		// 4. Concurrent EditPost(bob, bobReplyPID, "edited cc @doomed") — Trigger B
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if _, eErr := tpSvc.EditPost(ctx, bobID, bobReplyPID, fmt.Sprintf("edited reply round %d cc @%s", round, hDoomed), 15); eErr != nil {
+				// FK 23503 is acceptable only if @doomed vanished mid-edit before users lock; 40P01 is NEVER acceptable.
+				if !isPGCode(eErr, "23503") {
+					errCh <- fmt.Errorf("EditPost: %w", eErr)
+				}
+			}
+		}()
+
+		close(startCh)
+		wg.Wait()
+		close(errCh)
+
+		for gErr := range errCh {
+			t.Fatalf("round %d unexpected concurrent error: %v", round, gErr)
+		}
+
+		// Verify doomed posts & bob's soft-deleted bare repost are gone, while bob's surviving posts have NULLed FKs.
+		var goneCount int
+		if err := iso.pool.QueryRow(ctx, `
+			SELECT COUNT(*) FROM posts WHERE id = ANY($1::bigint[])
+		`, []int64{doomedLivePID, doomedSoftDelPID, bobSoftRepostPID}).Scan(&goneCount); err != nil {
+			t.Fatalf("round %d query deleted posts: %v", round, err)
+		}
+		if goneCount != 0 {
+			t.Fatalf("round %d expected 0 doomed/repost posts remaining, got %d", round, goneCount)
+		}
+
+		var nonNullRefs int
+		if err := iso.pool.QueryRow(ctx, `
+			SELECT COUNT(*)
+			FROM posts
+			WHERE id = ANY($1::bigint[])
+			  AND (in_reply_to_post_id IS NOT NULL OR in_reply_to_user_id IS NOT NULL OR quote_of_id IS NOT NULL)
+		`, []int64{bobReplyPID, bobQuotePID, bobSoftRefPID}).Scan(&nonNullRefs); err != nil {
+			t.Fatalf("round %d check nulled FKs: %v", round, err)
+		}
+		if nonNullRefs != 0 {
+			t.Fatalf("round %d expected all surviving FK refs nulled, got %d non-null", round, nonNullRefs)
+		}
+
+		var bobFollowing, bobPosts int
+		if err := iso.pool.QueryRow(ctx, `SELECT following_count, post_count FROM users WHERE id = $1`, bobID).Scan(&bobFollowing, &bobPosts); err != nil {
+			t.Fatalf("round %d query bob: %v", round, err)
+		}
+		wantBobPosts := 2 + int(bobCreated.Load())
+		if bobFollowing != 0 || bobPosts != wantBobPosts {
+			t.Fatalf("round %d bob counters = (following=%d post=%d), want (0, %d)", round, bobFollowing, bobPosts, wantBobPosts)
+		}
+	}
+}
+
+// TestDeleteUserAccountConcurrentOwnedListsPacksAndPolls is a regression test for Pass 3 Finding 3
+// (and Tier 3 poll_options -> poll_votes): racing DeleteUserAccount against PinList, AddListMember,
+// AddStarterPackMember, and VotePoll on targetID's own lists, starter packs, and polls must never
+// AB-BA deadlock (40P01) and must accurately reconcile surviving lists, starter packs, and polls.
+func TestDeleteUserAccountConcurrentOwnedListsPacksAndPolls(t *testing.T) {
+	iso := setupIsolatedDB(t)
+	ctx := context.Background()
+
+	svc, err := New(ctx, iso.pool, t.TempDir(), "", "external", "external", "", 256, false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	svc.SetRedis(iso.rdb)
+
+	sf, err := snowflake.New(4, 24)
+	if err != nil {
+		t.Fatalf("snowflake.New: %v", err)
+	}
+	powerSvc := power.New(iso.pool, sf)
+	tpSvc := tweetypie.New(iso.pool, iso.rdb, sf, &config.Config{PostMaxChars: 256, MaxMediaPerPost: 4}, nil, nil, nil, nil, nil)
+
+	if _, err := iso.pool.Exec(ctx, `
+		INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role)
+		VALUES (1300, 'sa1300', 'sa1300', 'sa1300@local.test', 'h', 'SA', 'superadmin')
+	`); err != nil {
+		t.Fatalf("seed superadmin: %v", err)
+	}
+
+	const rounds = 12
+	for round := 0; round < rounds; round++ {
+		baseUID := int64(1310 + round*10)
+		bobID := baseUID + 1
+		doomedID := baseUID + 5
+
+		baseID := int64(2300000 + round*100)
+		doomedListID := baseID + 1
+		bobListID := baseID + 2
+		doomedPackID := baseID + 3
+		bobPackID := baseID + 4
+		doomedPollPID := baseID + 5
+		bobPollPID := baseID + 6
+
+		hBob := fmt.Sprintf("f3_bob_%d", round)
+		hDoomed := fmt.Sprintf("f3_doomed_%d", round)
+
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role, follower_count, following_count)
+			VALUES
+				($1, $3, $3, $5, 'h', 'Bob',    'user', 0, 1),
+				($2, $4, $4, $6, 'h', 'Doomed', 'user', 1, 0)
+		`, bobID, doomedID, hBob, hDoomed, hBob+"@local.test", hDoomed+"@local.test"); err != nil {
+			t.Fatalf("round %d seed users: %v", round, err)
+		}
+
+		// Bob follows Doomed so Tier 5 locks both users(bob) and users(doomed).
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO flock_edges (source_id, destination_id, edge_type, state, position)
+			VALUES ($1, $2, 'FOLLOW', 1, 1)
+		`, bobID, doomedID); err != nil {
+			t.Fatalf("round %d seed follow: %v", round, err)
+		}
+
+		// Lists: doomedList owned by doomed (public), bobList owned by bob with doomed as member.
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO lists (id, owner_id, name, is_private, member_count)
+			VALUES
+				($1, $3, 'Doomed Public List', FALSE, 0),
+				($2, $4, 'Bob Surviving List', FALSE, 1)
+		`, doomedListID, bobListID, doomedID, bobID); err != nil {
+			t.Fatalf("round %d seed lists: %v", round, err)
+		}
+		if _, err := iso.pool.Exec(ctx, `INSERT INTO list_members (list_id, user_id) VALUES ($1, $2)`, bobListID, doomedID); err != nil {
+			t.Fatalf("round %d seed list_members: %v", round, err)
+		}
+
+		// Starter packs: doomedPack owned by doomed, bobPack owned by bob with doomed as member.
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO starter_packs (id, slug, owner_id, name, member_count)
+			VALUES
+				($1, $5, $3, 'Doomed Pack', 0),
+				($2, $6, $4, 'Bob Pack',    1)
+		`, doomedPackID, bobPackID, doomedID, bobID, fmt.Sprintf("f3-dp-%d", round), fmt.Sprintf("f3-bp-%d", round)); err != nil {
+			t.Fatalf("round %d seed starter_packs: %v", round, err)
+		}
+		if _, err := iso.pool.Exec(ctx, `INSERT INTO starter_pack_members (pack_id, user_id) VALUES ($1, $2)`, bobPackID, doomedID); err != nil {
+			t.Fatalf("round %d seed starter_pack_members: %v", round, err)
+		}
+
+		// Polls: doomedPoll owned by doomed; bobPoll owned by bob with doomed having voted on option 0.
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO posts (id, author_id, body, conversation_id)
+			VALUES
+				($1, $3, 'doomed poll?', $1),
+				($2, $4, 'bob poll?',    $2)
+		`, doomedPollPID, bobPollPID, doomedID, bobID); err != nil {
+			t.Fatalf("round %d seed poll posts: %v", round, err)
+		}
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO polls (post_id, expires_at)
+			VALUES
+				($1, NOW() + INTERVAL '2 hours'),
+				($2, NOW() + INTERVAL '2 hours')
+		`, doomedPollPID, bobPollPID); err != nil {
+			t.Fatalf("round %d seed polls: %v", round, err)
+		}
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO poll_options (poll_id, position, label, vote_count)
+			VALUES
+				($1, 0, 'A', 0), ($1, 1, 'B', 0),
+				($2, 0, 'X', 1), ($2, 1, 'Y', 0)
+		`, doomedPollPID, bobPollPID); err != nil {
+			t.Fatalf("round %d seed poll_options: %v", round, err)
+		}
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO poll_votes (poll_id, user_id, option_position) VALUES ($1, $2, 0)
+		`, bobPollPID, doomedID); err != nil {
+			t.Fatalf("round %d seed poll_votes: %v", round, err)
+		}
+
+		startCh := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan error, 6)
+
+		// 1. DeleteUserAccount(doomedID)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if dErr := svc.DeleteUserAccount(ctx, 1300, doomedID); dErr != nil {
+				errCh <- fmt.Errorf("DeleteUserAccount: %w", dErr)
+			}
+		}()
+
+		// 2. Concurrent PinList(bob, doomedListID)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if pErr := powerSvc.PinList(ctx, bobID, doomedListID); pErr != nil && !isAppErr(pErr, http.StatusNotFound, model.ErrCodeNotFound) {
+				errCh <- fmt.Errorf("PinList(bob): %w", pErr)
+			}
+		}()
+
+		// 3. Concurrent PinList(doomed, doomedListID)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if pErr := powerSvc.PinList(ctx, doomedID, doomedListID); pErr != nil && !isAppErr(pErr, http.StatusNotFound, model.ErrCodeNotFound) && !isPGCode(pErr, "23503") {
+				errCh <- fmt.Errorf("PinList(doomed): %w", pErr)
+			}
+		}()
+
+		// 4. Concurrent AddListMember(doomed, doomedListID, bob)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if aErr := powerSvc.AddListMember(ctx, doomedID, doomedListID, bobID); aErr != nil && !isAppErr(aErr, http.StatusNotFound, model.ErrCodeNotFound) {
+				errCh <- fmt.Errorf("AddListMember: %w", aErr)
+			}
+		}()
+
+		// 5. Concurrent AddStarterPackMember(doomed, doomedPackID, bob)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if aErr := powerSvc.AddStarterPackMember(ctx, doomedID, doomedPackID, bobID); aErr != nil && !isAppErr(aErr, http.StatusNotFound, model.ErrCodeNotFound) {
+				errCh <- fmt.Errorf("AddStarterPackMember: %w", aErr)
+			}
+		}()
+
+		// 6. Concurrent VotePoll(bob, doomedPollPID, 0)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if _, vErr := tpSvc.VotePoll(ctx, bobID, doomedPollPID, 0); vErr != nil && !isAppErr(vErr, http.StatusNotFound, model.ErrCodeNotFound) {
+				errCh <- fmt.Errorf("VotePoll: %w", vErr)
+			}
+		}()
+
+		close(startCh)
+		wg.Wait()
+		close(errCh)
+
+		for gErr := range errCh {
+			t.Fatalf("round %d unexpected concurrent error: %v", round, gErr)
+		}
+
+		// Verify surviving list, starter pack, and poll counters reconciled to 0, and owned entities deleted.
+		var bobListMembers, bobPackMembers, bobPollOpt0Votes int
+		if err := iso.pool.QueryRow(ctx, `SELECT member_count FROM lists WHERE id = $1`, bobListID).Scan(&bobListMembers); err != nil {
+			t.Fatalf("round %d query bobList: %v", round, err)
+		}
+		if err := iso.pool.QueryRow(ctx, `SELECT member_count FROM starter_packs WHERE id = $1`, bobPackID).Scan(&bobPackMembers); err != nil {
+			t.Fatalf("round %d query bobPack: %v", round, err)
+		}
+		if err := iso.pool.QueryRow(ctx, `SELECT vote_count FROM poll_options WHERE poll_id = $1 AND position = 0`, bobPollPID).Scan(&bobPollOpt0Votes); err != nil {
+			t.Fatalf("round %d query bobPoll: %v", round, err)
+		}
+		if bobListMembers != 0 || bobPackMembers != 0 || bobPollOpt0Votes != 0 {
+			t.Fatalf("round %d surviving counters = (list=%d pack=%d poll=%d), want (0, 0, 0)", round, bobListMembers, bobPackMembers, bobPollOpt0Votes)
+		}
+
+		var leftoverOwned int
+		if err := iso.pool.QueryRow(ctx, `
+			SELECT
+				(SELECT COUNT(*) FROM lists WHERE id = $1)
+				+ (SELECT COUNT(*) FROM user_pinned_lists WHERE list_id = $1)
+				+ (SELECT COUNT(*) FROM starter_packs WHERE id = $2)
+				+ (SELECT COUNT(*) FROM polls WHERE post_id = $3)
+		`, doomedListID, doomedPackID, doomedPollPID).Scan(&leftoverOwned); err != nil {
+			t.Fatalf("round %d check owned cleanup: %v", round, err)
+		}
+		if leftoverOwned != 0 {
+			t.Fatalf("round %d expected 0 leftover owned lists/pins/packs/polls, got %d", round, leftoverOwned)
+		}
+	}
+}
+
+// TestDeleteUserAccountConcurrentTargetActivityZeroDrift is a regression test for Pass 3 Finding 4:
+// racing Like, Bookmark, and CreatePost (reply + quote) by targetID concurrently with DeleteUserAccount
+// must experience zero deadlocks and guarantee zero surviving-post counter drift via the Tier 5
+// completeness check and outer retry loop.
+func TestDeleteUserAccountConcurrentTargetActivityZeroDrift(t *testing.T) {
+	iso := setupIsolatedDB(t)
+	ctx := context.Background()
+
+	svc, err := New(ctx, iso.pool, t.TempDir(), "", "external", "external", "", 256, false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	svc.SetRedis(iso.rdb)
+
+	sf, err := snowflake.New(5, 25)
+	if err != nil {
+		t.Fatalf("snowflake.New: %v", err)
+	}
+	tpSvc := tweetypie.New(iso.pool, iso.rdb, sf, &config.Config{PostMaxChars: 256, MaxMediaPerPost: 4}, nil, nil, nil, nil, nil)
+	engSvc := engagement.New(iso.pool, iso.rdb, nil, nil)
+
+	if _, err := iso.pool.Exec(ctx, `
+		INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role)
+		VALUES (1500, 'sa1500', 'sa1500', 'sa1500@local.test', 'h', 'SA', 'superadmin')
+	`); err != nil {
+		t.Fatalf("seed superadmin: %v", err)
+	}
+
+	const rounds = 20
+	for round := 0; round < rounds; round++ {
+		baseUID := int64(1510 + round*10)
+		bobID := baseUID + 1
+		doomedID := baseUID + 5
+		survPostID := int64(2400000 + round*100)
+
+		hBob := fmt.Sprintf("f4_bob_%d", round)
+		hDoomed := fmt.Sprintf("f4_doomed_%d", round)
+
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role)
+			VALUES
+				($1, $3, $3, $5, 'h', 'Bob',    'user'),
+				($2, $4, $4, $6, 'h', 'Doomed', 'user')
+		`, bobID, doomedID, hBob, hDoomed, hBob+"@local.test", hDoomed+"@local.test"); err != nil {
+			t.Fatalf("round %d seed users: %v", round, err)
+		}
+
+		// Surviving post starts with baseline counters (1, 1, 1, 1) from another user; doomed has NOT interacted yet.
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO posts (id, author_id, body, conversation_id, like_count, bookmark_count, reply_count, quote_count)
+			VALUES ($1, $2, 'surviving baseline post', $1, 1, 1, 1, 1)
+		`, survPostID, bobID); err != nil {
+			t.Fatalf("round %d seed survPost: %v", round, err)
+		}
+
+		startCh := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan error, 5)
+
+		// 1. DeleteUserAccount(doomedID)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if dErr := svc.DeleteUserAccount(ctx, 1500, doomedID); dErr != nil {
+				errCh <- fmt.Errorf("DeleteUserAccount: %w", dErr)
+			}
+		}()
+
+		// 2. Concurrent Like(doomedID, survPostID)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if _, _, lErr := engSvc.Like(ctx, doomedID, survPostID); lErr != nil && !isPGCode(lErr, "23503") {
+				errCh <- fmt.Errorf("Like: %w", lErr)
+			}
+		}()
+
+		// 3. Concurrent Bookmark(doomedID, survPostID)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if _, _, bErr := engSvc.Bookmark(ctx, doomedID, survPostID); bErr != nil && !isPGCode(bErr, "23503") {
+				errCh <- fmt.Errorf("Bookmark: %w", bErr)
+			}
+		}()
+
+		// 4. Concurrent CreatePost(doomedID, reply + quote survPostID)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			target := survPostID
+			if _, cErr := tpSvc.CreatePost(ctx, doomedID, tweetypie.CreatePostInput{
+				Body:            fmt.Sprintf("last-second reply+quote round %d", round),
+				InReplyToPostID: &target,
+				QuoteOfID:       &target,
+			}); cErr != nil && !isPGCode(cErr, "23503") && !isAppErr(cErr, http.StatusNotFound, model.ErrCodeNotFound) {
+				errCh <- fmt.Errorf("CreatePost: %w", cErr)
+			}
+		}()
+
+		close(startCh)
+		wg.Wait()
+		close(errCh)
+
+		for gErr := range errCh {
+			t.Fatalf("round %d unexpected concurrent error: %v", round, gErr)
+		}
+
+		// Verify EXACT zero counter drift on survPostID: must remain (1, 1, 1, 1) regardless of race order!
+		var likeCnt, bmCnt, replyCnt, quoteCnt int
+		if err := iso.pool.QueryRow(ctx, `
+			SELECT like_count, bookmark_count, reply_count, quote_count
+			FROM posts WHERE id = $1
+		`, survPostID).Scan(&likeCnt, &bmCnt, &replyCnt, &quoteCnt); err != nil {
+			t.Fatalf("round %d query survPost: %v", round, err)
+		}
+		if likeCnt != 1 || bmCnt != 1 || replyCnt != 1 || quoteCnt != 1 {
+			t.Fatalf("round %d survPost counter drift! got (like=%d bm=%d reply=%d quote=%d), want (1, 1, 1, 1)",
+				round, likeCnt, bmCnt, replyCnt, quoteCnt)
+		}
+
+		var leftover int
+		if err := iso.pool.QueryRow(ctx, `
+			SELECT
+				(SELECT COUNT(*) FROM users WHERE id = $1)
+				+ (SELECT COUNT(*) FROM posts WHERE author_id = $1)
+				+ (SELECT COUNT(*) FROM likes WHERE user_id = $1)
+				+ (SELECT COUNT(*) FROM bookmarks WHERE user_id = $1)
+		`, doomedID).Scan(&leftover); err != nil {
+			t.Fatalf("round %d check leftover: %v", round, err)
+		}
+		if leftover != 0 {
+			t.Fatalf("round %d expected 0 leftover rows for doomed user, got %d", round, leftover)
+		}
+	}
+}
