@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/theesfeld/tersewire/internal/model"
@@ -244,15 +245,15 @@ func TestMutedWordsCRUDAndFiltering(t *testing.T) {
 	}
 
 	posts := []model.Post{
-		{ID: 10, AuthorID: alice, Body: "My own SPOILER about a cat #politics"}, // viewer's own post: NEVER hidden
-		{ID: 9, AuthorID: bob, Body: "Big spoiler alert!"},                      // hidden by contains (both)
-		{ID: 8, AuthorID: bob, Body: "Look at my cat!"},                         // hidden by whole_word (timelines)
-		{ID: 7, AuthorID: bob, Body: "Category scatter cat_food bobcat"},        // NOT matched by whole_word "cat"
-		{ID: 6, AuthorID: bob, Body: "Check #Politics now"},                     // hidden only in notifications/both
-		{ID: 5, AuthorID: bob, Body: "Talking about politics without hash"},     // NOT matched by hashtag
+		{ID: 10, AuthorID: alice, Body: "My own SPOILER about a cat #politics"},                                                      // viewer's own post: NEVER hidden
+		{ID: 9, AuthorID: bob, Body: "Big spoiler alert!"},                                                                           // hidden by contains (both)
+		{ID: 8, AuthorID: bob, Body: "Look at my cat!"},                                                                              // hidden by whole_word (timelines)
+		{ID: 7, AuthorID: bob, Body: "Category scatter cat_food bobcat"},                                                             // NOT matched by whole_word "cat"
+		{ID: 6, AuthorID: bob, Body: "Check #Politics now"},                                                                          // hidden only in notifications/both
+		{ID: 5, AuthorID: bob, Body: "Talking about politics without hash"},                                                          // NOT matched by hashtag
 		{ID: 4, AuthorID: bob, Body: "Harmless comment", QuoteOf: &model.Post{ID: 99, AuthorID: bob, Body: "Quoted SPOILER inside"}}, // hidden via QuoteOf
-		{ID: 3, AuthorID: bob, Body: "This has oldnews which expired"},          // kept (rule expired)
-		{ID: 2, AuthorID: bob, Body: "Clean post", Entities: model.PostEntities{Hashtags: []string{"politics"}}}, // matched by Entities.Hashtags in notifications
+		{ID: 3, AuthorID: bob, Body: "This has oldnews which expired"},                                                               // kept (rule expired)
+		{ID: 2, AuthorID: bob, Body: "Clean post", Entities: model.PostEntities{Hashtags: []string{"politics"}}},                     // matched by Entities.Hashtags in notifications
 	}
 
 	// Filter with timelines scope: hides ID 9 (both), ID 8 (timelines), ID 4 (quote both).
@@ -2259,5 +2260,376 @@ func TestCreateStarterPackUsersAscendingLockOrderNoDeadlock(t *testing.T) {
 	}
 }
 
+func isDeadlockErr(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "40P01"
+}
 
+func TestDeleteBookmarkFolderLockOrderNoDeadlock(t *testing.T) {
+	env := setupPowerEnv(t)
+	alice := env.createUser(t, "alice_bm_lock")
+	bob := env.createUser(t, "bob_bm_lock")
 
+	p1 := env.createPost(t, bob, "Lock order post 1")
+	p2 := env.createPost(t, bob, "Lock order post 2")
+	p3 := env.createPost(t, bob, "Lock order post 3")
+	if !(p1 < p2 && p2 < p3) {
+		t.Fatalf("expected strict post ID ordering p1 < p2 < p3, got %d, %d, %d", p1, p2, p3)
+	}
+
+	// 0. Ownership and empty-folder baseline checks.
+	bobFolder, err := env.svc.CreateBookmarkFolder(env.ctx, bob, "Bob Protected Folder")
+	if err != nil {
+		t.Fatalf("CreateBookmarkFolder bob: %v", err)
+	}
+	if err := env.svc.DeleteBookmarkFolder(env.ctx, alice, bobFolder.ID); !isAppErr(err, http.StatusNotFound, model.ErrCodeNotFound) {
+		t.Fatalf("expected 404 deleting foreign folder, got %v", err)
+	}
+	if err := env.svc.DeleteBookmarkFolder(env.ctx, alice, 999999999); !isAppErr(err, http.StatusNotFound, model.ErrCodeNotFound) {
+		t.Fatalf("expected 404 deleting missing folder, got %v", err)
+	}
+	emptyFolder, err := env.svc.CreateBookmarkFolder(env.ctx, alice, "Empty Folder")
+	if err != nil {
+		t.Fatalf("CreateBookmarkFolder empty: %v", err)
+	}
+	if err := env.svc.DeleteBookmarkFolder(env.ctx, alice, emptyFolder.ID); err != nil {
+		t.Fatalf("DeleteBookmarkFolder empty: %v", err)
+	}
+
+	// 1. Deterministic proof against DeleteUserAccount's Tier 1 (posts FOR UPDATE) ->
+	//    Tier 2 (DELETE FROM bookmarks) -> Tier 6 (DELETE FROM bookmark_folders):
+	//    Under the old code, DeleteBookmarkFolder locked bookmark_folders(f1) FOR UPDATE
+	//    first and PG16's ON DELETE SET NULL blocked on txA's bookmarks lock, causing an
+	//    immediate deterministic SQLSTATE 40P01 deadlock when txA deleted bookmark_folders(f1).
+	f1, err := env.svc.CreateBookmarkFolder(env.ctx, alice, "Race DeleteUserAccount")
+	if err != nil {
+		t.Fatalf("CreateBookmarkFolder f1: %v", err)
+	}
+	env.addBookmark(t, alice, p1)
+	env.addBookmark(t, alice, p2)
+	if err := env.svc.AssignBookmarkFolder(env.ctx, alice, p1, &f1.ID); err != nil {
+		t.Fatalf("AssignBookmarkFolder p1->f1: %v", err)
+	}
+	if err := env.svc.AssignBookmarkFolder(env.ctx, alice, p2, &f1.ID); err != nil {
+		t.Fatalf("AssignBookmarkFolder p2->f1: %v", err)
+	}
+
+	txA, err := env.pool.Begin(env.ctx)
+	if err != nil {
+		t.Fatalf("begin txA: %v", err)
+	}
+	defer func() { _ = txA.Rollback(env.ctx) }()
+
+	// Tier 1: lock posts in ascending order FOR UPDATE (matching DeleteUserAccount).
+	if _, err := txA.Exec(env.ctx, `
+		SELECT id FROM posts WHERE id = ANY($1::bigint[]) ORDER BY id ASC FOR UPDATE
+	`, []int64{p1, p2}); err != nil {
+		t.Fatalf("txA lock posts: %v", err)
+	}
+	// Tier 2: delete user's bookmarks (matching DeleteUserAccount).
+	if _, err := txA.Exec(env.ctx, `DELETE FROM bookmarks WHERE user_id = $1`, alice); err != nil {
+		t.Fatalf("txA delete bookmarks: %v", err)
+	}
+
+	delCh1 := make(chan error, 1)
+	go func() {
+		delCh1 <- env.svc.DeleteBookmarkFolder(env.ctx, alice, f1.ID)
+	}()
+
+	// Give DeleteBookmarkFolder time to reach Tier 1 (posts FOR KEY SHARE) and block behind txA.
+	time.Sleep(60 * time.Millisecond)
+
+	// Tier 6: txA deletes bookmark_folders(f1) and commits. Must NEVER deadlock (40P01)!
+	if _, err := txA.Exec(env.ctx, `DELETE FROM bookmark_folders WHERE id = $1 AND user_id = $2`, f1.ID, alice); err != nil {
+		t.Fatalf("txA delete bookmark_folders (40P01 indicates Tier 6 -> Tier 2 inversion!): %v", err)
+	}
+	if err := txA.Commit(env.ctx); err != nil {
+		t.Fatalf("commit txA: %v", err)
+	}
+
+	if err := <-delCh1; !isAppErr(err, http.StatusNotFound, model.ErrCodeNotFound) {
+		if isDeadlockErr(err) {
+			t.Fatalf("DeleteBookmarkFolder hit SQLSTATE 40P01 deadlock: %v", err)
+		}
+		t.Fatalf("expected 404 NotFound after concurrent DeleteUserAccount deleted folder, got %v", err)
+	}
+
+	// 2. Deterministic proof when txB locks Tier 1 -> Tier 2 -> Tier 6 and commits without deleting:
+	//    DeleteBookmarkFolder must wait cleanly at Tier 1, then detach bookmarks (folder_id = NULL)
+	//    and delete f2 with zero deadlocks.
+	f2, err := env.svc.CreateBookmarkFolder(env.ctx, alice, "Race Contended Keep")
+	if err != nil {
+		t.Fatalf("CreateBookmarkFolder f2: %v", err)
+	}
+	env.addBookmark(t, alice, p1)
+	env.addBookmark(t, alice, p2)
+	if err := env.svc.AssignBookmarkFolder(env.ctx, alice, p1, &f2.ID); err != nil {
+		t.Fatalf("AssignBookmarkFolder p1->f2: %v", err)
+	}
+	if err := env.svc.AssignBookmarkFolder(env.ctx, alice, p2, &f2.ID); err != nil {
+		t.Fatalf("AssignBookmarkFolder p2->f2: %v", err)
+	}
+
+	txB, err := env.pool.Begin(env.ctx)
+	if err != nil {
+		t.Fatalf("begin txB: %v", err)
+	}
+	defer func() { _ = txB.Rollback(env.ctx) }()
+
+	var lockedID int64
+	if err := txB.QueryRow(env.ctx, `SELECT id FROM posts WHERE id = $1 FOR UPDATE`, p1).Scan(&lockedID); err != nil {
+		t.Fatalf("txB lock p1: %v", err)
+	}
+
+	delCh2 := make(chan error, 1)
+	go func() {
+		delCh2 <- env.svc.DeleteBookmarkFolder(env.ctx, alice, f2.ID)
+	}()
+
+	time.Sleep(60 * time.Millisecond)
+
+	if err := txB.QueryRow(env.ctx, `SELECT id FROM posts WHERE id = $1 FOR UPDATE`, p2).Scan(&lockedID); err != nil {
+		t.Fatalf("txB lock p2: %v", err)
+	}
+	if _, err := txB.Exec(env.ctx, `
+		SELECT post_id FROM bookmarks
+		WHERE user_id = $1 AND post_id = ANY($2::bigint[])
+		ORDER BY post_id ASC
+		FOR UPDATE
+	`, alice, []int64{p1, p2}); err != nil {
+		t.Fatalf("txB lock bookmarks: %v", err)
+	}
+	if err := txB.QueryRow(env.ctx, `SELECT id FROM bookmark_folders WHERE id = $1 FOR UPDATE`, f2.ID).Scan(&lockedID); err != nil {
+		t.Fatalf("txB lock bookmark_folders: %v", err)
+	}
+	if err := txB.Commit(env.ctx); err != nil {
+		t.Fatalf("commit txB: %v", err)
+	}
+
+	if err := <-delCh2; err != nil {
+		t.Fatalf("DeleteBookmarkFolder failed under Tier 1->2->6 contention: %v", err)
+	}
+
+	var f2Count int
+	if err := env.pool.QueryRow(env.ctx, `SELECT COUNT(*) FROM bookmark_folders WHERE id = $1`, f2.ID).Scan(&f2Count); err != nil {
+		t.Fatalf("count f2: %v", err)
+	}
+	if f2Count != 0 {
+		t.Fatalf("expected f2 deleted, got count=%d", f2Count)
+	}
+	fMap, err := env.svc.GetBookmarkFolderMap(env.ctx, alice, []int64{p1, p2})
+	if err != nil {
+		t.Fatalf("GetBookmarkFolderMap after f2 delete: %v", err)
+	}
+	if v, ok := fMap[p1]; !ok || v != nil {
+		t.Fatalf("expected p1 preserved with nil folder_id, got ok=%v val=%v", ok, v)
+	}
+	if v, ok := fMap[p2]; !ok || v != nil {
+		t.Fatalf("expected p2 preserved with nil folder_id, got ok=%v val=%v", ok, v)
+	}
+
+	// 3. Deterministic SAVEPOINT retry proof: while DeleteBookmarkFolder is blocked at Tier 1 on p1,
+	//    a concurrent AssignBookmarkFolder moves p3 into f3 and commits. DeleteBookmarkFolder must
+	//    detect p3 under its Tier 6 lock, roll back to SAVEPOINT, re-lock [p1, p3] in Tier 1->2->6
+	//    order, detach both, and delete f3 cleanly.
+	f3, err := env.svc.CreateBookmarkFolder(env.ctx, alice, "Race Savepoint Retry")
+	if err != nil {
+		t.Fatalf("CreateBookmarkFolder f3: %v", err)
+	}
+	env.addBookmark(t, alice, p3)
+	if err := env.svc.AssignBookmarkFolder(env.ctx, alice, p1, &f3.ID); err != nil {
+		t.Fatalf("AssignBookmarkFolder p1->f3: %v", err)
+	}
+
+	txC, err := env.pool.Begin(env.ctx)
+	if err != nil {
+		t.Fatalf("begin txC: %v", err)
+	}
+	defer func() { _ = txC.Rollback(env.ctx) }()
+
+	if err := txC.QueryRow(env.ctx, `SELECT id FROM posts WHERE id = $1 FOR UPDATE`, p1).Scan(&lockedID); err != nil {
+		t.Fatalf("txC lock p1: %v", err)
+	}
+
+	delCh3 := make(chan error, 1)
+	go func() {
+		delCh3 <- env.svc.DeleteBookmarkFolder(env.ctx, alice, f3.ID)
+	}()
+
+	time.Sleep(60 * time.Millisecond)
+
+	// Sneak p3 into f3 while DeleteBookmarkFolder is paused at Tier 1 on p1.
+	if err := env.svc.AssignBookmarkFolder(env.ctx, alice, p3, &f3.ID); err != nil {
+		t.Fatalf("AssignBookmarkFolder p3->f3 mid-delete: %v", err)
+	}
+	if err := txC.Commit(env.ctx); err != nil {
+		t.Fatalf("commit txC: %v", err)
+	}
+
+	if err := <-delCh3; err != nil {
+		t.Fatalf("DeleteBookmarkFolder savepoint retry failed: %v", err)
+	}
+	fMap3, err := env.svc.GetBookmarkFolderMap(env.ctx, alice, []int64{p1, p3})
+	if err != nil {
+		t.Fatalf("GetBookmarkFolderMap after f3 delete: %v", err)
+	}
+	if v, ok := fMap3[p1]; !ok || v != nil {
+		t.Fatalf("expected p1 preserved with nil folder_id, got ok=%v val=%v", ok, v)
+	}
+	if v, ok := fMap3[p3]; !ok || v != nil {
+		t.Fatalf("expected snuck-in p3 preserved with nil folder_id, got ok=%v val=%v", ok, v)
+	}
+
+	// 4. Deterministic AssignBookmarkFolder Tier 1 -> Tier 2 -> Tier 6 lock-order proof:
+	//    txD locks Tier 1 posts(p1) FOR UPDATE, lets AssignBookmarkFolder(alice, p1, f4) block
+	//    at Tier 1 posts(p1) FOR KEY SHARE, then locks Tier 2 bookmarks(alice, p1) and deletes
+	//    Tier 6 bookmark_folders(f4) before committing. AssignBookmarkFolder must neither deadlock
+	//    nor return 500; it must cleanly return 404 NotFound.
+	f4, err := env.svc.CreateBookmarkFolder(env.ctx, alice, "Race Assign Folder")
+	if err != nil {
+		t.Fatalf("CreateBookmarkFolder f4: %v", err)
+	}
+
+	txD, err := env.pool.Begin(env.ctx)
+	if err != nil {
+		t.Fatalf("begin txD: %v", err)
+	}
+	defer func() { _ = txD.Rollback(env.ctx) }()
+
+	if err := txD.QueryRow(env.ctx, `SELECT id FROM posts WHERE id = $1 FOR UPDATE`, p1).Scan(&lockedID); err != nil {
+		t.Fatalf("txD lock p1: %v", err)
+	}
+
+	assignCh := make(chan error, 1)
+	go func() {
+		assignCh <- env.svc.AssignBookmarkFolder(env.ctx, alice, p1, &f4.ID)
+	}()
+
+	time.Sleep(60 * time.Millisecond)
+
+	if err := txD.QueryRow(env.ctx, `
+		SELECT post_id FROM bookmarks WHERE user_id = $1 AND post_id = $2 FOR UPDATE
+	`, alice, p1).Scan(&lockedID); err != nil {
+		t.Fatalf("txD lock bookmark (40P01 indicates AssignBookmarkFolder skipped Tier 1 posts lock!): %v", err)
+	}
+	if _, err := txD.Exec(env.ctx, `DELETE FROM bookmark_folders WHERE id = $1`, f4.ID); err != nil {
+		t.Fatalf("txD delete f4: %v", err)
+	}
+	if err := txD.Commit(env.ctx); err != nil {
+		t.Fatalf("commit txD: %v", err)
+	}
+
+	if err := <-assignCh; !isAppErr(err, http.StatusNotFound, model.ErrCodeNotFound) {
+		if isDeadlockErr(err) {
+			t.Fatalf("AssignBookmarkFolder hit SQLSTATE 40P01 deadlock: %v", err)
+		}
+		t.Fatalf("expected 404 NotFound when folder deleted concurrently during AssignBookmarkFolder, got %v", err)
+	}
+
+	// 5. High-concurrency stress race: DeleteBookmarkFolder vs AssignBookmarkFolder vs
+	//    DeleteUserAccount-order locker (Tier 1 posts -> Tier 2 bookmarks -> Tier 6 bookmark_folders).
+	//    Must produce ZERO SQLSTATE 40P01 deadlocks across all iterations.
+	var deadlocks atomic.Int64
+	for iter := 0; iter < 15; iter++ {
+		fIter, err := env.svc.CreateBookmarkFolder(env.ctx, alice, fmt.Sprintf("Stress_%d", iter))
+		if err != nil {
+			t.Fatalf("CreateBookmarkFolder stress %d: %v", iter, err)
+		}
+		if err := env.svc.AssignBookmarkFolder(env.ctx, alice, p1, &fIter.ID); err != nil {
+			t.Fatalf("seed stress %d p1: %v", iter, err)
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(4)
+
+		go func() {
+			defer wg.Done()
+			<-start
+			if err := env.svc.DeleteBookmarkFolder(env.ctx, alice, fIter.ID); err != nil {
+				if isDeadlockErr(err) {
+					deadlocks.Add(1)
+				} else if !isAppErr(err, http.StatusNotFound, model.ErrCodeNotFound) {
+					t.Errorf("iter %d DeleteBookmarkFolder unexpected err: %v", iter, err)
+				}
+			}
+		}()
+
+		go func() {
+			defer wg.Done()
+			<-start
+			if err := env.svc.AssignBookmarkFolder(env.ctx, alice, p2, &fIter.ID); err != nil {
+				if isDeadlockErr(err) {
+					deadlocks.Add(1)
+				} else if !isAppErr(err, http.StatusNotFound, model.ErrCodeNotFound) {
+					t.Errorf("iter %d AssignBookmarkFolder p2 unexpected err: %v", iter, err)
+				}
+			}
+		}()
+
+		go func() {
+			defer wg.Done()
+			<-start
+			if err := env.svc.AssignBookmarkFolder(env.ctx, alice, p3, &fIter.ID); err != nil {
+				if isDeadlockErr(err) {
+					deadlocks.Add(1)
+				} else if !isAppErr(err, http.StatusNotFound, model.ErrCodeNotFound) {
+					t.Errorf("iter %d AssignBookmarkFolder p3 unexpected err: %v", iter, err)
+				}
+			}
+		}()
+
+		go func() {
+			defer wg.Done()
+			<-start
+			tx, txErr := env.pool.Begin(env.ctx)
+			if txErr != nil {
+				t.Errorf("iter %d begin locker tx: %v", iter, txErr)
+				return
+			}
+			defer func() { _ = tx.Rollback(env.ctx) }()
+
+			if _, txErr = tx.Exec(env.ctx, `
+				SELECT id FROM posts WHERE id = ANY($1::bigint[]) ORDER BY id ASC FOR UPDATE
+			`, []int64{p1, p2, p3}); txErr != nil {
+				if isDeadlockErr(txErr) {
+					deadlocks.Add(1)
+				} else {
+					t.Errorf("iter %d locker posts err: %v", iter, txErr)
+				}
+				return
+			}
+			if _, txErr = tx.Exec(env.ctx, `
+				SELECT post_id FROM bookmarks
+				WHERE user_id = $1 AND post_id = ANY($2::bigint[])
+				ORDER BY post_id ASC
+				FOR NO KEY UPDATE
+			`, alice, []int64{p1, p2, p3}); txErr != nil {
+				if isDeadlockErr(txErr) {
+					deadlocks.Add(1)
+				} else {
+					t.Errorf("iter %d locker bookmarks err: %v", iter, txErr)
+				}
+				return
+			}
+			if _, txErr = tx.Exec(env.ctx, `
+				SELECT id FROM bookmark_folders WHERE id = $1 FOR UPDATE
+			`, fIter.ID); txErr != nil {
+				if isDeadlockErr(txErr) {
+					deadlocks.Add(1)
+				} else {
+					t.Errorf("iter %d locker bookmark_folders err: %v", iter, txErr)
+				}
+				return
+			}
+			_ = tx.Commit(env.ctx)
+		}()
+
+		close(start)
+		wg.Wait()
+	}
+
+	if deadlocks.Load() != 0 {
+		t.Fatalf("observed %d SQLSTATE 40P01 deadlocks in bookmark folder stress race", deadlocks.Load())
+	}
+}

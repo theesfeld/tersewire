@@ -2399,7 +2399,7 @@ func TestDeleteUserAccountPostMentionsCompletenessAndEditRace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin txA: %v", err)
 	}
-	dirty, err := hasUnreconciledUserRowsTx(ctx, txA, 1703, []int64{targetPostID}, nil)
+	dirty, err := hasUnreconciledUserRowsTx(ctx, txA, 1703, []int64{targetPostID}, nil, nil)
 	_ = txA.Rollback(ctx)
 	if err != nil {
 		t.Fatalf("hasUnreconciledUserRowsTx incoming mention: %v", err)
@@ -2423,7 +2423,7 @@ func TestDeleteUserAccountPostMentionsCompletenessAndEditRace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin txB: %v", err)
 	}
-	dirty, err = hasUnreconciledUserRowsTx(ctx, txB, 1703, []int64{targetPostID}, nil)
+	dirty, err = hasUnreconciledUserRowsTx(ctx, txB, 1703, []int64{targetPostID}, nil, nil)
 	_ = txB.Rollback(ctx)
 	if err != nil {
 		t.Fatalf("hasUnreconciledUserRowsTx owned-post mention: %v", err)
@@ -2920,3 +2920,632 @@ func TestCreateAndResolveReportGlobalLockOrder(t *testing.T) {
 	}
 }
 
+// TestDeleteUserAccountDeferredRepostDeleteReportAndNotifRace is a regression test for Pass 5 Finding 1:
+// 1. Unit checks verify hasUnreconciledUserRowsTx does NOT false-positive on soft-deleted allRepostIDs
+//    awaiting Tier 6 hard-delete, while still catching newly inserted bare reposts outside allRepostIDs
+//    and surviving posts still referencing ownedPostIDs ∪ allRepostIDs.
+// 2. Concurrent DeleteUserAccount(u1) (whose post p1 has bare repost r2 with open reports & notifications)
+//    racing ResolveReport(rep, mod) AND DeleteUserAccount(u3) across 20 rounds (both user ID orderings)
+//    must experience zero 40P01 deadlocks and leave surviving reports cleanly resolved with target_post_id=NULL.
+func TestDeleteUserAccountDeferredRepostDeleteReportAndNotifRace(t *testing.T) {
+	iso := setupIsolatedDB(t)
+	ctx := context.Background()
+
+	svc, err := New(ctx, iso.pool, t.TempDir(), "", "external", "external", "", 256, false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	svc.SetRedis(iso.rdb)
+
+	if _, err := iso.pool.Exec(ctx, `
+		INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role)
+		VALUES
+			(3000, 'sa3000',     'sa3000',     'sa3000@local.test',     'h', 'SA',     'superadmin'),
+			(3001, 'p5f1_u1',    'p5f1_u1',    'p5f1_u1@local.test',    'h', 'U1',     'user'),
+			(3002, 'p5f1_u2',    'p5f1_u2',    'p5f1_u2@local.test',    'h', 'U2',     'user'),
+			(3003, 'p5f1_u3',    'p5f1_u3',    'p5f1_u3@local.test',    'h', 'U3',     'user')
+	`); err != nil {
+		t.Fatalf("seed unit users: %v", err)
+	}
+
+	const (
+		unitOwnedPID    int64 = 3000001
+		unitRepostPID   int64 = 3000002
+		unitNewRepostID int64 = 3000003
+		unitQuoteOfR2ID int64 = 3000004
+	)
+	if _, err := iso.pool.Exec(ctx, `
+		INSERT INTO posts (id, author_id, body, conversation_id, repost_of_id, deleted_at)
+		VALUES
+			($1, 3001, 'u1 owned post', $1, NULL, NOW()),
+			($2, 3002, '',              $2, $1,   NOW())
+	`, unitOwnedPID, unitRepostPID); err != nil {
+		t.Fatalf("seed unit posts: %v", err)
+	}
+
+	// Unit check A: already-soft-deleted r2 in allRepostIDs waiting for Tier 6 deletion must NOT trigger dirty=true.
+	txA, err := iso.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin txA: %v", err)
+	}
+	dirty, err := hasUnreconciledUserRowsTx(ctx, txA, 3001, []int64{unitOwnedPID}, []int64{unitRepostPID}, nil)
+	_ = txA.Rollback(ctx)
+	if err != nil {
+		t.Fatalf("hasUnreconciledUserRowsTx clean deferred repost: %v", err)
+	}
+	if dirty {
+		t.Fatal("expected hasUnreconciledUserRowsTx=false for soft-deleted allRepostIDs awaiting Tier 6 hard-delete")
+	}
+
+	// Unit check B: a newly inserted bare repost targeting ownedPost outside allRepostIDs MUST trigger dirty=true.
+	if _, err := iso.pool.Exec(ctx, `
+		INSERT INTO posts (id, author_id, body, conversation_id, repost_of_id)
+		VALUES ($1, 3003, '', $1, $2)
+	`, unitNewRepostID, unitOwnedPID); err != nil {
+		t.Fatalf("seed new repost: %v", err)
+	}
+	txB, err := iso.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin txB: %v", err)
+	}
+	dirty, err = hasUnreconciledUserRowsTx(ctx, txB, 3001, []int64{unitOwnedPID}, []int64{unitRepostPID}, nil)
+	_ = txB.Rollback(ctx)
+	if err != nil {
+		t.Fatalf("hasUnreconciledUserRowsTx new repost: %v", err)
+	}
+	if !dirty {
+		t.Fatal("expected hasUnreconciledUserRowsTx=true when a newly inserted bare repost outside allRepostIDs exists")
+	}
+	if _, err := iso.pool.Exec(ctx, `DELETE FROM posts WHERE id = $1`, unitNewRepostID); err != nil {
+		t.Fatalf("cleanup new repost: %v", err)
+	}
+
+	// Unit check C: a surviving post outside allRepostIDs still referencing r2 via quote_of_id MUST trigger dirty=true.
+	if _, err := iso.pool.Exec(ctx, `
+		INSERT INTO posts (id, author_id, body, conversation_id, quote_of_id)
+		VALUES ($1, 3003, 'quoting r2', $1, $2)
+	`, unitQuoteOfR2ID, unitRepostPID); err != nil {
+		t.Fatalf("seed quote of r2: %v", err)
+	}
+	txC, err := iso.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin txC: %v", err)
+	}
+	dirty, err = hasUnreconciledUserRowsTx(ctx, txC, 3001, []int64{unitOwnedPID}, []int64{unitRepostPID}, nil)
+	_ = txC.Rollback(ctx)
+	if err != nil {
+		t.Fatalf("hasUnreconciledUserRowsTx quote of r2: %v", err)
+	}
+	if !dirty {
+		t.Fatal("expected hasUnreconciledUserRowsTx=true when surviving post still references allRepostIDs")
+	}
+
+	// Concurrent stress test: 20 rounds racing DeleteUserAccount(u1) vs ResolveReport(rep, mod),
+	// ResolveReport(rep2, mod), and DeleteUserAccount(u3).
+	const rounds = 20
+	for round := 0; round < rounds; round++ {
+		baseUID := int64(3100 + round*10)
+		var u1ID, u2ID, u3ID, modID int64
+		if round%2 == 0 {
+			u1ID = baseUID + 1
+			u2ID = baseUID + 2
+			u3ID = baseUID + 3
+			modID = baseUID + 4
+		} else {
+			modID = baseUID + 1
+			u3ID = baseUID + 2
+			u1ID = baseUID + 3
+			u2ID = baseUID + 4
+		}
+
+		basePID := int64(3100000 + round*100)
+		p1ID := basePID + 1
+		r2ID := basePID + 2
+		repID := basePID + 10
+		rep2ID := basePID + 11
+		notifID := basePID + 20
+
+		hU1 := fmt.Sprintf("p5f1_r%d_u1", round)
+		hU2 := fmt.Sprintf("p5f1_r%d_u2", round)
+		hU3 := fmt.Sprintf("p5f1_r%d_u3", round)
+		hMod := fmt.Sprintf("p5f1_r%d_mod", round)
+
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role, follower_count, following_count, post_count)
+			VALUES
+				($1, $5, $5, $9,  'h', 'U1',  'user',      2, 0, 1),
+				($2, $6, $6, $10, 'h', 'U2',  'user',      0, 0, 1),
+				($3, $7, $7, $11, 'h', 'U3',  'user',      0, 1, 0),
+				($4, $8, $8, $12, 'h', 'Mod', 'moderator', 0, 1, 0)
+		`, u1ID, u2ID, u3ID, modID, hU1, hU2, hU3, hMod,
+			hU1+"@local.test", hU2+"@local.test", hU3+"@local.test", hMod+"@local.test"); err != nil {
+			t.Fatalf("round %d seed users: %v", round, err)
+		}
+
+		// Both u3 and mod follow u1 so DeleteUserAccount(u1) MUST lock users(u3) and users(mod) in Tier 5.
+		// Before the fix, deleting r2 in Tier 1 locked reports(rep, rep2) and notifications(notif) BEFORE
+		// Tier 5 users(u3, mod), directly AB-BA deadlocking against ResolveReport(rep, mod) and DeleteUserAccount(u3).
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO flock_edges (source_id, destination_id, edge_type, state, position)
+			VALUES
+				($1, $3, 'FOLLOW', 1, 1),
+				($2, $3, 'FOLLOW', 1, 2)
+		`, u3ID, modID, u1ID); err != nil {
+			t.Fatalf("round %d seed follows: %v", round, err)
+		}
+
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO posts (id, author_id, body, conversation_id, repost_of_id)
+			VALUES
+				($1, $3, 'u1 original post', $1, NULL),
+				($2, $4, '',                 $2, $1)
+		`, p1ID, r2ID, u1ID, u2ID); err != nil {
+			t.Fatalf("round %d seed posts: %v", round, err)
+		}
+
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO reports (id, reporter_id, target_user_id, target_post_id, reason, details)
+			VALUES
+				($1, $3, $5, $6, 'spam',       'u3 reported bare repost r2'),
+				($2, $4, $5, $6, 'harassment', 'mod reported bare repost r2')
+		`, repID, rep2ID, u3ID, modID, u2ID, r2ID); err != nil {
+			t.Fatalf("round %d seed reports: %v", round, err)
+		}
+
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO notifications (id, recipient_id, actor_id, type, post_id)
+			VALUES ($1, $2, $3, 'REPOST', $4)
+		`, notifID, u3ID, u2ID, r2ID); err != nil {
+			t.Fatalf("round %d seed notification: %v", round, err)
+		}
+
+		startCh := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan error, 4)
+
+		// 1. DeleteUserAccount(u1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if dErr := svc.DeleteUserAccount(ctx, 3000, u1ID); dErr != nil {
+				errCh <- fmt.Errorf("DeleteUserAccount(u1): %w", dErr)
+			}
+		}()
+
+		// 2. ResolveReport(rep, mod) racing DeleteUserAccount(u1) and DeleteUserAccount(u3)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if _, rErr := svc.ResolveReport(ctx, repID, modID, model.ResolveReportRequest{
+				Action:         "dismiss",
+				ResolutionNote: "dismissed during race",
+			}, nil); rErr != nil && !isAppErr(rErr, http.StatusNotFound, model.ErrCodeNotFound) {
+				errCh <- fmt.Errorf("ResolveReport(rep): %w", rErr)
+			}
+		}()
+
+		// 3. ResolveReport(rep2, mod) on surviving report targeting r2
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if _, rErr := svc.ResolveReport(ctx, rep2ID, modID, model.ResolveReportRequest{
+				Action:         "dismiss",
+				ResolutionNote: "dismissed surviving report",
+			}, nil); rErr != nil {
+				errCh <- fmt.Errorf("ResolveReport(rep2): %w", rErr)
+			}
+		}()
+
+		// 4. DeleteUserAccount(u3)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if dErr := svc.DeleteUserAccount(ctx, 3000, u3ID); dErr != nil {
+				errCh <- fmt.Errorf("DeleteUserAccount(u3): %w", dErr)
+			}
+		}()
+
+		close(startCh)
+		wg.Wait()
+		close(errCh)
+
+		for gErr := range errCh {
+			t.Fatalf("round %d unexpected concurrent error (deadlock or failure): %v", round, gErr)
+		}
+
+		// Verify u1, u3, p1, r2, rep, notif are all deleted.
+		var leftover int
+		if err := iso.pool.QueryRow(ctx, `
+			SELECT
+				(SELECT COUNT(*) FROM users WHERE id IN ($1, $2))
+				+ (SELECT COUNT(*) FROM posts WHERE id IN ($3, $4))
+				+ (SELECT COUNT(*) FROM reports WHERE id = $5)
+				+ (SELECT COUNT(*) FROM notifications WHERE id = $6)
+		`, u1ID, u3ID, p1ID, r2ID, repID, notifID).Scan(&leftover); err != nil {
+			t.Fatalf("round %d check leftover: %v", round, err)
+		}
+		if leftover != 0 {
+			t.Fatalf("round %d expected 0 leftover rows, got %d", round, leftover)
+		}
+
+		// Verify surviving rep2 is dismissed, resolved_by=modID, and target_post_id=NULL.
+		var rep2Status string
+		var rep2ResolvedBy, rep2TargetPost *int64
+		if err := iso.pool.QueryRow(ctx, `
+			SELECT status, resolved_by, target_post_id FROM reports WHERE id = $1
+		`, rep2ID).Scan(&rep2Status, &rep2ResolvedBy, &rep2TargetPost); err != nil {
+			t.Fatalf("round %d query rep2: %v", round, err)
+		}
+		if rep2Status != "dismissed" || rep2ResolvedBy == nil || *rep2ResolvedBy != modID || rep2TargetPost != nil {
+			t.Fatalf("round %d rep2 mismatch: status=%q resolved_by=%v target_post_id=%v",
+				round, rep2Status, rep2ResolvedBy, rep2TargetPost)
+		}
+
+		// Verify u2.post_count == 0 and mod.following_count == 0.
+		var u2Posts, modFollowing int
+		if err := iso.pool.QueryRow(ctx, `SELECT post_count FROM users WHERE id = $1`, u2ID).Scan(&u2Posts); err != nil {
+			t.Fatalf("round %d query u2: %v", round, err)
+		}
+		if err := iso.pool.QueryRow(ctx, `SELECT following_count FROM users WHERE id = $1`, modID).Scan(&modFollowing); err != nil {
+			t.Fatalf("round %d query mod: %v", round, err)
+		}
+		if u2Posts != 0 || modFollowing != 0 {
+			t.Fatalf("round %d counter drift: u2.post_count=%d mod.following_count=%d, want 0, 0", round, u2Posts, modFollowing)
+		}
+	}
+}
+
+// TestDeleteUserAccountPinnedListConcurrentDeleteRace is a regression test for Pass 5 Finding 3:
+// 1. Unit check verifies hasUnreconciledUserRowsTx detects lingering user_pinned_lists rows.
+// 2. Concurrent DeleteUserAccount(owner) racing DeleteUserAccount(pinner) where pinner pinned
+//    owner's public list L and follows owner must acquire Tier 4 lists(L) FOR UPDATE in both
+//    transactions before Tier 5 users locks, resulting in zero 40P01 deadlocks across 20 rounds.
+func TestDeleteUserAccountPinnedListConcurrentDeleteRace(t *testing.T) {
+	iso := setupIsolatedDB(t)
+	ctx := context.Background()
+
+	svc, err := New(ctx, iso.pool, t.TempDir(), "", "external", "external", "", 256, false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	svc.SetRedis(iso.rdb)
+
+	if _, err := iso.pool.Exec(ctx, `
+		INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role)
+		VALUES
+			(4000, 'sa4000',      'sa4000',      'sa4000@local.test',      'h', 'SA',     'superadmin'),
+			(4001, 'p5f3_owner',  'p5f3_owner',  'p5f3_owner@local.test',  'h', 'Owner',  'user'),
+			(4002, 'p5f3_pinner', 'p5f3_pinner', 'p5f3_pinner@local.test', 'h', 'Pinner', 'user')
+	`); err != nil {
+		t.Fatalf("seed unit users: %v", err)
+	}
+
+	const unitListID int64 = 4000001
+	if _, err := iso.pool.Exec(ctx, `
+		INSERT INTO lists (id, owner_id, name, is_private)
+		VALUES ($1, 4001, 'Public Unit List', FALSE)
+	`, unitListID); err != nil {
+		t.Fatalf("seed unit list: %v", err)
+	}
+	if _, err := iso.pool.Exec(ctx, `
+		INSERT INTO user_pinned_lists (user_id, list_id, position)
+		VALUES (4002, $1, 0)
+	`, unitListID); err != nil {
+		t.Fatalf("seed unit pinned list: %v", err)
+	}
+
+	// Unit check: user_pinned_lists(user_id=4002) must mark hasUnreconciledUserRowsTx dirty.
+	txU, err := iso.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin txU: %v", err)
+	}
+	dirty, err := hasUnreconciledUserRowsTx(ctx, txU, 4002, nil, nil, nil)
+	_ = txU.Rollback(ctx)
+	if err != nil {
+		t.Fatalf("hasUnreconciledUserRowsTx pinned list: %v", err)
+	}
+	if !dirty {
+		t.Fatal("expected hasUnreconciledUserRowsTx=true when user_pinned_lists(user_id=targetID) exists")
+	}
+
+	// Concurrent stress test: 20 rounds racing DeleteUserAccount(owner) vs DeleteUserAccount(pinner).
+	const rounds = 20
+	for round := 0; round < rounds; round++ {
+		baseUID := int64(4100 + round*10)
+		var ownerID, pinnerID int64
+		if round%2 == 0 {
+			ownerID = baseUID + 1
+			pinnerID = baseUID + 2
+		} else {
+			pinnerID = baseUID + 1
+			ownerID = baseUID + 2
+		}
+
+		listID := int64(4100000 + round*10 + 1)
+		list2ID := int64(4100000 + round*10 + 2)
+		hOwner := fmt.Sprintf("p5f3_r%d_own", round)
+		hPinner := fmt.Sprintf("p5f3_r%d_pin", round)
+
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role, follower_count, following_count)
+			VALUES
+				($1, $3, $3, $5, 'h', 'Owner',  'user', 1, 0),
+				($2, $4, $4, $6, 'h', 'Pinner', 'user', 0, 1)
+		`, ownerID, pinnerID, hOwner, hPinner, hOwner+"@local.test", hPinner+"@local.test"); err != nil {
+			t.Fatalf("round %d seed users: %v", round, err)
+		}
+
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO flock_edges (source_id, destination_id, edge_type, state, position)
+			VALUES ($1, $2, 'FOLLOW', 1, 1)
+		`, pinnerID, ownerID); err != nil {
+			t.Fatalf("round %d seed follow: %v", round, err)
+		}
+
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO lists (id, owner_id, name, is_private)
+			VALUES ($1, $2, 'Public List', FALSE)
+		`, listID, ownerID); err != nil {
+			t.Fatalf("round %d seed list: %v", round, err)
+		}
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO user_pinned_lists (user_id, list_id, position)
+			VALUES ($1, $2, 0)
+		`, pinnerID, listID); err != nil {
+			t.Fatalf("round %d seed pinned list: %v", round, err)
+		}
+
+		// On odd rounds add a second cross-pinned list in the reverse direction so both users own and pin lists.
+		if round%2 == 1 {
+			if _, err := iso.pool.Exec(ctx, `
+				INSERT INTO lists (id, owner_id, name, is_private)
+				VALUES ($1, $2, 'Pinner Public List', FALSE)
+			`, list2ID, pinnerID); err != nil {
+				t.Fatalf("round %d seed list2: %v", round, err)
+			}
+			if _, err := iso.pool.Exec(ctx, `
+				INSERT INTO user_pinned_lists (user_id, list_id, position)
+				VALUES ($1, $2, 0)
+			`, ownerID, list2ID); err != nil {
+				t.Fatalf("round %d seed pinned list2: %v", round, err)
+			}
+		}
+
+		startCh := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan error, 2)
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if dErr := svc.DeleteUserAccount(ctx, 4000, ownerID); dErr != nil {
+				errCh <- fmt.Errorf("DeleteUserAccount(owner): %w", dErr)
+			}
+		}()
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if dErr := svc.DeleteUserAccount(ctx, 4000, pinnerID); dErr != nil {
+				errCh <- fmt.Errorf("DeleteUserAccount(pinner): %w", dErr)
+			}
+		}()
+
+		close(startCh)
+		wg.Wait()
+		close(errCh)
+
+		for gErr := range errCh {
+			t.Fatalf("round %d unexpected concurrent error (deadlock or failure): %v", round, gErr)
+		}
+
+		var leftover int
+		if err := iso.pool.QueryRow(ctx, `
+			SELECT
+				(SELECT COUNT(*) FROM users WHERE id IN ($1, $2))
+				+ (SELECT COUNT(*) FROM lists WHERE owner_id IN ($1, $2))
+				+ (SELECT COUNT(*) FROM user_pinned_lists WHERE user_id IN ($1, $2) OR list_id IN ($3, $4))
+				+ (SELECT COUNT(*) FROM flock_edges WHERE source_id IN ($1, $2) OR destination_id IN ($1, $2))
+		`, ownerID, pinnerID, listID, list2ID).Scan(&leftover); err != nil {
+			t.Fatalf("round %d check leftover: %v", round, err)
+		}
+		if leftover != 0 {
+			t.Fatalf("round %d expected 0 leftover rows, got %d", round, leftover)
+		}
+	}
+}
+
+// TestDeleteUserAccountConcurrentMutualTier6TablesZeroDeadlock is a regression test for Pass 5 Finding 4:
+// 20 rounds of concurrent DeleteUserAccount(u1) vs DeleteUserAccount(u2) (with NO active FOLLOW edge
+// between them so both enter Tier 6 simultaneously) sharing mutual BLOCK/MUTE/inactive flock_edges,
+// follow_requests, dm_conversations (+ dm_messages), notifications, and reports must experience
+// zero 40P01 deadlocks, leave zero leftover rows, preserve surviving reports with resolved_by=NULL,
+// and still evict surviving peers' flock:excluded Redis caches.
+func TestDeleteUserAccountConcurrentMutualTier6TablesZeroDeadlock(t *testing.T) {
+	iso := setupIsolatedDB(t)
+	ctx := context.Background()
+
+	svc, err := New(ctx, iso.pool, t.TempDir(), "", "external", "external", "", 256, false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	svc.SetRedis(iso.rdb)
+
+	if _, err := iso.pool.Exec(ctx, `
+		INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role)
+		VALUES
+			(5000, 'sa5000',     'sa5000',     'sa5000@local.test',     'h', 'SA',   'superadmin'),
+			(5001, 'p5f4_peer',  'p5f4_peer',  'p5f4_peer@local.test',  'h', 'Peer', 'user')
+	`); err != nil {
+		t.Fatalf("seed superadmin and peer: %v", err)
+	}
+
+	const rounds = 20
+	for round := 0; round < rounds; round++ {
+		baseUID := int64(5100 + round*10)
+		u1ID := baseUID + 1
+		u2ID := baseUID + 2
+		h1 := fmt.Sprintf("p5f4_r%d_u1", round)
+		h2 := fmt.Sprintf("p5f4_r%d_u2", round)
+
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role)
+			VALUES
+				($1, $3, $3, $5, 'h', 'U1', 'user'),
+				($2, $4, $4, $6, 'h', 'U2', 'user')
+		`, u1ID, u2ID, h1, h2, h1+"@local.test", h2+"@local.test"); err != nil {
+			t.Fatalf("round %d seed users: %v", round, err)
+		}
+
+		// 1. Mutual BLOCK, MUTE, and inactive FOLLOW flock_edges between u1 and u2, plus surviving peer 5001 blocking u1.
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO flock_edges (source_id, destination_id, edge_type, state, position)
+			VALUES
+				($1, $2, 'BLOCK',  1, 1),
+				($2, $1, 'BLOCK',  1, 2),
+				($1, $2, 'MUTE',   1, 3),
+				($2, $1, 'MUTE',   1, 4),
+				($1, $2, 'FOLLOW', 0, 5),
+				($2, $1, 'FOLLOW', 0, 6),
+				(5001, $1, 'BLOCK', 1, 7)
+		`, u1ID, u2ID); err != nil {
+			t.Fatalf("round %d seed flock_edges: %v", round, err)
+		}
+
+		// 2. Mutual follow_requests in both directions.
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO follow_requests (requester_id, target_id)
+			VALUES
+				($1, $2),
+				($2, $1)
+		`, u1ID, u2ID); err != nil {
+			t.Fatalf("round %d seed follow_requests: %v", round, err)
+		}
+
+		// 3. Shared dm_conversation (u1 < u2) plus separate conversations with peer 5001, with messages from both users.
+		baseID := int64(5100000 + round*100)
+		convShared := baseID + 10
+		convPeer1 := baseID + 11
+		convPeer2 := baseID + 12
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO dm_conversations (id, user_a_id, user_b_id)
+			VALUES
+				($1, $4, $5),
+				($2, 5001, $4),
+				($3, 5001, $5)
+		`, convShared, convPeer1, convPeer2, u1ID, u2ID); err != nil {
+			t.Fatalf("round %d seed dm_conversations: %v", round, err)
+		}
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO dm_messages (id, conversation_id, sender_id, body)
+			VALUES
+				($1, $5, $7, 'u1 to u2'),
+				($2, $5, $8, 'u2 to u1'),
+				($3, $6, $7, 'u1 to peer'),
+				($4, $6, 5001, 'peer to u1')
+		`, baseID+20, baseID+21, baseID+22, baseID+23, convShared, convPeer1, u1ID, u2ID); err != nil {
+			t.Fatalf("round %d seed dm_messages: %v", round, err)
+		}
+
+		// 4. Interleaved notifications in both directions between u1 and u2.
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO notifications (id, recipient_id, actor_id, type)
+			VALUES
+				($1, $5, $6, 'FOLLOW'),
+				($2, $6, $5, 'FOLLOW'),
+				($3, $5, $6, 'FOLLOW_REQUEST'),
+				($4, $6, $5, 'FOLLOW_REQUEST')
+		`, baseID+30, baseID+31, baseID+32, baseID+33, u1ID, u2ID); err != nil {
+			t.Fatalf("round %d seed notifications: %v", round, err)
+		}
+
+		// 5. Interleaved reports in both directions between u1 and u2, plus surviving reports resolved by u1 and u2.
+		survRep1 := baseID + 44
+		survRep2 := baseID + 45
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO reports (id, reporter_id, target_user_id, reason, details, status, resolved_by)
+			VALUES
+				($1, $7, $8, 'spam',       'u1 reports u2', 'open',     NULL),
+				($2, $8, $7, 'harassment', 'u2 reports u1', 'open',     NULL),
+				($3, $7, $8, 'other',      'u1 reports u2 #2', 'resolved', $8),
+				($4, $8, $7, 'other',      'u2 reports u1 #2', 'resolved', $7),
+				($5, 5000, 5001, 'spam',   'surviving rep resolved by u1', 'resolved', $7),
+				($6, 5000, 5001, 'spam',   'surviving rep resolved by u2', 'resolved', $8)
+		`, baseID+40, baseID+41, baseID+42, baseID+43, survRep1, survRep2, u1ID, u2ID); err != nil {
+			t.Fatalf("round %d seed reports: %v", round, err)
+		}
+
+		// Seed Redis flock:excluded cache for surviving peer 5001 to verify block/mute cache eviction.
+		iso.rdb.Set(ctx, "flock:excluded:5001", "cached", time.Minute)
+
+		startCh := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan error, 2)
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if dErr := svc.DeleteUserAccount(ctx, 5000, u1ID); dErr != nil {
+				errCh <- fmt.Errorf("DeleteUserAccount(u1): %w", dErr)
+			}
+		}()
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if dErr := svc.DeleteUserAccount(ctx, 5000, u2ID); dErr != nil {
+				errCh <- fmt.Errorf("DeleteUserAccount(u2): %w", dErr)
+			}
+		}()
+
+		close(startCh)
+		wg.Wait()
+		close(errCh)
+
+		for gErr := range errCh {
+			t.Fatalf("round %d unexpected concurrent error (40P01 deadlock or failure): %v", round, gErr)
+		}
+
+		// Verify zero leftover rows across all Tier 6 tables for u1 and u2.
+		var leftover int
+		if err := iso.pool.QueryRow(ctx, `
+			SELECT
+				(SELECT COUNT(*) FROM users WHERE id IN ($1, $2))
+				+ (SELECT COUNT(*) FROM flock_edges WHERE source_id IN ($1, $2) OR destination_id IN ($1, $2))
+				+ (SELECT COUNT(*) FROM follow_requests WHERE requester_id IN ($1, $2) OR target_id IN ($1, $2))
+				+ (SELECT COUNT(*) FROM dm_conversations WHERE user_a_id IN ($1, $2) OR user_b_id IN ($1, $2))
+				+ (SELECT COUNT(*) FROM dm_messages WHERE sender_id IN ($1, $2))
+				+ (SELECT COUNT(*) FROM notifications WHERE recipient_id IN ($1, $2) OR actor_id IN ($1, $2))
+				+ (SELECT COUNT(*) FROM reports WHERE reporter_id IN ($1, $2) OR target_user_id IN ($1, $2) OR resolved_by IN ($1, $2))
+		`, u1ID, u2ID).Scan(&leftover); err != nil {
+			t.Fatalf("round %d check leftover: %v", round, err)
+		}
+		if leftover != 0 {
+			t.Fatalf("round %d expected 0 leftover rows across all Tier 6 tables, got %d", round, leftover)
+		}
+
+		// Verify surviving reports still exist with resolved_by = NULL.
+		var survCount int
+		if err := iso.pool.QueryRow(ctx, `
+			SELECT COUNT(*) FROM reports WHERE id IN ($1, $2) AND resolved_by IS NULL
+		`, survRep1, survRep2).Scan(&survCount); err != nil {
+			t.Fatalf("round %d query surviving reports: %v", round, err)
+		}
+		if survCount != 2 {
+			t.Fatalf("round %d expected 2 surviving reports with resolved_by=NULL, got %d", round, survCount)
+		}
+
+		// Verify surviving peer 5001's flock:excluded Redis cache was evicted.
+		if exists := iso.rdb.Exists(ctx, "flock:excluded:5001").Val(); exists != 0 {
+			t.Fatalf("round %d expected flock:excluded:5001 to be evicted from Redis", round)
+		}
+	}
+}

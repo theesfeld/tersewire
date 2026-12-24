@@ -834,8 +834,9 @@ type deleteUserCommitResult struct {
 // reconciles surviving users', posts', polls', lists', and starter packs' denormalized counters
 // atomically under the global 6-tier lock DAG:
 //
-//	Tier 1: posts (id ASC) -> Tier 2: likes/bookmarks -> Tier 3: poll_options (id ASC) -> poll_votes
-//	-> Tier 4: lists (id ASC) / starter_packs (id ASC) -> Tier 5: users (id ASC) -> Tier 6: flock_edges
+//	Tier 1: posts (id ASC) -> Tier 2: likes/bookmarks/post_mentions -> Tier 3: poll_options (id ASC) -> poll_votes
+//	-> Tier 4: lists (id ASC) / starter_packs (id ASC) -> Tier 5: users (id ASC)
+//	-> Tier 6: flock_edges, follow_requests, dm_conversations, notifications, reports (PK ASC) -> deferred bare reposts -> sessions -> users
 //
 // After acquiring users(targetID) FOR UPDATE in Tier 5, it verifies no unreconciled row snuck into
 // the Tier 1..4 -> Tier 5 micro-window (rolling back and retrying up to 8 attempts if any did),
@@ -910,17 +911,25 @@ func (s *Service) deleteUserAccountAttempt(ctx context.Context, targetID int64) 
 	// Tier 1 -> Tier 2: Lock ALL touched posts in ONE strictly-ascending id ASC FOR UPDATE pass
 	// BEFORE deleting any likes/bookmarks or mutating any posts rows, clear outgoing & incoming
 	// likes/bookmarks/post_mentions while holding posts FOR UPDATE, reconcile surviving post
-	// counters, soft-delete owned live posts, cascade-delete other users' bare reposts targeting
-	// owned posts, and explicitly NULL out ON DELETE SET NULL FK columns on surviving posts.
-	affectedPostIDs, cascadedReposts, ownedPostIDs, err := reconcileAndCascadePostsTx(ctx, tx, targetID)
+	// counters, soft-delete owned live posts and other users' bare reposts targeting owned posts,
+	// and explicitly NULL out ON DELETE SET NULL FK columns on surviving posts. Hard-deletion of
+	// allRepostIDs is deferred until Tier 6 (after Tier 5 users locks and Tier 6 notifications/reports
+	// cleanup) so post deletion never cascades to Tier 6 tables before Tier 5.
+	affectedPostIDs, cascadedReposts, ownedPostIDs, allRepostIDs, err := reconcileAndCascadePostsTx(ctx, tx, targetID)
 	if err != nil {
 		return deleteUserCommitResult{}, false, fmt.Errorf("reconcile and cascade posts before delete: %w", err)
 	}
+	deletedPostIDs := make([]int64, 0, len(ownedPostIDs)+len(allRepostIDs))
+	deletedPostIDs = append(deletedPostIDs, ownedPostIDs...)
+	deletedPostIDs = append(deletedPostIDs, allRepostIDs...)
+	if len(deletedPostIDs) > 0 {
+		slices.Sort(deletedPostIDs)
+	}
 
-	// Tier 3: Lock ALL touched poll_options (from targetID's votes AND targetID's owned polls)
+	// Tier 3: Lock ALL touched poll_options (from targetID's votes AND deleted posts' polls)
 	// in ONE strictly-ascending id ASC FOR UPDATE pass BEFORE deleting poll_votes and decrementing
 	// surviving poll_options.vote_count.
-	lockedPollOptionIDs, affectedPollPostIDs, err := reconcilePollsTx(ctx, tx, targetID, ownedPostIDs)
+	lockedPollOptionIDs, affectedPollPostIDs, err := reconcilePollsTx(ctx, tx, targetID, deletedPostIDs)
 	if err != nil {
 		return deleteUserCommitResult{}, false, fmt.Errorf("reconcile poll_options vote_count before delete: %w", err)
 	}
@@ -928,9 +937,9 @@ func (s *Service) deleteUserAccountAttempt(ctx context.Context, targetID int64) 
 		affectedPostIDs = appendUniqueInt64(affectedPostIDs, affectedPollPostIDs...)
 	}
 
-	// Tier 4: Lock ALL touched lists (both owned by targetID AND lists containing targetID) in
-	// id ASC FOR UPDATE order, reconcile surviving lists' member_count, and explicitly DELETE
-	// targetID's own lists right here (cascading list_members/user_pinned_lists before Tier 5).
+	// Tier 4: Lock ALL touched lists (owned by targetID, containing targetID, OR pinned by targetID)
+	// in id ASC FOR UPDATE order, delete targetID's pinned list rows, reconcile surviving lists'
+	// member_count, and explicitly DELETE targetID's own lists right here (before Tier 5).
 	// Do the exact same for starter_packs.
 	if err := reconcileListsTx(ctx, tx, targetID); err != nil {
 		return deleteUserCommitResult{}, false, fmt.Errorf("reconcile lists before delete: %w", err)
@@ -1044,7 +1053,7 @@ func (s *Service) deleteUserAccountAttempt(ctx context.Context, targetID int64) 
 	// Now that no concurrent transaction can acquire FK FOR KEY SHARE on users(targetID) to insert
 	// new rows referencing targetID, verify zero unreconciled rows snuck into the Tier 1..4 -> Tier 5
 	// micro-window. If any exist, roll back cleanly and retry from Tier 1.
-	dirty, err := hasUnreconciledUserRowsTx(ctx, tx, targetID, ownedPostIDs, lockedPollOptionIDs)
+	dirty, err := hasUnreconciledUserRowsTx(ctx, tx, targetID, ownedPostIDs, allRepostIDs, lockedPollOptionIDs)
 	if err != nil {
 		return deleteUserCommitResult{}, false, fmt.Errorf("verify user deletion completeness: %w", err)
 	}
@@ -1052,22 +1061,12 @@ func (s *Service) deleteUserAccountAttempt(ctx context.Context, targetID int64) 
 		return deleteUserCommitResult{}, true, nil
 	}
 
-	// Tier 6: Atomically delete active FOLLOW edges involving targetID before decrementing surviving users' counters.
-	followerIDs, followingIDs, err := deleteActiveFollowEdgesTx(ctx, tx, targetID)
+	// Tier 6a: Lock ALL flock_edges touching targetID (FOLLOW, BLOCK, MUTE, active and inactive) in
+	// deterministic PK (source_id, edge_type, destination_id) ASC order, collect active follow/block/mute
+	// peers, and delete them explicitly so concurrent DeleteUserAccount calls never deadlock on FK cascades.
+	followerIDs, followingIDs, blockMutePeerIDs, err := deleteAllFlockEdgesTx(ctx, tx, targetID)
 	if err != nil {
-		return deleteUserCommitResult{}, false, fmt.Errorf("delete active follow edges before delete: %w", err)
-	}
-
-	// Collect all peers sharing an active BLOCK or MUTE edge with targetID so their flock:excluded cache is evicted.
-	blockMutePeerIDs, err := queryInt64ListTx(ctx, tx, `
-		SELECT DISTINCT CASE WHEN source_id = $1 THEN destination_id ELSE source_id END
-		FROM flock_edges
-		WHERE (source_id = $1 OR destination_id = $1)
-		  AND edge_type IN ('BLOCK', 'MUTE')
-		  AND state = 1
-	`, targetID)
-	if err != nil {
-		return deleteUserCommitResult{}, false, fmt.Errorf("list block/mute peers before delete: %w", err)
+		return deleteUserCommitResult{}, false, fmt.Errorf("delete flock edges before delete: %w", err)
 	}
 
 	// Reconcile surviving users' following_count, follower_count, and post_count in one ascending-ID batch.
@@ -1129,6 +1128,34 @@ func (s *Service) deleteUserAccountAttempt(ctx context.Context, targetID int64) 
 		}
 	}
 
+	// Tier 6b-6e: Lock and clean all remaining multi-FK Tier 6 tables in fixed global table order
+	// and deterministic PK ASC order before deferred post deletion and DELETE FROM users.
+	if err := cleanFollowRequestsTx(ctx, tx, targetID); err != nil {
+		return deleteUserCommitResult{}, false, err
+	}
+	if err := cleanDMConversationsTx(ctx, tx, targetID); err != nil {
+		return deleteUserCommitResult{}, false, err
+	}
+	if err := cleanNotificationsTx(ctx, tx, targetID, deletedPostIDs); err != nil {
+		return deleteUserCommitResult{}, false, err
+	}
+	if err := cleanReportsTx(ctx, tx, targetID, deletedPostIDs); err != nil {
+		return deleteUserCommitResult{}, false, err
+	}
+
+	// Deferred Tier 6 hard-delete of other users' cascaded bare reposts (already locked FOR UPDATE
+	// in Tier 1 and soft-deleted, with all notifications/reports already cleaned above).
+	if len(allRepostIDs) > 0 && len(deletedPostIDs) > 0 {
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM posts
+			WHERE id = ANY($1::bigint[])
+			  AND author_id <> $2
+			  AND repost_of_id = ANY($3::bigint[])
+		`, allRepostIDs, targetID, deletedPostIDs); err != nil {
+			return deleteUserCommitResult{}, false, fmt.Errorf("delete cascaded bare reposts: %w", err)
+		}
+	}
+
 	sessionHashes, err := deleteUserSessionsTx(ctx, tx, targetID)
 	if err != nil {
 		return deleteUserCommitResult{}, false, fmt.Errorf("revoke sessions before delete: %w", err)
@@ -1173,34 +1200,239 @@ func listActiveFollowPeersTx(ctx context.Context, tx pgx.Tx, userID int64) ([]in
 	`, userID)
 }
 
-func deleteActiveFollowEdgesTx(ctx context.Context, tx pgx.Tx, targetID int64) (followerIDs, followingIDs []int64, err error) {
+func deleteAllFlockEdgesTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	targetID int64,
+) (followerIDs, followingIDs, blockMutePeerIDs []int64, err error) {
 	rows, err := tx.Query(ctx, `
-		DELETE FROM flock_edges
-		WHERE (source_id = $1 OR destination_id = $1)
-		  AND edge_type = 'FOLLOW'
-		  AND state = 1
-		RETURNING source_id, destination_id
+		SELECT source_id, edge_type, destination_id, state
+		FROM flock_edges
+		WHERE source_id = $1 OR destination_id = $1
+		ORDER BY source_id ASC, edge_type ASC, destination_id ASC
+		FOR UPDATE
 	`, targetID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	defer rows.Close()
 
+	var (
+		edgeCount     int
+		blockMuteSeen map[int64]struct{}
+	)
 	for rows.Next() {
-		var srcID, dstID int64
-		if scanErr := rows.Scan(&srcID, &dstID); scanErr != nil {
-			return nil, nil, scanErr
+		var (
+			srcID    int64
+			edgeType string
+			dstID    int64
+			state    int16
+		)
+		if scanErr := rows.Scan(&srcID, &edgeType, &dstID, &state); scanErr != nil {
+			return nil, nil, nil, scanErr
 		}
-		if dstID == targetID {
-			followerIDs = append(followerIDs, srcID)
-		} else if srcID == targetID {
-			followingIDs = append(followingIDs, dstID)
+		edgeCount++
+		if state != 1 {
+			continue
+		}
+		switch edgeType {
+		case "FOLLOW":
+			if dstID == targetID {
+				followerIDs = append(followerIDs, srcID)
+			} else if srcID == targetID {
+				followingIDs = append(followingIDs, dstID)
+			}
+		case "BLOCK", "MUTE":
+			peerID := srcID
+			if srcID == targetID {
+				peerID = dstID
+			}
+			if peerID > 0 && peerID != targetID {
+				if blockMuteSeen == nil {
+					blockMuteSeen = make(map[int64]struct{})
+				}
+				if _, ok := blockMuteSeen[peerID]; !ok {
+					blockMuteSeen[peerID] = struct{}{}
+					blockMutePeerIDs = append(blockMutePeerIDs, peerID)
+				}
+			}
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return followerIDs, followingIDs, nil
+	rows.Close()
+
+	if edgeCount > 0 {
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM flock_edges
+			WHERE source_id = $1 OR destination_id = $1
+		`, targetID); err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	return followerIDs, followingIDs, blockMutePeerIDs, nil
+}
+
+func cleanFollowRequestsTx(ctx context.Context, tx pgx.Tx, targetID int64) error {
+	tag, err := tx.Exec(ctx, `
+		SELECT requester_id, target_id
+		FROM follow_requests
+		WHERE requester_id = $1 OR target_id = $1
+		ORDER BY requester_id ASC, target_id ASC
+		FOR UPDATE
+	`, targetID)
+	if err != nil {
+		return fmt.Errorf("lock follow_requests before delete: %w", err)
+	}
+	if tag.RowsAffected() > 0 {
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM follow_requests
+			WHERE requester_id = $1 OR target_id = $1
+		`, targetID); err != nil {
+			return fmt.Errorf("delete follow_requests before delete: %w", err)
+		}
+	}
+	return nil
+}
+
+func cleanDMConversationsTx(ctx context.Context, tx pgx.Tx, targetID int64) error {
+	tag, err := tx.Exec(ctx, `
+		SELECT id
+		FROM dm_conversations
+		WHERE user_a_id = $1 OR user_b_id = $1
+		ORDER BY id ASC
+		FOR UPDATE
+	`, targetID)
+	if err != nil {
+		return fmt.Errorf("lock dm_conversations before delete: %w", err)
+	}
+	if tag.RowsAffected() > 0 {
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM dm_conversations
+			WHERE user_a_id = $1 OR user_b_id = $1
+		`, targetID); err != nil {
+			return fmt.Errorf("delete dm_conversations before delete: %w", err)
+		}
+	}
+	return nil
+}
+
+func cleanNotificationsTx(ctx context.Context, tx pgx.Tx, targetID int64, deletedPostIDs []int64) error {
+	if len(deletedPostIDs) > 0 {
+		tag, err := tx.Exec(ctx, `
+			SELECT id
+			FROM notifications
+			WHERE recipient_id = $1
+			   OR actor_id = $1
+			   OR post_id = ANY($2::bigint[])
+			ORDER BY id ASC
+			FOR UPDATE
+		`, targetID, deletedPostIDs)
+		if err != nil {
+			return fmt.Errorf("lock notifications before delete: %w", err)
+		}
+		if tag.RowsAffected() > 0 {
+			if _, err := tx.Exec(ctx, `
+				DELETE FROM notifications
+				WHERE recipient_id = $1
+				   OR actor_id = $1
+				   OR post_id = ANY($2::bigint[])
+			`, targetID, deletedPostIDs); err != nil {
+				return fmt.Errorf("delete notifications before delete: %w", err)
+			}
+		}
+		return nil
+	}
+
+	tag, err := tx.Exec(ctx, `
+		SELECT id
+		FROM notifications
+		WHERE recipient_id = $1
+		   OR actor_id = $1
+		ORDER BY id ASC
+		FOR UPDATE
+	`, targetID)
+	if err != nil {
+		return fmt.Errorf("lock notifications before delete: %w", err)
+	}
+	if tag.RowsAffected() > 0 {
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM notifications
+			WHERE recipient_id = $1
+			   OR actor_id = $1
+		`, targetID); err != nil {
+			return fmt.Errorf("delete notifications before delete: %w", err)
+		}
+	}
+	return nil
+}
+
+func cleanReportsTx(ctx context.Context, tx pgx.Tx, targetID int64, deletedPostIDs []int64) error {
+	if len(deletedPostIDs) > 0 {
+		tag, err := tx.Exec(ctx, `
+			SELECT id
+			FROM reports
+			WHERE reporter_id = $1
+			   OR target_user_id = $1
+			   OR resolved_by = $1
+			   OR target_post_id = ANY($2::bigint[])
+			ORDER BY id ASC
+			FOR UPDATE
+		`, targetID, deletedPostIDs)
+		if err != nil {
+			return fmt.Errorf("lock reports before delete: %w", err)
+		}
+		if tag.RowsAffected() > 0 {
+			if _, err := tx.Exec(ctx, `
+				DELETE FROM reports
+				WHERE reporter_id = $1
+				   OR target_user_id = $1
+			`, targetID); err != nil {
+				return fmt.Errorf("delete reports before delete: %w", err)
+			}
+			if _, err := tx.Exec(ctx, `
+				UPDATE reports
+				SET resolved_by    = CASE WHEN resolved_by = $1 THEN NULL ELSE resolved_by END,
+				    target_post_id = CASE WHEN target_post_id = ANY($2::bigint[]) THEN NULL ELSE target_post_id END
+				WHERE resolved_by = $1
+				   OR target_post_id = ANY($2::bigint[])
+			`, targetID, deletedPostIDs); err != nil {
+				return fmt.Errorf("clear report references before delete: %w", err)
+			}
+		}
+		return nil
+	}
+
+	tag, err := tx.Exec(ctx, `
+		SELECT id
+		FROM reports
+		WHERE reporter_id = $1
+		   OR target_user_id = $1
+		   OR resolved_by = $1
+		ORDER BY id ASC
+		FOR UPDATE
+	`, targetID)
+	if err != nil {
+		return fmt.Errorf("lock reports before delete: %w", err)
+	}
+	if tag.RowsAffected() > 0 {
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM reports
+			WHERE reporter_id = $1
+			   OR target_user_id = $1
+		`, targetID); err != nil {
+			return fmt.Errorf("delete reports before delete: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE reports
+			SET resolved_by = NULL
+			WHERE resolved_by = $1
+		`, targetID); err != nil {
+			return fmt.Errorf("clear report resolver references before delete: %w", err)
+		}
+	}
+	return nil
 }
 
 type ownedPostRow struct {
@@ -1242,7 +1474,8 @@ type cascadedRepostRow struct {
 }
 
 // listCascadedRepostRowsTx returns all other users' bare reposts targeting ownedIDs
-// (including transitive repost-of-repost chains) that will be hard-deleted in Tier 1.
+// (including transitive repost-of-repost chains) that are locked and soft-deleted in Tier 1
+// and hard-deleted in Tier 6 after notifications/reports cleanup.
 func listCascadedRepostRowsTx(ctx context.Context, tx pgx.Tx, targetID int64, ownedIDs []int64) ([]cascadedRepostRow, error) {
 	if len(ownedIDs) == 0 {
 		return nil, nil
@@ -1311,14 +1544,15 @@ func listReferencingPostIDsTx(ctx context.Context, tx pgx.Tx, targetID int64, de
 // micro-window before locking), then deletes targetID's outgoing likes/bookmarks/post_mentions,
 // clears other users' likes/bookmarks/post_mentions on targetID's posts and cascaded bare reposts,
 // soft-deletes owned live posts, reconciles surviving live post counters, soft-deletes other users'
-// bare reposts targeting owned posts, explicitly NULLs out ON DELETE SET NULL FK columns on all
-// surviving posts referencing owned posts or cascaded bare reposts, and hard-deletes the cascaded
-// bare reposts.
+// bare reposts targeting owned posts, and explicitly NULLs out ON DELETE SET NULL FK columns on all
+// surviving posts referencing owned posts or cascaded bare reposts. It returns allRepostIDs so the
+// caller defers their hard-deletion until Tier 6 (after Tier 5 users locks and Tier 6 notifications/
+// reports cleanup), preventing post deletion from locking Tier 6 tables before Tier 5.
 func reconcileAndCascadePostsTx(
 	ctx context.Context,
 	tx pgx.Tx,
 	targetID int64,
-) ([]int64, []cascadedRepost, []int64, error) {
+) ([]int64, []cascadedRepost, []int64, []int64, error) {
 	const maxPostLockAttempts = 16
 	var (
 		ownedAllIDs      []int64
@@ -1331,7 +1565,7 @@ func reconcileAndCascadePostsTx(
 
 	for attempt := 0; attempt < maxPostLockAttempts; attempt++ {
 		if _, err := tx.Exec(ctx, `SAVEPOINT before_post_locks`); err != nil {
-			return nil, nil, nil, fmt.Errorf("create post-lock savepoint: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("create post-lock savepoint: %w", err)
 		}
 
 		// Read-only pre-scan (zero row locks) of ALL posts that will be read-locked or mutated:
@@ -1342,20 +1576,20 @@ func reconcileAndCascadePostsTx(
 		//  e. ALL other users' posts referencing targetID, targetID's owned posts, or cascaded bare reposts
 		ownedRows, err := listOwnedPostRowsTx(ctx, tx, targetID)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("pre-scan owned posts: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("pre-scan owned posts: %w", err)
 		}
 
 		scanLikePostIDs, err := queryInt64ListTx(ctx, tx, `SELECT post_id FROM likes WHERE user_id = $1`, targetID)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("pre-scan liked posts: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("pre-scan liked posts: %w", err)
 		}
 		scanBookmarkPostIDs, err := queryInt64ListTx(ctx, tx, `SELECT post_id FROM bookmarks WHERE user_id = $1`, targetID)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("pre-scan bookmarked posts: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("pre-scan bookmarked posts: %w", err)
 		}
 		scanMentionPostIDs, err := queryInt64ListTx(ctx, tx, `SELECT post_id FROM post_mentions WHERE mentioned_user_id = $1`, targetID)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("pre-scan mentioned posts: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("pre-scan mentioned posts: %w", err)
 		}
 
 		lockSet := make(map[int64]struct{}, len(ownedRows)*2+len(scanLikePostIDs)+len(scanBookmarkPostIDs)+len(scanMentionPostIDs))
@@ -1395,7 +1629,7 @@ func reconcileAndCascadePostsTx(
 
 		scanCascadedReposts, err := listCascadedRepostRowsTx(ctx, tx, targetID, scanOwnedIDs)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("pre-scan cascaded reposts: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("pre-scan cascaded reposts: %w", err)
 		}
 		scanDeletedPostIDs := make([]int64, 0, len(scanOwnedIDs)+len(scanCascadedReposts))
 		scanDeletedPostIDs = append(scanDeletedPostIDs, scanOwnedIDs...)
@@ -1408,7 +1642,7 @@ func reconcileAndCascadePostsTx(
 
 		scanRefPostIDs, err := listReferencingPostIDsTx(ctx, tx, targetID, scanDeletedPostIDs)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("pre-scan referencing posts: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("pre-scan referencing posts: %w", err)
 		}
 		for _, pid := range scanRefPostIDs {
 			if pid > 0 {
@@ -1434,7 +1668,7 @@ func reconcileAndCascadePostsTx(
 				FOR UPDATE
 			`, lockIDs)
 			if err != nil {
-				return nil, nil, nil, fmt.Errorf("lock touched posts in ascending order: %w", err)
+				return nil, nil, nil, nil, fmt.Errorf("lock touched posts in ascending order: %w", err)
 			}
 			for _, pid := range lockedPostIDs {
 				lockedMap[pid] = struct{}{}
@@ -1444,7 +1678,7 @@ func reconcileAndCascadePostsTx(
 		// Re-check under the held FOR UPDATE locks that ALL of (a)-(e) are covered with zero missing IDs.
 		curOwnedRows, err := listOwnedPostRowsTx(ctx, tx, targetID)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("re-check owned posts under lock: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("re-check owned posts under lock: %w", err)
 		}
 
 		missing := false
@@ -1486,7 +1720,7 @@ func reconcileAndCascadePostsTx(
 		if !missing {
 			curLikePostIDs, err := queryInt64ListTx(ctx, tx, `SELECT post_id FROM likes WHERE user_id = $1`, targetID)
 			if err != nil {
-				return nil, nil, nil, fmt.Errorf("re-check liked posts under lock: %w", err)
+				return nil, nil, nil, nil, fmt.Errorf("re-check liked posts under lock: %w", err)
 			}
 			for _, pid := range curLikePostIDs {
 				if pid > 0 {
@@ -1501,7 +1735,7 @@ func reconcileAndCascadePostsTx(
 		if !missing {
 			curBookmarkPostIDs, err := queryInt64ListTx(ctx, tx, `SELECT post_id FROM bookmarks WHERE user_id = $1`, targetID)
 			if err != nil {
-				return nil, nil, nil, fmt.Errorf("re-check bookmarked posts under lock: %w", err)
+				return nil, nil, nil, nil, fmt.Errorf("re-check bookmarked posts under lock: %w", err)
 			}
 			for _, pid := range curBookmarkPostIDs {
 				if pid > 0 {
@@ -1516,7 +1750,7 @@ func reconcileAndCascadePostsTx(
 		if !missing {
 			curMentionPostIDs, err := queryInt64ListTx(ctx, tx, `SELECT post_id FROM post_mentions WHERE mentioned_user_id = $1`, targetID)
 			if err != nil {
-				return nil, nil, nil, fmt.Errorf("re-check mentioned posts under lock: %w", err)
+				return nil, nil, nil, nil, fmt.Errorf("re-check mentioned posts under lock: %w", err)
 			}
 			for _, pid := range curMentionPostIDs {
 				if pid > 0 {
@@ -1535,7 +1769,7 @@ func reconcileAndCascadePostsTx(
 		if !missing {
 			curCascadedReposts, err := listCascadedRepostRowsTx(ctx, tx, targetID, curOwnedAll)
 			if err != nil {
-				return nil, nil, nil, fmt.Errorf("re-check cascaded reposts under lock: %w", err)
+				return nil, nil, nil, nil, fmt.Errorf("re-check cascaded reposts under lock: %w", err)
 			}
 			for _, r := range curCascadedReposts {
 				if r.id > 0 {
@@ -1557,7 +1791,7 @@ func reconcileAndCascadePostsTx(
 			curDeletedPostIDs = append(curDeletedPostIDs, curAllReposts...)
 			curRefPostIDs, err := listReferencingPostIDsTx(ctx, tx, targetID, curDeletedPostIDs)
 			if err != nil {
-				return nil, nil, nil, fmt.Errorf("re-check referencing posts under lock: %w", err)
+				return nil, nil, nil, nil, fmt.Errorf("re-check referencing posts under lock: %w", err)
 			}
 			for _, pid := range curRefPostIDs {
 				if pid > 0 {
@@ -1571,13 +1805,13 @@ func reconcileAndCascadePostsTx(
 
 		if missing {
 			if _, err := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT before_post_locks`); err != nil {
-				return nil, nil, nil, fmt.Errorf("rollback to post-lock savepoint: %w", err)
+				return nil, nil, nil, nil, fmt.Errorf("rollback to post-lock savepoint: %w", err)
 			}
 			continue
 		}
 
 		if _, err := tx.Exec(ctx, `RELEASE SAVEPOINT before_post_locks`); err != nil {
-			return nil, nil, nil, fmt.Errorf("release post-lock savepoint: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("release post-lock savepoint: %w", err)
 		}
 		ownedAllIDs = curOwnedAll
 		liveOwnedIDs = curLiveOwned
@@ -1588,7 +1822,7 @@ func reconcileAndCascadePostsTx(
 		break
 	}
 	if !lockedAll {
-		return nil, nil, nil, fmt.Errorf("lock touched posts: exceeded %d retries due to concurrent post updates", maxPostLockAttempts)
+		return nil, nil, nil, nil, fmt.Errorf("lock touched posts: exceeded %d retries due to concurrent post updates", maxPostLockAttempts)
 	}
 
 	type postDelta struct {
@@ -1618,7 +1852,7 @@ func reconcileAndCascadePostsTx(
 			RETURNING post_id
 		`, targetID, lockedAllPostIDs)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("delete likes before user delete: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("delete likes before user delete: %w", err)
 		}
 		for _, pid := range likedPostIDs {
 			if pid > 0 {
@@ -1633,7 +1867,7 @@ func reconcileAndCascadePostsTx(
 			RETURNING post_id
 		`, targetID, lockedAllPostIDs)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("delete bookmarks before user delete: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("delete bookmarks before user delete: %w", err)
 		}
 		for _, pid := range bookmarkedPostIDs {
 			if pid > 0 {
@@ -1646,7 +1880,7 @@ func reconcileAndCascadePostsTx(
 			WHERE mentioned_user_id = $1
 			  AND post_id = ANY($2::bigint[])
 		`, targetID, lockedAllPostIDs); err != nil {
-			return nil, nil, nil, fmt.Errorf("delete incoming post_mentions before user delete: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("delete incoming post_mentions before user delete: %w", err)
 		}
 	}
 
@@ -1659,13 +1893,13 @@ func reconcileAndCascadePostsTx(
 	if len(deletedPostIDs) > 0 {
 		slices.Sort(deletedPostIDs)
 		if _, err := tx.Exec(ctx, `DELETE FROM likes WHERE post_id = ANY($1::bigint[])`, deletedPostIDs); err != nil {
-			return nil, nil, nil, fmt.Errorf("clear likes on owned posts before user delete: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("clear likes on owned posts before user delete: %w", err)
 		}
 		if _, err := tx.Exec(ctx, `DELETE FROM bookmarks WHERE post_id = ANY($1::bigint[])`, deletedPostIDs); err != nil {
-			return nil, nil, nil, fmt.Errorf("clear bookmarks on owned posts before user delete: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("clear bookmarks on owned posts before user delete: %w", err)
 		}
 		if _, err := tx.Exec(ctx, `DELETE FROM post_mentions WHERE post_id = ANY($1::bigint[])`, deletedPostIDs); err != nil {
-			return nil, nil, nil, fmt.Errorf("clear post_mentions on owned posts before user delete: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("clear post_mentions on owned posts before user delete: %w", err)
 		}
 	}
 
@@ -1682,13 +1916,13 @@ func reconcileAndCascadePostsTx(
 			RETURNING in_reply_to_post_id, repost_of_id, quote_of_id
 		`, liveOwnedIDs, targetID)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("soft-delete owned posts: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("soft-delete owned posts: %w", err)
 		}
 		for rows.Next() {
 			var replyTo, repostOf, quoteOf *int64
 			if scanErr := rows.Scan(&replyTo, &repostOf, &quoteOf); scanErr != nil {
 				rows.Close()
-				return nil, nil, nil, scanErr
+				return nil, nil, nil, nil, scanErr
 			}
 			if replyTo != nil && *replyTo > 0 {
 				getDelta(*replyTo).replyDec++
@@ -1702,7 +1936,7 @@ func reconcileAndCascadePostsTx(
 		}
 		if err := rows.Err(); err != nil {
 			rows.Close()
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		rows.Close()
 	}
@@ -1747,7 +1981,7 @@ func reconcileAndCascadePostsTx(
 			RETURNING p.id
 		`, postIDs, likeDecs, bookmarkDecs, replyDecs, repostDecs, quoteDecs, targetID)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("decrement surviving posts counters: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("decrement surviving posts counters: %w", err)
 		}
 	}
 
@@ -1765,27 +1999,27 @@ func reconcileAndCascadePostsTx(
 			RETURNING id, author_id
 		`, liveRepostIDs, targetID)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("soft-delete cascaded bare reposts: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("soft-delete cascaded bare reposts: %w", err)
 		}
 		for rows.Next() {
 			var cr cascadedRepost
 			if scanErr := rows.Scan(&cr.PostID, &cr.ReposterID); scanErr != nil {
 				rows.Close()
-				return nil, nil, nil, scanErr
+				return nil, nil, nil, nil, scanErr
 			}
 			cascadedReposts = append(cascadedReposts, cr)
 		}
 		if err := rows.Err(); err != nil {
 			rows.Close()
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		rows.Close()
 	}
 
 	// Explicitly NULL out ON DELETE SET NULL FK columns on surviving locked posts (both live and
 	// soft-deleted, including 2nd-hop replies/quotes targeting cascaded bare reposts) BEFORE
-	// hard-deleting allRepostIDs so neither DELETE FROM posts nor Tier 5's DELETE FROM users ever
-	// triggers unlocked ON DELETE SET NULL updates and every modified surviving post is evicted from Redis.
+	// Tier 6 hard-deletes allRepostIDs and users so neither DELETE ever triggers unlocked
+	// ON DELETE SET NULL updates and every modified surviving post is evicted from Redis.
 	if len(lockedAllPostIDs) > 0 {
 		var (
 			nulledPostIDs []int64
@@ -1818,29 +2052,18 @@ func reconcileAndCascadePostsTx(
 			`, lockedAllPostIDs, targetID)
 		}
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("clear fk references on surviving posts: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("clear fk references on surviving posts: %w", err)
 		}
 		if len(nulledPostIDs) > 0 {
 			affectedPostIDs = appendUniqueInt64(affectedPostIDs, nulledPostIDs...)
 		}
 	}
 
-	// Hard-delete all other users' bare reposts targeting owned posts (transitively, live &
-	// previously soft-deleted, all locked FOR UPDATE in Tier 1) right here so DELETE FROM users
-	// never cascades to posts in Tier 5.
-	if len(allRepostIDs) > 0 && len(deletedPostIDs) > 0 {
+	if len(allRepostIDs) > 0 {
 		slices.Sort(allRepostIDs)
-		if _, err := tx.Exec(ctx, `
-			DELETE FROM posts
-			WHERE id = ANY($1::bigint[])
-			  AND author_id <> $2
-			  AND repost_of_id = ANY($3::bigint[])
-		`, allRepostIDs, targetID, deletedPostIDs); err != nil {
-			return nil, nil, nil, fmt.Errorf("delete cascaded bare reposts: %w", err)
-		}
 	}
 
-	return affectedPostIDs, cascadedReposts, ownedAllIDs, nil
+	return affectedPostIDs, cascadedReposts, ownedAllIDs, allRepostIDs, nil
 }
 
 // reconcilePollsTx implements Tier 3 (poll_options id ASC FOR UPDATE -> poll_votes):
@@ -1996,10 +2219,11 @@ func reconcilePollsTx(
 	return lockedPollOptionIDs, affectedPollPostIDs, nil
 }
 
-// reconcileListsTx implements Tier 4 for lists: locks ALL lists owned by targetID OR containing
-// targetID as a member in ONE ascending id ASC FOR UPDATE pass, reconciles surviving lists'
-// member_count, and explicitly deletes targetID's own lists right here (cascading list_members
-// and user_pinned_lists while holding lists FOR UPDATE, before locking users in Tier 5).
+// reconcileListsTx implements Tier 4 for lists: locks ALL lists owned by targetID, containing
+// targetID as a member, OR pinned by targetID in ONE ascending id ASC FOR UPDATE pass, deletes
+// targetID's user_pinned_lists rows, reconciles surviving lists' member_count, and explicitly
+// deletes targetID's own lists right here (cascading list_members and other users'
+// user_pinned_lists while holding lists FOR UPDATE, before locking users in Tier 5).
 func reconcileListsTx(ctx context.Context, tx pgx.Tx, targetID int64) error {
 	const maxListLockAttempts = 8
 	var (
@@ -2013,6 +2237,8 @@ func reconcileListsTx(ctx context.Context, tx pgx.Tx, targetID int64) error {
 			SELECT id FROM lists WHERE owner_id = $1
 			UNION
 			SELECT list_id FROM list_members WHERE user_id = $1
+			UNION
+			SELECT list_id FROM user_pinned_lists WHERE user_id = $1
 		`, targetID)
 		if err != nil {
 			return nil, err
@@ -2092,6 +2318,20 @@ func reconcileListsTx(ctx context.Context, tx pgx.Tx, targetID int64) error {
 	}
 	if !lockedAll {
 		return fmt.Errorf("lock lists: exceeded %d retries due to concurrent list updates", maxListLockAttempts)
+	}
+
+	allLockedListIDs := make([]int64, 0, len(lockedOwnedListIDs)+len(lockedSurvivingListIDs))
+	allLockedListIDs = append(allLockedListIDs, lockedOwnedListIDs...)
+	allLockedListIDs = append(allLockedListIDs, lockedSurvivingListIDs...)
+	if len(allLockedListIDs) > 0 {
+		slices.Sort(allLockedListIDs)
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM user_pinned_lists
+			WHERE user_id = $1
+			  AND list_id = ANY($2::bigint[])
+		`, targetID, allLockedListIDs); err != nil {
+			return fmt.Errorf("delete pinned lists: %w", err)
+		}
 	}
 
 	if len(lockedSurvivingListIDs) > 0 {
@@ -2256,40 +2496,48 @@ func reconcileStarterPacksTx(ctx context.Context, tx pgx.Tx, targetID int64) err
 
 // hasUnreconciledUserRowsTx runs after users(targetID) is locked FOR UPDATE in Tier 5 and
 // returns true if any unreconciled post, like, bookmark, post_mention, poll vote/option,
-// list/member, or starter pack/member snuck into the Tier 1..4 -> Tier 5 micro-window.
+// list/member/pinned-list, or starter pack/member snuck into the Tier 1..4 -> Tier 5 micro-window.
 func hasUnreconciledUserRowsTx(
 	ctx context.Context,
 	tx pgx.Tx,
 	targetID int64,
 	ownedPostIDs []int64,
+	allRepostIDs []int64,
 	lockedPollOptionIDs []int64,
 ) (bool, error) {
 	owned := nonNilInt64Slice(ownedPostIDs)
+	reposts := nonNilInt64Slice(allRepostIDs)
+	deletedPosts := make([]int64, 0, len(owned)+len(reposts))
+	deletedPosts = append(deletedPosts, owned...)
+	deletedPosts = append(deletedPosts, reposts...)
 	lockedOpts := nonNilInt64Slice(lockedPollOptionIDs)
 	var dirty bool
 	err := tx.QueryRow(ctx, `
 		SELECT
-			EXISTS (SELECT 1 FROM likes WHERE user_id = $1 OR post_id = ANY($2::bigint[]))
-			OR EXISTS (SELECT 1 FROM bookmarks WHERE user_id = $1 OR post_id = ANY($2::bigint[]))
-			OR EXISTS (SELECT 1 FROM post_mentions WHERE mentioned_user_id = $1 OR post_id = ANY($2::bigint[]))
+			EXISTS (SELECT 1 FROM likes WHERE user_id = $1 OR post_id = ANY($4::bigint[]))
+			OR EXISTS (SELECT 1 FROM bookmarks WHERE user_id = $1 OR post_id = ANY($4::bigint[]))
+			OR EXISTS (SELECT 1 FROM post_mentions WHERE mentioned_user_id = $1 OR post_id = ANY($4::bigint[]))
 			OR EXISTS (SELECT 1 FROM posts WHERE author_id = $1 AND (deleted_at IS NULL OR NOT (id = ANY($2::bigint[]))))
+			OR EXISTS (SELECT 1 FROM posts WHERE id = ANY($3::bigint[]) AND deleted_at IS NULL)
 			OR EXISTS (
 				SELECT 1 FROM posts
 				WHERE author_id <> $1
+				  AND NOT (id = ANY($3::bigint[]))
 				  AND (
 					  in_reply_to_user_id = $1
-					  OR in_reply_to_post_id = ANY($2::bigint[])
-					  OR quote_of_id = ANY($2::bigint[])
-					  OR repost_of_id = ANY($2::bigint[])
+					  OR in_reply_to_post_id = ANY($4::bigint[])
+					  OR quote_of_id = ANY($4::bigint[])
+					  OR repost_of_id = ANY($4::bigint[])
 				  )
 			)
-			OR EXISTS (SELECT 1 FROM poll_votes WHERE user_id = $1 OR poll_id = ANY($2::bigint[]))
-			OR EXISTS (SELECT 1 FROM poll_options WHERE poll_id = ANY($2::bigint[]) AND NOT (id = ANY($3::bigint[])))
+			OR EXISTS (SELECT 1 FROM poll_votes WHERE user_id = $1 OR poll_id = ANY($4::bigint[]))
+			OR EXISTS (SELECT 1 FROM poll_options WHERE poll_id = ANY($4::bigint[]) AND NOT (id = ANY($5::bigint[])))
 			OR EXISTS (SELECT 1 FROM list_members WHERE user_id = $1)
+			OR EXISTS (SELECT 1 FROM user_pinned_lists WHERE user_id = $1)
 			OR EXISTS (SELECT 1 FROM lists WHERE owner_id = $1)
 			OR EXISTS (SELECT 1 FROM starter_pack_members WHERE user_id = $1)
 			OR EXISTS (SELECT 1 FROM starter_packs WHERE owner_id = $1)
-	`, targetID, owned, lockedOpts).Scan(&dirty)
+	`, targetID, owned, reposts, deletedPosts, lockedOpts).Scan(&dirty)
 	return dirty, err
 }
 

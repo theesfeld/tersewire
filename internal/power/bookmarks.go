@@ -88,8 +88,148 @@ func (s *Service) RenameBookmarkFolder(ctx context.Context, userID, folderID int
 
 // DeleteBookmarkFolder deletes a bookmark folder owned by userID.
 // Existing bookmarks in the folder remain saved with folder_id set to NULL.
+//
+// Enforces the global PostgreSQL lock DAG:
+//
+//	Tier 1 (posts id ASC FOR KEY SHARE) -> Tier 2 (bookmarks post_id ASC) -> Tier 6 (bookmark_folders FOR UPDATE)
+//
+// Pre-clearing bookmarks inside a bounded SAVEPOINT loop before locking and deleting
+// bookmark_folders ensures PostgreSQL's bookmarks_folder_id_fkey ON DELETE SET NULL
+// trigger finds zero rows and never locks Tier 2 bookmarks while holding Tier 6
+// bookmark_folders (which would invert DeleteUserAccount and cause SQLSTATE 40P01).
 func (s *Service) DeleteBookmarkFolder(ctx context.Context, userID, folderID int64) error {
-	tag, err := s.db.Exec(ctx, `
+	// Read-only pre-check (zero locks) so missing or foreign folders immediately return ErrNotFound.
+	var exists int
+	if err := s.db.QueryRow(ctx, `
+		SELECT 1
+		FROM bookmark_folders
+		WHERE id = $1 AND user_id = $2
+	`, folderID, userID).Scan(&exists); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return model.ErrNotFound("Bookmark folder not found")
+		}
+		return fmt.Errorf("lookup bookmark folder for delete: %w", err)
+	}
+
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin delete bookmark folder tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	const maxDeleteFolderAttempts = 8
+	clearedAll := false
+	for attempt := 0; attempt < maxDeleteFolderAttempts; attempt++ {
+		if _, err := tx.Exec(ctx, `SAVEPOINT before_delete_bookmark_folder`); err != nil {
+			return fmt.Errorf("create delete bookmark folder savepoint: %w", err)
+		}
+
+		rows, err := tx.Query(ctx, `
+			SELECT post_id
+			FROM bookmarks
+			WHERE user_id = $1 AND folder_id = $2
+			ORDER BY post_id ASC
+		`, userID, folderID)
+		if err != nil {
+			return fmt.Errorf("discover folder bookmarks: %w", err)
+		}
+		var postIDs []int64
+		for rows.Next() {
+			var pid int64
+			if scanErr := rows.Scan(&pid); scanErr != nil {
+				rows.Close()
+				return fmt.Errorf("scan folder bookmark post id: %w", scanErr)
+			}
+			postIDs = append(postIDs, pid)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return fmt.Errorf("iterate folder bookmark post ids: %w", err)
+		}
+		rows.Close()
+
+		if len(postIDs) > 0 {
+			// Tier 1: lock posts in strict ascending id order BEFORE touching Tier 2 bookmarks.
+			if _, err := tx.Exec(ctx, `
+				SELECT id
+				FROM posts
+				WHERE id = ANY($1::bigint[])
+				ORDER BY id ASC
+				FOR KEY SHARE
+			`, postIDs); err != nil {
+				return fmt.Errorf("lock posts for delete bookmark folder: %w", err)
+			}
+
+			// Tier 2: lock bookmarks in strict ascending post_id order, then detach from folder.
+			if _, err := tx.Exec(ctx, `
+				SELECT post_id
+				FROM bookmarks
+				WHERE user_id = $1
+				  AND folder_id = $2
+				  AND post_id = ANY($3::bigint[])
+				ORDER BY post_id ASC
+				FOR NO KEY UPDATE
+			`, userID, folderID, postIDs); err != nil {
+				return fmt.Errorf("lock bookmarks for delete bookmark folder: %w", err)
+			}
+
+			if _, err := tx.Exec(ctx, `
+				UPDATE bookmarks
+				SET folder_id = NULL
+				WHERE user_id = $1
+				  AND folder_id = $2
+				  AND post_id = ANY($3::bigint[])
+			`, userID, folderID, postIDs); err != nil {
+				return fmt.Errorf("unassign bookmarks for delete bookmark folder: %w", err)
+			}
+		}
+
+		// Tier 6: lock bookmark_folders(folderID) FOR UPDATE so no concurrent AssignBookmarkFolder
+		// can commit a new FK reference to folderID while we verify completeness.
+		var lockedFolderID int64
+		if err := tx.QueryRow(ctx, `
+			SELECT id
+			FROM bookmark_folders
+			WHERE id = $1 AND user_id = $2
+			FOR UPDATE
+		`, folderID, userID).Scan(&lockedFolderID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return model.ErrNotFound("Bookmark folder not found")
+			}
+			return fmt.Errorf("lock bookmark folder for delete: %w", err)
+		}
+
+		// Verify under the held Tier 6 FOR UPDATE lock that no concurrent AssignBookmarkFolder
+		// snuck a bookmark into folderID before we acquired Tier 6. If one did, release all locks
+		// via savepoint and retry from Tier 1 -> Tier 2 -> Tier 6.
+		var remaining bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1
+				FROM bookmarks
+				WHERE user_id = $1 AND folder_id = $2
+			)
+		`, userID, folderID).Scan(&remaining); err != nil {
+			return fmt.Errorf("recheck folder bookmarks for delete: %w", err)
+		}
+		if remaining {
+			if _, err := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT before_delete_bookmark_folder`); err != nil {
+				return fmt.Errorf("rollback delete bookmark folder savepoint: %w", err)
+			}
+			continue
+		}
+
+		if _, err := tx.Exec(ctx, `RELEASE SAVEPOINT before_delete_bookmark_folder`); err != nil {
+			return fmt.Errorf("release delete bookmark folder savepoint: %w", err)
+		}
+		clearedAll = true
+		break
+	}
+	if !clearedAll {
+		return fmt.Errorf("delete bookmark folder: exceeded %d retries due to concurrent bookmark updates", maxDeleteFolderAttempts)
+	}
+
+	tag, err := tx.Exec(ctx, `
 		DELETE FROM bookmark_folders
 		WHERE id = $1 AND user_id = $2
 	`, folderID, userID)
@@ -98,6 +238,10 @@ func (s *Service) DeleteBookmarkFolder(ctx context.Context, userID, folderID int
 	}
 	if tag.RowsAffected() == 0 {
 		return model.ErrNotFound("Bookmark folder not found")
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit delete bookmark folder tx: %w", err)
 	}
 	return nil
 }
@@ -134,7 +278,9 @@ func (s *Service) ListBookmarkFolders(ctx context.Context, userID int64) ([]mode
 }
 
 // AssignBookmarkFolder assigns (or unassigns when folderID is nil) a user's bookmark to a folder.
-// Verifies folder ownership whenever folderID is non-nil.
+// Verifies folder ownership whenever folderID is non-nil and enforces global
+// Tier 1 (posts FOR KEY SHARE) -> Tier 2 (bookmarks) -> Tier 6 (bookmark_folders FK FOR KEY SHARE)
+// lock ordering.
 func (s *Service) AssignBookmarkFolder(ctx context.Context, userID, postID int64, folderID *int64) error {
 	if folderID != nil {
 		if err := s.verifyBookmarkFolderOwnership(ctx, userID, *folderID); err != nil {
@@ -142,16 +288,44 @@ func (s *Service) AssignBookmarkFolder(ctx context.Context, userID, postID int64
 		}
 	}
 
-	tag, err := s.db.Exec(ctx, `
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin assign bookmark folder tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Tier 1: lock posts(postID) FOR KEY SHARE BEFORE updating Tier 2 bookmarks (which fires
+	// FK FOR KEY SHARE on Tier 6 bookmark_folders when folderID is non-nil).
+	var lockedPostID int64
+	if err := tx.QueryRow(ctx, `
+		SELECT id
+		FROM posts
+		WHERE id = $1
+		FOR KEY SHARE
+	`, postID).Scan(&lockedPostID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return model.ErrNotFound("Bookmark not found")
+		}
+		return fmt.Errorf("lock post for assign bookmark folder: %w", err)
+	}
+
+	tag, err := tx.Exec(ctx, `
 		UPDATE bookmarks
 		SET folder_id = $1
 		WHERE user_id = $2 AND post_id = $3
 	`, folderID, userID, postID)
 	if err != nil {
+		if isPgErrCode(err, pgForeignKeyViolation) {
+			return model.ErrNotFound("Bookmark folder not found")
+		}
 		return fmt.Errorf("assign bookmark folder: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
 		return model.ErrNotFound("Bookmark not found")
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit assign bookmark folder tx: %w", err)
 	}
 	return nil
 }
