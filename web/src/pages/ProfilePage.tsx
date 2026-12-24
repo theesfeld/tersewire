@@ -194,6 +194,7 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
 
   const config = useAppStore((s) => s.config);
   const currentUser = useAppStore((s) => s.currentUser);
+  const authChecked = useAppStore((s) => s.authChecked);
   const storeUser = useAppStore((s) => s.usersByHandle[handleLower]);
   const postsById = useAppStore((s) => s.posts);
   const upsertUsers = useAppStore((s) => s.upsertUsers);
@@ -317,10 +318,12 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
   );
 
   useEffect(() => {
+    if (!authChecked) return;
+    if (!currentUserId && config.allow_guest_browsing === false) return;
     const controller = new AbortController();
     void loadProfile(handle, controller.signal);
     return () => controller.abort();
-  }, [handle, currentUserId, loadProfile]);
+  }, [authChecked, config.allow_guest_browsing, handle, currentUserId, loadProfile]);
 
   // Fetch profile tab posts
   const fetchUserPosts = useCallback(
@@ -415,6 +418,8 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
 
   // Trigger posts or followers/following load
   useEffect(() => {
+    if (!authChecked) return;
+    if (!currentUserId && config.allow_guest_browsing === false) return;
     if (!profileUserId || !profileUserHandle || userNotFound) return;
 
     if (isSubView) {
@@ -427,6 +432,9 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
       setPostCursor(undefined);
     }
   }, [
+    authChecked,
+    currentUserId,
+    config.allow_guest_browsing,
     profileUserId,
     profileUserHandle,
     isSubView,

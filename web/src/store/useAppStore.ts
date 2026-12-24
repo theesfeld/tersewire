@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { api, isAPIError } from '../api/client';
 import { timelineStream } from '../api/stream';
+import { clearPendingViews } from '../hooks/useViewTracker';
 import type {
   AccentColor,
   ActiveTag,
@@ -612,68 +613,70 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   bootstrap: async () => {
-    const [configRes, meRes, tagsRes] = await Promise.allSettled([
+    const [configRes, meRes] = await Promise.allSettled([
       api.getConfig(),
       api.getMe(),
-      api.getActiveTags(),
     ]);
 
-    const config: ServerConfig =
+    const nextConfig: ServerConfig =
       configRes.status === 'fulfilled' && configRes.value
         ? { ...DEFAULT_SERVER_CONFIG, ...configRes.value }
         : DEFAULT_SERVER_CONFIG;
 
-    applyDocumentTitle(config);
+    applyDocumentTitle(nextConfig);
 
     // Apply operator-configured default theme/accent when visitor hasn't explicitly chosen one
     let nextTheme: ThemeMode | undefined;
     if (
       !hasStoredTheme() &&
-      config.default_theme &&
-      VALID_THEMES.has(config.default_theme as ThemeMode)
+      nextConfig.default_theme &&
+      VALID_THEMES.has(nextConfig.default_theme as ThemeMode)
     ) {
-      nextTheme = config.default_theme as ThemeMode;
+      nextTheme = nextConfig.default_theme as ThemeMode;
       applyThemeToDocument(nextTheme, false);
     }
 
     let nextAccent: AccentColor | undefined;
     if (
       !hasStoredAccent() &&
-      config.default_accent &&
-      VALID_ACCENTS.has(config.default_accent as AccentColor)
+      nextConfig.default_accent &&
+      VALID_ACCENTS.has(nextConfig.default_accent as AccentColor)
     ) {
-      nextAccent = config.default_accent as AccentColor;
+      nextAccent = nextConfig.default_accent as AccentColor;
       applyAccentToDocument(nextAccent, false);
     }
 
-    const currentUser =
+    const nextUser =
       meRes.status === 'fulfilled' && meRes.value ? meRes.value : null;
 
-    const activeTags =
-      tagsRes.status === 'fulfilled' && Array.isArray(tagsRes.value?.tags)
-        ? tagsRes.value.tags
-        : [];
+    const canFetchActiveTags =
+      nextConfig.setup_completed !== false &&
+      (nextUser !== null || nextConfig.allow_guest_browsing !== false);
 
     set((state) => {
       const usersByHandle = { ...state.usersByHandle };
       const usersById = { ...state.usersById };
-      const normalizedUser = currentUser
-        ? setAuthoritativeSelfInMaps(usersByHandle, usersById, currentUser)
+      const normalizedUser = nextUser
+        ? setAuthoritativeSelfInMaps(usersByHandle, usersById, nextUser)
         : null;
 
       return {
-        config,
+        config: nextConfig,
         ...(nextTheme ? { theme: nextTheme } : {}),
         ...(nextAccent ? { accent: nextAccent } : {}),
         currentUser: normalizedUser,
         authChecked: true,
-        activeTags,
+        ...(canFetchActiveTags ? {} : { activeTags: [] }),
         usersByHandle,
         usersById,
       };
     });
 
-    if (currentUser) {
+    if (canFetchActiveTags) {
+      void get().fetchActiveTags();
+    }
+
+    if (nextUser) {
       api
         .getUnreadNotificationCount()
         .then(({ unread_count }) => {
@@ -683,7 +686,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           // Non-critical during bootstrap
         });
       void get().fetchPinnedLists();
-      if (config.enable_dms !== false) {
+      if (nextConfig.enable_dms !== false) {
         api
           .listDMConversations()
           .then((res) => {
@@ -732,6 +735,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       .getUnreadNotificationCount()
       .then(({ unread_count }) => set({ unreadNotifications: unread_count }))
       .catch(() => {});
+    void get().fetchActiveTags();
     void get().fetchPinnedLists();
     if (get().config.enable_dms !== false) {
       api
@@ -769,6 +773,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       .getUnreadNotificationCount()
       .then(({ unread_count }) => set({ unreadNotifications: unread_count }))
       .catch(() => {});
+    void get().fetchActiveTags();
     void get().fetchPinnedLists();
     if (get().config.enable_dms !== false) {
       api
@@ -802,15 +807,31 @@ export const useAppStore = create<AppState>((set, get) => ({
     });
 
     timelineStream.reconnect();
+    void get().fetchActiveTags();
     void get().fetchPinnedLists();
     return user;
   },
 
   logout: async () => {
+    clearPendingViews();
+
     try {
       await api.logout();
     } catch {
       // Clear local session state even if server session already expired
+    }
+
+    clearPendingViews();
+
+    const fetchedConfig = await api.getConfig().catch(() => null);
+    const latestConfig: ServerConfig = fetchedConfig
+      ? { ...DEFAULT_SERVER_CONFIG, ...fetchedConfig }
+      : get().config;
+    applyDocumentTitle(latestConfig);
+
+    const guestsDisallowed = latestConfig.allow_guest_browsing === false;
+    if (guestsDisallowed) {
+      timelineStream.disconnect();
     }
 
     set((state) => {
@@ -869,11 +890,16 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
 
       return {
+        config: latestConfig,
         currentUser: null,
         unreadNotifications: 0,
         unreadDMs: 0,
+        activeTags: guestsDisallowed ? [] : state.activeTags,
         pinnedLists: [],
-        pendingNewPosts: { following: 0, latest: state.pendingNewPosts.latest },
+        pendingNewPosts: {
+          following: 0,
+          latest: guestsDisallowed ? 0 : state.pendingNewPosts.latest,
+        },
         composeModal: { open: false, replyTo: null, quoteOf: null },
         reportModal: { open: false, targetPost: null, targetUser: null },
         posts,
@@ -882,11 +908,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       };
     });
 
-    if (get().config.allow_guest_browsing === false) {
-      timelineStream.disconnect();
-    } else {
-      timelineStream.reconnect();
-    }
     get().addToast('Signed out');
   },
 
@@ -1463,8 +1484,23 @@ export const useAppStore = create<AppState>((set, get) => ({
   setUnreadDMs: (n) => set({ unreadDMs: Math.max(0, n) }),
 
   fetchActiveTags: async () => {
+    const { config, currentUser } = get();
+    if (
+      config.setup_completed === false ||
+      (!currentUser && config.allow_guest_browsing === false)
+    ) {
+      set({ activeTags: [] });
+      return;
+    }
     try {
       const { tags } = await api.getActiveTags();
+      const latest = get();
+      if (
+        latest.config.setup_completed === false ||
+        (!latest.currentUser && latest.config.allow_guest_browsing === false)
+      ) {
+        return;
+      }
       set({ activeTags: Array.isArray(tags) ? tags : [] });
     } catch {
       // Preserve previously loaded tags on transient network error

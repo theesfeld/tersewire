@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -84,7 +85,7 @@ func (s *Service) GetFollowingMap(ctx context.Context, sourceID int64, targetIDs
 }
 
 // RequestFollow creates an idempotent pending follow request from requesterID to targetID.
-// Rejects self-requests and bidirectional blocks, and is a no-op if already following or pending.
+// Rejects self-requests, suspended targets, and bidirectional blocks, and is a no-op if already following or pending.
 func (s *Service) RequestFollow(ctx context.Context, requesterID, targetID int64) (bool, error) {
 	if requesterID == targetID {
 		return false, model.ErrValidation("Cannot follow yourself")
@@ -98,6 +99,18 @@ func (s *Service) RequestFollow(ctx context.Context, requesterID, targetID int64
 
 	if err := lockUserPair(ctx, tx, requesterID, targetID); err != nil {
 		return false, err
+	}
+
+	var targetSuspendedAt *time.Time
+	err = tx.QueryRow(ctx, `SELECT suspended_at FROM users WHERE id = $1`, targetID).Scan(&targetSuspendedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, model.ErrNotFound("User not found")
+		}
+		return false, fmt.Errorf("lookup target user before follow request: %w", err)
+	}
+	if targetSuspendedAt != nil {
+		return false, model.ErrNotFound("User not found")
 	}
 
 	var blocked bool

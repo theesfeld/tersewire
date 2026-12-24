@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/redis/go-redis/v9"
+
 	"github.com/theesfeld/tersewire/internal/model"
 )
 
@@ -375,3 +377,107 @@ func TestSelfHostedSMTPProbe(t *testing.T) {
 		t.Fatalf("expected non-negative latency, got %d", latMs)
 	}
 }
+
+func TestDeleteUserAccountEvictsRedisCaches(t *testing.T) {
+	iso := setupIsolatedDB(t)
+	ctx := context.Background()
+
+	_, err := iso.pool.Exec(ctx, `
+		INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role)
+		VALUES
+			(200, 'superadm', 'superadm', 'superadm@local.test', 'h', 'Superadmin', 'superadmin'),
+			(201, 'doomed',   'doomed',   'doomed@local.test',   'h', 'Doomed',     'user'),
+			(202, 'keeper',   'keeper',   'keeper@local.test',   'h', 'Keeper',     'user')
+	`)
+	if err != nil {
+		t.Fatalf("seed users: %v", err)
+	}
+
+	// Insert 505 posts for user 201 (crossing the 500-item batch chunk boundary) and 1 post for user 202.
+	const doomedPostCount = 505
+	const basePostID int64 = 90000
+	const keeperPostID int64 = 99999
+	for i := 0; i < doomedPostCount; i++ {
+		pid := basePostID + int64(i)
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO posts (id, author_id, body, conversation_id)
+			VALUES ($1, 201, 'doomed post', $1)
+		`, pid); err != nil {
+			t.Fatalf("insert doomed post %d: %v", pid, err)
+		}
+	}
+	if _, err := iso.pool.Exec(ctx, `
+		INSERT INTO posts (id, author_id, body, conversation_id)
+		VALUES ($1, 202, 'keeper post', $1)
+	`, keeperPostID); err != nil {
+		t.Fatalf("insert keeper post: %v", err)
+	}
+
+	svc, err := New(ctx, iso.pool, t.TempDir(), "", "external", "external", "", 256, false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	svc.SetRedis(iso.rdb)
+
+	// Populate Redis keys for user 201 and user 202.
+	pipe := iso.rdb.Pipeline()
+	pipe.Set(ctx, "user:201", `{"id":201}`, time.Minute)
+	pipe.Set(ctx, "user:handle:doomed", "201", time.Minute)
+	userKeys := []string{
+		"timeline:user:201",
+		"timeline:user:warm:201",
+		"timeline:home:201",
+		"timeline:home:warm:201",
+		"flock:following:201",
+		"flock:followers:201",
+		"flock:blocks:201",
+		"flock:mutes:201",
+		"flock:excluded:201",
+	}
+	for _, k := range userKeys {
+		pipe.Set(ctx, k, "1", time.Minute)
+	}
+	for i := 0; i < doomedPostCount; i++ {
+		pid := basePostID + int64(i)
+		pidStr := strconv.FormatInt(pid, 10)
+		pipe.Set(ctx, "post:"+pidStr, `{"id":`+pidStr+`}`, time.Minute)
+		pipe.ZAdd(ctx, "timeline:global", redis.Z{Score: float64(pid), Member: pidStr})
+	}
+	keeperStr := strconv.FormatInt(keeperPostID, 10)
+	pipe.Set(ctx, "post:"+keeperStr, `{"id":`+keeperStr+`}`, time.Minute)
+	pipe.ZAdd(ctx, "timeline:global", redis.Z{Score: float64(keeperPostID), Member: keeperStr})
+	if _, err := pipe.Exec(ctx); err != nil {
+		t.Fatalf("seed redis keys: %v", err)
+	}
+
+	if err := svc.DeleteUserAccount(ctx, 200, 201); err != nil {
+		t.Fatalf("DeleteUserAccount: %v", err)
+	}
+
+	// Verify all user 201 keys are evicted.
+	for _, k := range append([]string{"user:201", "user:handle:doomed"}, userKeys...) {
+		if exists := iso.rdb.Exists(ctx, k).Val(); exists != 0 {
+			t.Fatalf("expected Redis key %s to be deleted after DeleteUserAccount", k)
+		}
+	}
+
+	// Verify all 505 doomed post:{id} keys and timeline:global members are evicted.
+	for i := 0; i < doomedPostCount; i++ {
+		pidStr := strconv.FormatInt(basePostID+int64(i), 10)
+		if exists := iso.rdb.Exists(ctx, "post:"+pidStr).Val(); exists != 0 {
+			t.Fatalf("expected post:%s to be deleted after DeleteUserAccount", pidStr)
+		}
+		if _, err := iso.rdb.ZScore(ctx, "timeline:global", pidStr).Result(); err != redis.Nil {
+			t.Fatalf("expected post %s removed from timeline:global, got err=%v", pidStr, err)
+		}
+	}
+
+	// Verify keeper's cached post and timeline:global entry remain untouched.
+	if exists := iso.rdb.Exists(ctx, "post:"+keeperStr).Val(); exists != 1 {
+		t.Fatalf("expected keeper post:%s to remain cached", keeperStr)
+	}
+	if _, err := iso.rdb.ZScore(ctx, "timeline:global", keeperStr).Result(); err != nil {
+		t.Fatalf("expected keeper post %s to remain in timeline:global, got err=%v", keeperStr, err)
+	}
+}
+

@@ -1,5 +1,6 @@
 import { useCallback, useRef } from 'react';
 import { api } from '../api/client';
+import { useAppStore } from '../store/useAppStore';
 
 const FLUSH_INTERVAL_MS = 2000;
 const MAX_BATCH_SIZE = 50;
@@ -23,6 +24,17 @@ let sharedObserver: IntersectionObserver | null = null;
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 let lifecycleListenersAttached = false;
 
+/**
+ * Cancels any scheduled deferred view flush and clears queued post IDs (e.g. on logout).
+ */
+export function clearPendingViews(): void {
+  if (flushTimer !== null) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  pendingPostIds.clear();
+}
+
 function flushViews(keepalive = false): void {
   if (flushTimer !== null) {
     clearTimeout(flushTimer);
@@ -30,6 +42,12 @@ function flushViews(keepalive = false): void {
   }
 
   if (pendingPostIds.size === 0) return;
+
+  const { currentUser, config } = useAppStore.getState();
+  if (!currentUser && config.allow_guest_browsing === false) {
+    pendingPostIds.clear();
+    return;
+  }
 
   const ids = Array.from(pendingPostIds);
   pendingPostIds.clear();

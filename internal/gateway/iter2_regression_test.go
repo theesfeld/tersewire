@@ -391,3 +391,132 @@ func TestStarterPackHydratesOwnerRelationshipFlags(t *testing.T) {
 		t.Fatalf("expected pack.Owner.FollowRequestPending=true, got false")
 	}
 }
+
+func TestTrustedRealIPMiddlewareStoresImmutablePeerLocality(t *testing.T) {
+	// 1. Middleware unit test: initial TRUST_PROXY=false must still record direct peer locality
+	//    so that flipping trustProxy to true mid-request (e.g. POST /api/v1/setup/complete)
+	//    accurately trusts local reverse proxy peers and rejects direct public peers.
+	var (
+		localTrustFalse, localTrustTrue, localCookieSec bool
+		localRemoteAfter                                string
+		pubTrustFalse, pubTrustTrue, pubCookieSec       bool
+	)
+
+	mw := newTrustedRealIPMiddleware(func() bool { return false })
+	h := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/local" {
+			localTrustFalse = isTrustedProxyRequest(r, false)
+			localTrustTrue = isTrustedProxyRequest(r, true)
+			localCookieSec = cookieSecure(r, &config.Config{}, nil, localTrustTrue)
+			localRemoteAfter = r.RemoteAddr
+		} else {
+			pubTrustFalse = isTrustedProxyRequest(r, false)
+			pubTrustTrue = isTrustedProxyRequest(r, true)
+			pubCookieSec = cookieSecure(r, &config.Config{}, nil, pubTrustTrue)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	localReq := httptest.NewRequest(http.MethodPost, "http://tersewire.local/local", nil)
+	localReq.RemoteAddr = "127.0.0.1:54321"
+	localReq.Header.Set("X-Forwarded-Proto", "https")
+	localReq.Header.Set("X-Forwarded-For", "203.0.113.9")
+	h.ServeHTTP(httptest.NewRecorder(), localReq)
+
+	if localTrustFalse {
+		t.Fatal("expected isTrustedProxyRequest(r, false) == false for local peer when trustProxy is false")
+	}
+	if !localTrustTrue {
+		t.Fatal("expected isTrustedProxyRequest(r, true) == true for local proxy peer 127.0.0.1:54321 even when initial TRUST_PROXY=false")
+	}
+	if !localCookieSec {
+		t.Fatal("expected cookieSecure == true for local proxy peer with X-Forwarded-Proto: https once trustProxy flips to true")
+	}
+	if localRemoteAfter != "127.0.0.1:54321" {
+		t.Fatalf("expected RemoteAddr unchanged when initial trustProxy=false, got %q", localRemoteAfter)
+	}
+
+	pubReq := httptest.NewRequest(http.MethodPost, "http://tersewire.local/public", nil)
+	pubReq.RemoteAddr = "203.0.113.9:4321"
+	pubReq.Header.Set("X-Forwarded-Proto", "https")
+	h.ServeHTTP(httptest.NewRecorder(), pubReq)
+
+	if pubTrustFalse {
+		t.Fatal("expected isTrustedProxyRequest(r, false) == false for direct public peer")
+	}
+	if pubTrustTrue {
+		t.Fatal("expected isTrustedProxyRequest(r, true) == false for direct public peer 203.0.113.9:4321")
+	}
+	if pubCookieSec {
+		t.Fatal("expected cookieSecure == false for direct public peer spoofing X-Forwarded-Proto: https")
+	}
+
+	// 2. End-to-end bootstrap POST /api/v1/setup/complete with initial TRUST_PROXY=false
+	//    enabling trust_proxy=true mid-request: local proxy peer gets Secure=true cookie,
+	//    while direct public peer gets Secure=false cookie.
+	makeBootstrap := func() http.Handler {
+		return NewBootstrapHandler(BootstrapOptions{
+			Config:     &config.Config{DataDir: t.TempDir(), TrustProxy: false},
+			SetupToken: "setup-tok-123",
+			OnComplete: func(_ context.Context, _ model.BootstrapConfig, _ model.SetupCompleteRequest, _ bool) (*BootstrapCompleteResult, error) {
+				return &BootstrapCompleteResult{
+					User:  &model.User{ID: 1, Handle: "admin", Role: model.RoleSuperadmin},
+					Token: "boot-session-token",
+				}, nil
+			},
+		})
+	}
+
+	dbURL := os.Getenv("DATABASE_URL")
+	if dbURL == "" {
+		dbURL = config.DefaultPostgresURL
+	}
+	setupPayload, _ := json.Marshal(map[string]any{
+		"setup_token":  "setup-tok-123",
+		"trust_proxy":  true,
+		"db_mode":      "external",
+		"database_url": dbURL,
+		"cache_mode":   "embedded",
+	})
+
+	localBootReq := httptest.NewRequest(http.MethodPost, "http://tersewire.local/api/v1/setup/complete", bytes.NewReader(setupPayload))
+	localBootReq.RemoteAddr = "127.0.0.1:54321"
+	localBootReq.Header.Set("Content-Type", "application/json")
+	localBootReq.Header.Set("X-Forwarded-Proto", "https")
+	localBootRec := httptest.NewRecorder()
+	makeBootstrap().ServeHTTP(localBootRec, localBootReq)
+	if localBootRec.Code != http.StatusCreated {
+		t.Fatalf("local bootstrap setup/complete failed: %d %s", localBootRec.Code, localBootRec.Body.String())
+	}
+	var localBootCookie *http.Cookie
+	for _, c := range localBootRec.Result().Cookies() {
+		if c.Name == SessionCookieName {
+			localBootCookie = c
+			break
+		}
+	}
+	if localBootCookie == nil || !localBootCookie.Secure {
+		t.Fatalf("expected Secure=true cookie on local proxy setup/complete enabling trust_proxy, got %+v", localBootCookie)
+	}
+
+	pubBootReq := httptest.NewRequest(http.MethodPost, "http://tersewire.local/api/v1/setup/complete", bytes.NewReader(setupPayload))
+	pubBootReq.RemoteAddr = "203.0.113.9:4321"
+	pubBootReq.Header.Set("Content-Type", "application/json")
+	pubBootReq.Header.Set("X-Forwarded-Proto", "https")
+	pubBootRec := httptest.NewRecorder()
+	makeBootstrap().ServeHTTP(pubBootRec, pubBootReq)
+	if pubBootRec.Code != http.StatusCreated {
+		t.Fatalf("public bootstrap setup/complete failed: %d %s", pubBootRec.Code, pubBootRec.Body.String())
+	}
+	var pubBootCookie *http.Cookie
+	for _, c := range pubBootRec.Result().Cookies() {
+		if c.Name == SessionCookieName {
+			pubBootCookie = c
+			break
+		}
+	}
+	if pubBootCookie == nil || pubBootCookie.Secure {
+		t.Fatalf("expected Secure=false cookie for direct public peer on setup/complete, got %+v", pubBootCookie)
+	}
+}
+

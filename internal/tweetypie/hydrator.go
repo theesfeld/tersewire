@@ -245,11 +245,16 @@ func (s *Service) HydratePosts(ctx context.Context, postIDs []int64, viewerID *i
 			return nil, fmt.Errorf("batch hydrate authors: %w", err)
 		}
 
-		// Collect protected authors other than the viewer themselves.
+		// Collect deleted/missing authors and protected authors other than the viewer themselves.
+		hiddenAuthors := make(map[int64]struct{})
 		var protectedAuthorIDs []int64
 		for _, uid := range allUserIDs {
 			u := userMap[uid]
-			if u != nil && u.IsProtected {
+			if u == nil {
+				hiddenAuthors[uid] = struct{}{}
+				continue
+			}
+			if u.IsProtected {
 				if viewerID == nil || *viewerID != uid {
 					protectedAuthorIDs = append(protectedAuthorIDs, uid)
 				}
@@ -266,35 +271,35 @@ func (s *Service) HydratePosts(ctx context.Context, postIDs []int64, viewerID *i
 					}
 				}
 			}
-			hiddenAuthors := make(map[int64]struct{}, len(protectedAuthorIDs))
 			for _, uid := range protectedAuthorIDs {
 				if !allowed[uid] {
 					hiddenAuthors[uid] = struct{}{}
 				}
 			}
-			if len(hiddenAuthors) > 0 {
-				for id, p := range allPosts {
-					if _, hidden := hiddenAuthors[p.AuthorID]; hidden {
-						delete(allPosts, id)
+		}
+
+		if len(hiddenAuthors) > 0 {
+			for id, p := range allPosts {
+				if _, hidden := hiddenAuthors[p.AuthorID]; hidden {
+					delete(allPosts, id)
+					delete(topRaw, id)
+				}
+			}
+			// Drop bare reposts whose underlying target was deleted or hidden.
+			for id, raw := range topRaw {
+				if raw.RepostOfID != nil {
+					if _, ok := allPosts[*raw.RepostOfID]; !ok {
 						delete(topRaw, id)
+						delete(allPosts, id)
 					}
 				}
-				// Drop bare reposts whose underlying target was hidden.
-				for id, raw := range topRaw {
-					if raw.RepostOfID != nil {
-						if _, ok := allPosts[*raw.RepostOfID]; !ok {
-							delete(topRaw, id)
-							delete(allPosts, id)
-						}
-					}
-				}
-				if len(topRaw) == 0 {
-					return result, nil
-				}
-				allPostIDs = allPostIDs[:0]
-				for id := range allPosts {
-					allPostIDs = append(allPostIDs, id)
-				}
+			}
+			if len(topRaw) == 0 {
+				return result, nil
+			}
+			allPostIDs = allPostIDs[:0]
+			for id := range allPosts {
+				allPostIDs = append(allPostIDs, id)
 			}
 		}
 

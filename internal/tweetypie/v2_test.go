@@ -571,3 +571,100 @@ func TestRepostBareRepostAuthorVisibilityCheck(t *testing.T) {
 	}
 }
 
+func TestHydratePostsPrunesDeletedAuthorsAndBareReposts(t *testing.T) {
+	env := setupTweetypieEnv(t)
+	ctx := env.ctx
+
+	userSvc := gizmoduck.New(env.db, env.rdb, env.sf, &config.Config{SessionTTL: time.Hour})
+	flockSvc := flock.New(env.db, env.rdb)
+	postSvc := tweetypie.New(env.db, env.rdb, env.sf, &config.Config{PostMaxChars: 256, MaxMediaPerPost: 4}, userSvc, flockSvc, nil, nil, nil)
+
+	suf := time.Now().UnixNano() % 1_000_000_000
+	var seq atomic.Int64
+	reg := func(prefix string) *model.User {
+		n := seq.Add(1)
+		h := fmt.Sprintf("delauth_%s_%d_%d", prefix, suf, n)
+		u, _, err := userSvc.Register(ctx, h, h+"@tersewire.local", "password1234", prefix)
+		if err != nil {
+			t.Fatalf("Register %s: %v", prefix, err)
+		}
+		env.mu.Lock()
+		env.userIDs = append(env.userIDs, u.ID)
+		env.mu.Unlock()
+		return u
+	}
+
+	deletedAuthor := reg("gone")
+	reposter := reg("reposter")
+	quoter := reg("quoter")
+	viewer := reg("viewer")
+
+	origPost, err := postSvc.CreatePost(ctx, deletedAuthor.ID, tweetypie.CreatePostInput{
+		Body: "Post from soon-to-be-deleted author",
+	})
+	if err != nil {
+		t.Fatalf("CreatePost origPost: %v", err)
+	}
+	bareRepost, err := postSvc.Repost(ctx, reposter.ID, origPost.ID)
+	if err != nil {
+		t.Fatalf("Repost origPost: %v", err)
+	}
+	quotePost, err := postSvc.CreatePost(ctx, quoter.ID, tweetypie.CreatePostInput{
+		Body:      "Quoting deleted author's post",
+		QuoteOfID: &origPost.ID,
+	})
+	if err != nil {
+		t.Fatalf("CreatePost quotePost: %v", err)
+	}
+	normalPost, err := postSvc.CreatePost(ctx, quoter.ID, tweetypie.CreatePostInput{
+		Body: "Normal post from surviving author",
+	})
+	if err != nil {
+		t.Fatalf("CreatePost normalPost: %v", err)
+	}
+
+	// Ensure all posts are warm in Redis cache before deleting the author.
+	if _, err := postSvc.HydratePosts(ctx, []int64{origPost.ID, bareRepost.ID, quotePost.ID, normalPost.ID}, &viewer.ID); err != nil {
+		t.Fatalf("warm HydratePosts: %v", err)
+	}
+
+	// Simulate permanent user deletion where stale post:{id} keys still sit in Redis,
+	// while the user row and user cache entry are gone.
+	if _, err := env.db.Exec(ctx, `DELETE FROM users WHERE id = $1`, deletedAuthor.ID); err != nil {
+		t.Fatalf("delete user row: %v", err)
+	}
+	_ = env.rdb.Del(ctx, fmt.Sprintf("user:%d", deletedAuthor.ID), "user:handle:"+strings.ToLower(deletedAuthor.Handle)).Err()
+
+	// Confirm the stale cached post key is still present in Redis for this hydrator defense test.
+	if exists := env.rdb.Exists(ctx, tweetypie.PostCacheKey(origPost.ID)).Val(); exists == 0 {
+		t.Fatalf("expected stale Redis cache key %s to exist for hydrator test", tweetypie.PostCacheKey(origPost.ID))
+	}
+
+	hydrated, err := postSvc.HydratePosts(ctx, []int64{origPost.ID, bareRepost.ID, quotePost.ID, normalPost.ID}, &viewer.ID)
+	if err != nil {
+		t.Fatalf("HydratePosts after author deletion: %v", err)
+	}
+
+	if p, ok := hydrated[origPost.ID]; ok {
+		t.Fatalf("expected cached post of deleted author to be dropped, got %+v", p)
+	}
+	if p, ok := hydrated[bareRepost.ID]; ok {
+		t.Fatalf("expected bare repost targeting deleted-author post to be dropped, got %+v", p)
+	}
+	qp, ok := hydrated[quotePost.ID]
+	if !ok || qp == nil {
+		t.Fatalf("expected quote post by surviving author to remain hydrated")
+	}
+	if qp.Author == nil || qp.Author.ID != quoter.ID {
+		t.Fatalf("expected quote post author to be quoter, got %+v", qp.Author)
+	}
+	if qp.QuoteOf != nil {
+		t.Fatalf("expected quoted target from deleted author to be pruned (QuoteOf=nil), got %+v", qp.QuoteOf)
+	}
+	np, ok := hydrated[normalPost.ID]
+	if !ok || np == nil || np.Author == nil || np.Author.ID != quoter.ID {
+		t.Fatalf("expected normal post to remain hydrated with author, got %+v", np)
+	}
+}
+
+

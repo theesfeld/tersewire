@@ -50,22 +50,17 @@ const DraftsPage = lazy(() =>
   import('./pages/DraftsPage').then((m) => ({ default: m.DraftsPage })),
 );
 
-const GUEST_GATED_PREFIXES = [
-  '/home',
-  '/explore',
-  '/search',
-  '/notifications',
-  '/bookmarks',
-  '/messages',
-  '/lists',
-  '/starter-packs',
-  '/drafts',
-] as const;
+const GUEST_ALLOWED_PATHS = new Set<string>(['/', '/rules', '/setup', '/admin', '/settings']);
 
-function isGuestGatedPath(pathname: string): boolean {
-  return GUEST_GATED_PREFIXES.some(
-    (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
-  );
+function normalizePathname(pathname: string): string {
+  if (pathname.length > 1 && pathname.endsWith('/')) {
+    return pathname.replace(/\/+$/, '');
+  }
+  return pathname;
+}
+
+function isGuestAllowedPath(pathname: string): boolean {
+  return GUEST_ALLOWED_PATHS.has(normalizePathname(pathname));
 }
 
 function RouteFallback() {
@@ -110,9 +105,10 @@ function AppContent() {
   const toasts = useAppStore((s) => s.toasts);
   const dismissToast = useAppStore((s) => s.dismissToast);
 
-  const isSetupRoute = location.pathname === '/setup';
-  const isRootRoute = location.pathname === '/';
-  const isRulesRoute = location.pathname === '/rules';
+  const normalizedPath = normalizePathname(location.pathname);
+  const isSetupRoute = normalizedPath === '/setup';
+  const isRootRoute = normalizedPath === '/';
+  const isRulesRoute = normalizedPath === '/rules';
 
   // Register global X-style keyboard shortcuts inside Router context
   useKeyboardShortcuts();
@@ -224,25 +220,27 @@ function AppContent() {
     );
   }
 
-  // Enforce guest-browsing gate on protected browsing routes while keeping /rules & /setup open
+  // Wait for bootstrap auth + config check before mounting non-/setup routes so private instances
+  // never flash or trigger logged-out ProfilePage/ThreadPage/ExplorePage fetches prior to redirect
+  if (!authChecked) {
+    return (
+      <div className="flex min-h-[100dvh] items-center justify-center bg-[var(--bg-primary)]">
+        <RouteFallback />
+      </div>
+    );
+  }
+
+  // Enforce guest-browsing gate on all non-allowlisted routes when guests are disallowed
   if (
-    authChecked &&
     !currentUser &&
     config.allow_guest_browsing === false &&
-    isGuestGatedPath(location.pathname)
+    !isGuestAllowedPath(normalizedPath)
   ) {
     return <Navigate to="/" replace />;
   }
 
   // Root `/` renders standalone full-bleed WelcomePage when logged out, or /home when logged in
   if (isRootRoute) {
-    if (!authChecked) {
-      return (
-        <div className="flex min-h-[100dvh] items-center justify-center bg-[var(--bg-primary)]">
-          <RouteFallback />
-        </div>
-      );
-    }
     if (currentUser) {
       return <Navigate to="/home" replace />;
     }
@@ -265,7 +263,7 @@ function AppContent() {
   }
 
   // Standalone clean `/rules` view when visiting as guest (inside AppShell when signed in)
-  if (isRulesRoute && authChecked && !currentUser) {
+  if (isRulesRoute && !currentUser) {
     return (
       <>
         <Suspense

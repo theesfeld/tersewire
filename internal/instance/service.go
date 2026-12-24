@@ -829,6 +829,11 @@ func (s *Service) DeleteUserAccount(ctx context.Context, actorID, targetID int64
 		return model.ErrForbidden("Cannot delete a superadmin account")
 	}
 
+	postIDs, err := listUserPostIDsTx(ctx, tx, targetID)
+	if err != nil {
+		return fmt.Errorf("list user posts before delete: %w", err)
+	}
+
 	sessionHashes, err := deleteUserSessionsTx(ctx, tx, targetID)
 	if err != nil {
 		return fmt.Errorf("revoke sessions before delete: %w", err)
@@ -844,6 +849,7 @@ func (s *Service) DeleteUserAccount(ctx context.Context, actorID, targetID int64
 
 	s.invalidateUserAndHandleCache(ctx, targetID, handleLower)
 	s.invalidateSessionCaches(ctx, sessionHashes)
+	s.invalidateDeletedUserCaches(ctx, targetID, postIDs)
 	return nil
 }
 
@@ -854,6 +860,27 @@ func (s *Service) PruneExpiredSessions(ctx context.Context) (int64, error) {
 		return 0, fmt.Errorf("prune expired sessions: %w", err)
 	}
 	return tag.RowsAffected(), nil
+}
+
+func listUserPostIDsTx(ctx context.Context, tx pgx.Tx, userID int64) ([]int64, error) {
+	rows, err := tx.Query(ctx, `SELECT id FROM posts WHERE author_id = $1`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return ids, nil
 }
 
 func deleteUserSessionsTx(ctx context.Context, tx pgx.Tx, userID int64) ([][]byte, error) {
@@ -1108,6 +1135,56 @@ func (s *Service) invalidateSessionCaches(ctx context.Context, hashes [][]byte) 
 	}
 	if len(keys) > 0 {
 		_ = rdb.Del(ctx, keys...).Err()
+	}
+}
+
+func (s *Service) invalidateDeletedUserCaches(ctx context.Context, userID int64, postIDs []int64) {
+	s.mu.RLock()
+	rdb := s.rdb
+	s.mu.RUnlock()
+	if rdb == nil {
+		return
+	}
+
+	if userID > 0 {
+		uid := strconv.FormatInt(userID, 10)
+		_ = rdb.Del(ctx,
+			"timeline:user:"+uid,
+			"timeline:user:warm:"+uid,
+			"timeline:home:"+uid,
+			"timeline:home:warm:"+uid,
+			"flock:following:"+uid,
+			"flock:followers:"+uid,
+			"flock:blocks:"+uid,
+			"flock:mutes:"+uid,
+			"flock:excluded:"+uid,
+		).Err()
+	}
+
+	const chunkSize = 500
+	for start := 0; start < len(postIDs); start += chunkSize {
+		end := start + chunkSize
+		if end > len(postIDs) {
+			end = len(postIDs)
+		}
+		chunk := postIDs[start:end]
+		postKeys := make([]string, 0, len(chunk))
+		members := make([]any, 0, len(chunk))
+		for _, pid := range chunk {
+			if pid <= 0 {
+				continue
+			}
+			pidStr := strconv.FormatInt(pid, 10)
+			postKeys = append(postKeys, "post:"+pidStr)
+			members = append(members, pidStr)
+		}
+		if len(postKeys) == 0 {
+			continue
+		}
+		pipe := rdb.Pipeline()
+		pipe.Del(ctx, postKeys...)
+		pipe.ZRem(ctx, "timeline:global", members...)
+		_, _ = pipe.Exec(ctx)
 	}
 }
 

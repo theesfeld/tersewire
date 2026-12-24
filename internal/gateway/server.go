@@ -455,9 +455,9 @@ func newTrustedRealIPMiddleware(trustProxyFn func() bool) func(http.Handler) htt
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			trustProxy := trustProxyFn != nil && trustProxyFn()
 			peerAddr, peerOK := parseIPAddr(r.RemoteAddr)
-			peerTrusted := trustProxy && peerOK && isPrivateOrLoopback(peerAddr)
-			r = r.WithContext(withTrustedProxyPeer(r.Context(), peerTrusted))
-			if peerTrusted {
+			peerIsLocal := peerOK && isPrivateOrLoopback(peerAddr)
+			r = r.WithContext(withTrustedProxyPeer(r.Context(), peerIsLocal))
+			if trustProxy && peerIsLocal {
 				if ip := extractTrustedClientIP(r, true); ip != "" {
 					r.RemoteAddr = net.JoinHostPort(ip, "0")
 				}

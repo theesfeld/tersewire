@@ -256,3 +256,39 @@ func TestFlockProtectedFollowBypassAndAtomicApprove(t *testing.T) {
 		t.Fatalf("expected carol's follow_requests row to be preserved on rollback, got %+v", reqs)
 	}
 }
+
+func TestFlockRequestFollowRejectsSuspendedTarget(t *testing.T) {
+	env := setupFlockEnv(t)
+	ctx := context.Background()
+
+	users := env.createTestUsers(t, 2)
+	requester, suspendedProtected := users[0], users[1]
+
+	if _, err := env.pool.Exec(ctx, `
+		UPDATE users
+		SET is_protected = TRUE, suspended_at = NOW()
+		WHERE id = $1
+	`, suspendedProtected.ID); err != nil {
+		t.Fatalf("mark target protected and suspended: %v", err)
+	}
+
+	created, err := env.flock.RequestFollow(ctx, requester.ID, suspendedProtected.ID)
+	if created {
+		t.Fatalf("expected created=false when requesting to follow suspended target")
+	}
+	var appErr *model.AppError
+	if !errors.As(err, &appErr) || appErr.Status != 404 || appErr.Code != model.ErrCodeNotFound {
+		t.Fatalf("expected 404 NOT_FOUND on RequestFollow to suspended target, got %v", err)
+	}
+
+	var rowCount int
+	if err := env.pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM follow_requests WHERE requester_id = $1 AND target_id = $2
+	`, requester.ID, suspendedProtected.ID).Scan(&rowCount); err != nil {
+		t.Fatalf("count follow_requests: %v", err)
+	}
+	if rowCount != 0 {
+		t.Fatalf("expected 0 follow_requests rows created for suspended target, got %d", rowCount)
+	}
+}
+

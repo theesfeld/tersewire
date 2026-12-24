@@ -19,6 +19,7 @@ import {
 } from './adminUtils';
 
 type SnippetKind = 'caddy' | 'nginx' | 'haproxy' | 'systemd';
+type CookieSameSite = 'lax' | 'strict' | 'none';
 
 const SNIPPET_TABS: ReadonlyArray<{ id: SnippetKind; label: string; filename: string }> = [
   { id: 'caddy', label: 'Caddyfile', filename: 'Caddyfile' },
@@ -26,6 +27,36 @@ const SNIPPET_TABS: ReadonlyArray<{ id: SnippetKind; label: string; filename: st
   { id: 'haproxy', label: 'HAProxy', filename: 'haproxy.cfg' },
   { id: 'systemd', label: 'systemd', filename: 'tersewire.service' },
 ];
+
+const COOKIE_SAME_SITE_OPTIONS: ReadonlyArray<{
+  value: CookieSameSite;
+  label: string;
+  description: string;
+}> = [
+  {
+    value: 'lax',
+    label: 'SameSite=Lax',
+    description: 'Recommended — preserves login on external links.',
+  },
+  {
+    value: 'strict',
+    label: 'SameSite=Strict',
+    description: 'Strictest CSRF isolation — top-level links drop cookies.',
+  },
+  {
+    value: 'none',
+    label: 'SameSite=None',
+    description: 'None (cross-site — automatically enforces Secure over HTTPS)',
+  },
+];
+
+function normalizeCookieSameSite(raw?: string): CookieSameSite {
+  const value = raw?.trim().toLowerCase();
+  if (value === 'strict' || value === 'none') {
+    return value;
+  }
+  return 'lax';
+}
 
 export interface NetworkSectionProps {
   settings: InstanceSettings;
@@ -43,8 +74,8 @@ export function NetworkSection({ settings, config, onSaved }: NetworkSectionProp
   const [corsOriginsText, setCorsOriginsText] = useState(
     formatListInput(settings.policies.allowed_cors_origins),
   );
-  const [cookieSameSite, setCookieSameSite] = useState<'lax' | 'strict'>(
-    settings.policies.cookie_same_site === 'strict' ? 'strict' : 'lax',
+  const [cookieSameSite, setCookieSameSite] = useState<CookieSameSite>(() =>
+    normalizeCookieSameSite(settings.policies.cookie_same_site),
   );
   const [forceHttpsCookies, setForceHttpsCookies] = useState(
     Boolean(settings.policies.force_https_cookies),
@@ -60,7 +91,7 @@ export function NetworkSection({ settings, config, onSaved }: NetworkSectionProp
     setTrustProxy(Boolean(settings.trust_proxy));
     setAutoTls(Boolean(settings.auto_tls));
     setCorsOriginsText(formatListInput(settings.policies.allowed_cors_origins));
-    setCookieSameSite(settings.policies.cookie_same_site === 'strict' ? 'strict' : 'lax');
+    setCookieSameSite(normalizeCookieSameSite(settings.policies.cookie_same_site));
     setForceHttpsCookies(Boolean(settings.policies.force_https_cookies));
   }, [settings]);
 
@@ -245,16 +276,20 @@ export function NetworkSection({ settings, config, onSaved }: NetworkSectionProp
           <legend className="mb-2 text-[13px] font-bold text-[var(--text-primary)]">
             Session Cookie SameSite
           </legend>
-          <div role="radiogroup" aria-label="Cookie SameSite" className="grid grid-cols-2 gap-2.5">
-            {(['lax', 'strict'] as const).map((mode) => {
-              const selected = cookieSameSite === mode;
+          <div
+            role="radiogroup"
+            aria-label="Cookie SameSite"
+            className="grid grid-cols-1 gap-2.5 sm:grid-cols-3"
+          >
+            {COOKIE_SAME_SITE_OPTIONS.map((option) => {
+              const selected = cookieSameSite === option.value;
               return (
                 <button
-                  key={mode}
+                  key={option.value}
                   type="button"
                   role="radio"
                   aria-checked={selected}
-                  onClick={() => setCookieSameSite(mode)}
+                  onClick={() => setCookieSameSite(option.value)}
                   className={`flex flex-col items-start rounded-[12px] border px-3.5 py-2.5 text-left transition-colors ${
                     selected
                       ? 'border-[var(--accent)] bg-[var(--accent-tint)]'
@@ -262,12 +297,10 @@ export function NetworkSection({ settings, config, onSaved }: NetworkSectionProp
                   }`}
                 >
                   <span className="text-[14px] font-bold text-[var(--text-primary)]">
-                    SameSite={mode === 'lax' ? 'Lax' : 'Strict'}
+                    {option.label}
                   </span>
                   <span className="text-[12px] text-[var(--text-secondary)]">
-                    {mode === 'lax'
-                      ? 'Recommended — preserves login on external links.'
-                      : 'Strictest CSRF isolation — top-level links drop cookies.'}
+                    {option.description}
                   </span>
                 </button>
               );

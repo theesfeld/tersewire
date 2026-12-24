@@ -40,6 +40,9 @@ export function ThreadPage() {
   const navigate = useNavigate();
 
   const postsById = useAppStore((s) => s.posts);
+  const authChecked = useAppStore((s) => s.authChecked);
+  const currentUserId = useAppStore((s) => s.currentUser?.id ?? null);
+  const allowGuestBrowsing = useAppStore((s) => s.config.allow_guest_browsing);
   const upsertPosts = useAppStore((s) => s.upsertPosts);
 
   const [ancestorIds, setAncestorIds] = useState<string[]>([]);
@@ -93,6 +96,8 @@ export function ThreadPage() {
   );
 
   useEffect(() => {
+    if (!authChecked) return;
+    if (!currentUserId && allowGuestBrowsing === false) return;
     if (!id) {
       setNotFound(true);
       setLoading(false);
@@ -103,7 +108,7 @@ export function ThreadPage() {
     const controller = new AbortController();
     void loadThread(id, controller.signal);
     return () => controller.abort();
-  }, [id, loadThread]);
+  }, [authChecked, currentUserId, allowGuestBrowsing, id, loadThread]);
 
   // Smoothly scroll to focal post when ancestors exist
   useEffect(() => {
