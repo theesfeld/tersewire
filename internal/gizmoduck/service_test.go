@@ -966,6 +966,210 @@ func TestBeginTOTPSetupConcurrentWithConfirmNeverDisables2FA(t *testing.T) {
 	}
 }
 
+func TestLoginAnd2FAFinalizeSerializesAgainstSuspendAndTOTPConfirm(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+	suf := fmt.Sprintf("%d", time.Now().UnixNano()%1_000_000)
+
+	var createdIDs []int64
+	var createdHandles []string
+	t.Cleanup(func() {
+		cleanupUsers(t, env.pool, env.rdb, createdIDs, createdHandles)
+	})
+
+	// 1. Suspension during LoginWithChallenge's Argon2id window:
+	// Hold users(id) FOR UPDATE while LoginWithChallenge runs (reading unlocked pre-Argon2id snapshot),
+	// then mark suspended_at = NOW(), delete sessions, invalidate cache, and commit.
+	// LoginWithChallenge must block on FOR UPDATE, see suspended_at != nil, reject with ACCOUNT_SUSPENDED,
+	// create 0 sessions, and leave Redis user:{id} unpoisoned.
+	u1, _, err := env.svc.Register(ctx, "lsusp_"+suf, "lsusp_"+suf+"@tersewire.local", "CorrectHorseBatteryStaple1!", "Login Suspend")
+	if err != nil {
+		t.Fatalf("register u1: %v", err)
+	}
+	createdIDs = append(createdIDs, u1.ID)
+	createdHandles = append(createdHandles, u1.Handle)
+
+	tx1, err := env.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin tx1: %v", err)
+	}
+	defer func() { _ = tx1.Rollback(ctx) }()
+
+	var lockedID int64
+	if err := tx1.QueryRow(ctx, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, u1.ID).Scan(&lockedID); err != nil {
+		t.Fatalf("lock u1: %v", err)
+	}
+
+	type loginResult struct {
+		token       string
+		requires2FA bool
+		err         error
+	}
+	resCh := make(chan loginResult, 1)
+	go func() {
+		_, tok, _, req2FA, lErr := env.svc.LoginWithChallenge(ctx, u1.Handle, "CorrectHorseBatteryStaple1!")
+		resCh <- loginResult{token: tok, requires2FA: req2FA, err: lErr}
+	}()
+
+	// Wait long enough for verifyLoginCredentials' unlocked read + Argon2id to complete and block on FOR UPDATE.
+	time.Sleep(150 * time.Millisecond)
+
+	if _, err := tx1.Exec(ctx, `UPDATE users SET suspended_at = NOW() WHERE id = $1`, u1.ID); err != nil {
+		t.Fatalf("suspend u1: %v", err)
+	}
+	if _, err := tx1.Exec(ctx, `DELETE FROM sessions WHERE user_id = $1`, u1.ID); err != nil {
+		t.Fatalf("delete u1 sessions: %v", err)
+	}
+	if err := tx1.Commit(ctx); err != nil {
+		t.Fatalf("commit tx1: %v", err)
+	}
+	env.svc.InvalidateUserCache(ctx, u1.ID)
+
+	res := <-resCh
+	if !isAppErr(res.err, model.ErrCodeAccountSuspended) {
+		t.Fatalf("expected ACCOUNT_SUSPENDED on concurrent suspend during LoginWithChallenge, got err=%v token=%q", res.err, res.token)
+	}
+	if res.token != "" {
+		t.Fatalf("expected empty session token, got %q", res.token)
+	}
+	var sessCount int
+	if err := env.pool.QueryRow(ctx, `SELECT COUNT(*) FROM sessions WHERE user_id = $1`, u1.ID).Scan(&sessCount); err != nil {
+		t.Fatalf("count u1 sessions: %v", err)
+	}
+	if sessCount != 0 {
+		t.Fatalf("expected 0 sessions in PG after concurrent suspend, got %d", sessCount)
+	}
+	gotU1, err := env.svc.GetByID(ctx, u1.ID)
+	if err != nil || gotU1.SuspendedAt == nil {
+		t.Fatalf("expected non-nil SuspendedAt (no stale Redis poisoning), got user=%+v err=%v", gotU1, err)
+	}
+
+	// 2. Concurrent ConfirmTOTPSetup during LoginWithChallenge's Argon2id window:
+	// Must return requires2FA=true with empty session token and 0 sessions in PG.
+	u2, _, err := env.svc.Register(ctx, "l2fa_"+suf, "l2fa_"+suf+"@tersewire.local", "CorrectHorseBatteryStaple1!", "Login 2FA")
+	if err != nil {
+		t.Fatalf("register u2: %v", err)
+	}
+	createdIDs = append(createdIDs, u2.ID)
+	createdHandles = append(createdHandles, u2.Handle)
+	if _, err := env.pool.Exec(ctx, `DELETE FROM sessions WHERE user_id = $1`, u2.ID); err != nil {
+		t.Fatalf("clear u2 register session: %v", err)
+	}
+
+	setup2, err := env.svc.BeginTOTPSetup(ctx, u2.ID, "Tersewire")
+	if err != nil {
+		t.Fatalf("BeginTOTPSetup u2: %v", err)
+	}
+
+	tx2, err := env.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin tx2: %v", err)
+	}
+	defer func() { _ = tx2.Rollback(ctx) }()
+	if err := tx2.QueryRow(ctx, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, u2.ID).Scan(&lockedID); err != nil {
+		t.Fatalf("lock u2: %v", err)
+	}
+
+	res2Ch := make(chan loginResult, 1)
+	go func() {
+		_, tok, chall, req2FA, lErr := env.svc.LoginWithChallenge(ctx, u2.Handle, "CorrectHorseBatteryStaple1!")
+		if lErr == nil && req2FA && chall == "" {
+			lErr = fmt.Errorf("missing challenge token")
+		}
+		res2Ch <- loginResult{token: tok, requires2FA: req2FA, err: lErr}
+	}()
+
+	time.Sleep(150 * time.Millisecond)
+
+	if _, err := tx2.Exec(ctx, `UPDATE users SET totp_enabled = TRUE, totp_secret = $1 WHERE id = $2`, setup2.Secret, u2.ID); err != nil {
+		t.Fatalf("enable totp u2: %v", err)
+	}
+	if err := tx2.Commit(ctx); err != nil {
+		t.Fatalf("commit tx2: %v", err)
+	}
+	env.svc.InvalidateUserCache(ctx, u2.ID)
+
+	res2 := <-res2Ch
+	if res2.err != nil {
+		t.Fatalf("LoginWithChallenge after concurrent 2FA enable: %v", res2.err)
+	}
+	if !res2.requires2FA || res2.token != "" {
+		t.Fatalf("expected requires2FA=true and empty session token, got requires2FA=%v token=%q", res2.requires2FA, res2.token)
+	}
+	if err := env.pool.QueryRow(ctx, `SELECT COUNT(*) FROM sessions WHERE user_id = $1`, u2.ID).Scan(&sessCount); err != nil {
+		t.Fatalf("count u2 sessions: %v", err)
+	}
+	if sessCount != 0 {
+		t.Fatalf("expected 0 sessions in PG when 2FA enabled concurrently, got %d", sessCount)
+	}
+
+	// 3. Verify2FAChallenge inserts session atomically inside its FOR UPDATE tx:
+	// Holding users(id) FOR UPDATE while Verify2FAChallenge runs and suspending before commit
+	// must reject with ACCOUNT_SUSPENDED and leave 0 sessions in PG.
+	u3, _, err := env.svc.Register(ctx, "v2fa_"+suf, "v2fa_"+suf+"@tersewire.local", "CorrectHorseBatteryStaple1!", "Verify 2FA Suspend")
+	if err != nil {
+		t.Fatalf("register u3: %v", err)
+	}
+	createdIDs = append(createdIDs, u3.ID)
+	createdHandles = append(createdHandles, u3.Handle)
+	if _, err := env.pool.Exec(ctx, `DELETE FROM sessions WHERE user_id = $1`, u3.ID); err != nil {
+		t.Fatalf("clear u3 register session: %v", err)
+	}
+
+	setup3, err := env.svc.BeginTOTPSetup(ctx, u3.ID, "Tersewire")
+	if err != nil {
+		t.Fatalf("BeginTOTPSetup u3: %v", err)
+	}
+	confirmCode3, err := totp.GenerateCode(setup3.Secret, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("GenerateCode u3: %v", err)
+	}
+	recoveryCodes3, err := env.svc.ConfirmTOTPSetup(ctx, u3.ID, confirmCode3)
+	if err != nil {
+		t.Fatalf("ConfirmTOTPSetup u3: %v", err)
+	}
+
+	_, _, challenge3, req2FA3, err := env.svc.LoginWithChallenge(ctx, u3.Handle, "CorrectHorseBatteryStaple1!")
+	if err != nil || !req2FA3 || challenge3 == "" {
+		t.Fatalf("LoginWithChallenge u3: req2FA=%v chall=%q err=%v", req2FA3, challenge3, err)
+	}
+
+	tx3, err := env.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin tx3: %v", err)
+	}
+	defer func() { _ = tx3.Rollback(ctx) }()
+	if err := tx3.QueryRow(ctx, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, u3.ID).Scan(&lockedID); err != nil {
+		t.Fatalf("lock u3: %v", err)
+	}
+
+	verifyErrCh := make(chan error, 1)
+	go func() {
+		_, _, vErr := env.svc.Verify2FAChallenge(ctx, challenge3, recoveryCodes3[0])
+		verifyErrCh <- vErr
+	}()
+
+	time.Sleep(80 * time.Millisecond)
+
+	if _, err := tx3.Exec(ctx, `UPDATE users SET suspended_at = NOW() WHERE id = $1`, u3.ID); err != nil {
+		t.Fatalf("suspend u3: %v", err)
+	}
+	if err := tx3.Commit(ctx); err != nil {
+		t.Fatalf("commit tx3: %v", err)
+	}
+	env.svc.InvalidateUserCache(ctx, u3.ID)
+
+	if err := <-verifyErrCh; !isAppErr(err, model.ErrCodeAccountSuspended) {
+		t.Fatalf("expected ACCOUNT_SUSPENDED from Verify2FAChallenge on concurrent suspend, got %v", err)
+	}
+	if err := env.pool.QueryRow(ctx, `SELECT COUNT(*) FROM sessions WHERE user_id = $1`, u3.ID).Scan(&sessCount); err != nil {
+		t.Fatalf("count u3 sessions: %v", err)
+	}
+	if sessCount != 0 {
+		t.Fatalf("expected 0 sessions in PG for u3 after concurrent suspend, got %d", sessCount)
+	}
+}
+
 
 
 

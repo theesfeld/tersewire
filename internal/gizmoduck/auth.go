@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/redis/go-redis/v9"
 	"golang.org/x/crypto/argon2"
 
@@ -110,35 +111,51 @@ func (s *Service) sessionTTL() time.Duration {
 	return defaultSessionTTL
 }
 
-// CreateSession issues a cryptographically random 32-byte opaque session token,
-// persists its SHA-256 hash in PostgreSQL, and warms the Redis session cache.
-func (s *Service) CreateSession(ctx context.Context, userID int64) (string, error) {
+type sessionExecer interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+}
+
+func (s *Service) createSessionTx(ctx context.Context, q sessionExecer, userID int64) (rawToken string, hexDigest string, ttl time.Duration, err error) {
 	rawBytes := make([]byte, sessionTokenBytes)
 	if _, err := rand.Read(rawBytes); err != nil {
-		return "", fmt.Errorf("generate session token: %w", err)
+		return "", "", 0, fmt.Errorf("generate session token: %w", err)
 	}
-	rawToken := base64.RawURLEncoding.EncodeToString(rawBytes)
+	rawToken = base64.RawURLEncoding.EncodeToString(rawBytes)
 	tokenHash, hexDigest := hashSessionToken(rawToken)
 
-	ttl := s.sessionTTL()
+	ttl = s.sessionTTL()
 	expiresAt := time.Now().UTC().Add(ttl)
 
-	_, err := s.db.Exec(ctx, `
+	_, err = q.Exec(ctx, `
 		INSERT INTO sessions (token_hash, user_id, expires_at)
 		VALUES ($1, $2, $3)
 	`, tokenHash, userID, expiresAt)
 	if err != nil {
-		return "", fmt.Errorf("insert session: %w", err)
+		return "", "", 0, fmt.Errorf("insert session: %w", err)
 	}
 
-	if s.rdb != nil {
-		cacheTTL := ttl
-		if cacheTTL > sessionCacheMaxTTL {
-			cacheTTL = sessionCacheMaxTTL
-		}
-		_ = s.rdb.Set(ctx, sessionCacheKey(hexDigest), strconv.FormatInt(userID, 10), cacheTTL).Err()
-	}
+	return rawToken, hexDigest, ttl, nil
+}
 
+func (s *Service) cacheSessionToken(ctx context.Context, hexDigest string, userID int64, ttl time.Duration) {
+	if s.rdb == nil {
+		return
+	}
+	cacheTTL := ttl
+	if cacheTTL > sessionCacheMaxTTL {
+		cacheTTL = sessionCacheMaxTTL
+	}
+	_ = s.rdb.Set(ctx, sessionCacheKey(hexDigest), strconv.FormatInt(userID, 10), cacheTTL).Err()
+}
+
+// CreateSession issues a cryptographically random 32-byte opaque session token,
+// persists its SHA-256 hash in PostgreSQL, and warms the Redis session cache.
+func (s *Service) CreateSession(ctx context.Context, userID int64) (string, error) {
+	rawToken, hexDigest, ttl, err := s.createSessionTx(ctx, s.db, userID)
+	if err != nil {
+		return "", err
+	}
+	s.cacheSessionToken(ctx, hexDigest, userID, ttl)
 	return rawToken, nil
 }
 

@@ -287,22 +287,7 @@ func (s *Service) LoginWithChallenge(ctx context.Context, identifier, password s
 		return nil, "", "", false, err
 	}
 
-	if user.TOTPEnabled {
-		challengeToken, err = generateChallengeToken()
-		if err != nil {
-			return nil, "", "", false, err
-		}
-		s.storeChallenge(ctx, challengeToken, user.ID)
-		return user, "", challengeToken, true, nil
-	}
-
-	sessionToken, err = s.CreateSession(ctx, user.ID)
-	if err != nil {
-		return nil, "", "", false, err
-	}
-
-	s.cacheUser(ctx, user)
-	return user, sessionToken, "", false, nil
+	return s.finalizeLoginTx(ctx, user.ID, true)
 }
 
 // Verify2FAChallenge validates a pending 2FA login challenge token and a 6-digit TOTP
@@ -411,6 +396,11 @@ func (s *Service) Verify2FAChallenge(ctx context.Context, challengeToken, code s
 		}
 	}
 
+	sessionToken, hexDigest, ttl, err := s.createSessionTx(ctx, tx, u.ID)
+	if err != nil {
+		return nil, "", err
+	}
+
 	// Atomically consume the challenge token before committing so concurrent replays fail cleanly.
 	if !s.consumeChallenge(ctx, challengeToken) {
 		return nil, "", model.ErrUnauthorized("Invalid or expired two-factor challenge")
@@ -420,12 +410,7 @@ func (s *Service) Verify2FAChallenge(ctx context.Context, challengeToken, code s
 		return nil, "", fmt.Errorf("commit verify 2fa tx: %w", err)
 	}
 
-	sessionToken, err := s.CreateSession(ctx, u.ID)
-	if err != nil {
-		return nil, "", err
-	}
-
-	s.cacheUser(ctx, u)
+	s.cacheSessionToken(ctx, hexDigest, u.ID, ttl)
 	return u, sessionToken, nil
 }
 

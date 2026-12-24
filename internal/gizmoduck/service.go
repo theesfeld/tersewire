@@ -287,6 +287,59 @@ func (s *Service) verifyLoginCredentials(ctx context.Context, identifier, passwo
 	return user, nil
 }
 
+// finalizeLoginTx re-checks suspension and (optionally) TOTP status under a Tier 5
+// users(id) FOR UPDATE row lock after Argon2id verification, then inserts the session
+// atomically inside the same transaction so concurrent SuspendUser or ConfirmTOTPSetup
+// cannot be bypassed.
+func (s *Service) finalizeLoginTx(ctx context.Context, userID int64, check2FA bool) (user *model.User, sessionToken string, challengeToken string, requires2FA bool, err error) {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return nil, "", "", false, fmt.Errorf("begin finalize login tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	u, err := scanUser(tx.QueryRow(ctx, `
+		SELECT `+userSelectColumns+`
+		FROM users
+		WHERE id = $1
+		FOR UPDATE
+	`, userID))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, "", "", false, model.ErrUnauthorized("Invalid credentials")
+		}
+		return nil, "", "", false, fmt.Errorf("lock login user: %w", err)
+	}
+
+	if u.SuspendedAt != nil {
+		return nil, "", "", false, model.ErrAccountSuspended()
+	}
+
+	if check2FA && u.TOTPEnabled {
+		challengeToken, err = generateChallengeToken()
+		if err != nil {
+			return nil, "", "", false, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return nil, "", "", false, fmt.Errorf("commit 2fa login check tx: %w", err)
+		}
+		s.storeChallenge(ctx, challengeToken, u.ID)
+		return u, "", challengeToken, true, nil
+	}
+
+	rawToken, hexDigest, ttl, err := s.createSessionTx(ctx, tx, u.ID)
+	if err != nil {
+		return nil, "", "", false, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, "", "", false, fmt.Errorf("commit login session tx: %w", err)
+	}
+
+	s.cacheSessionToken(ctx, hexDigest, u.ID, ttl)
+	return u, rawToken, "", false, nil
+}
+
 // Login authenticates a user by handle or email (case-insensitive) and issues a new session token.
 func (s *Service) Login(ctx context.Context, identifier, password string) (*model.User, string, error) {
 	user, err := s.verifyLoginCredentials(ctx, identifier, password)
@@ -294,13 +347,11 @@ func (s *Service) Login(ctx context.Context, identifier, password string) (*mode
 		return nil, "", err
 	}
 
-	token, err := s.CreateSession(ctx, user.ID)
+	lockedUser, token, _, _, err := s.finalizeLoginTx(ctx, user.ID, false)
 	if err != nil {
 		return nil, "", err
 	}
-
-	s.cacheUser(ctx, user)
-	return user, token, nil
+	return lockedUser, token, nil
 }
 
 // Logout invalidates an active session token.
