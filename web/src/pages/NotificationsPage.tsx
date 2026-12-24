@@ -31,6 +31,8 @@ function getActionCopy(type: NotificationType): string {
       return 'mentioned you';
     case 'FOLLOW':
       return 'followed you';
+    case 'FOLLOW_REQUEST':
+      return 'requested to follow you';
   }
 }
 
@@ -54,6 +56,7 @@ function NotificationTypeIcon({ type }: { type: NotificationType }) {
         </span>
       );
     case 'FOLLOW':
+    case 'FOLLOW_REQUEST':
       return <ProfileIcon size={24} active className="text-[var(--accent)]" />;
   }
 }

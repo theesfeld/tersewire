@@ -77,10 +77,111 @@ async function copyProfileUrl(url: string): Promise<boolean> {
   }
 }
 
+function LockInlineIcon({ size = 16, className }: { size?: number; className?: string }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-label="Protected account"
+      className={className}
+    >
+      <rect
+        x="5"
+        y="10.5"
+        width="14"
+        height="10"
+        rx="2"
+        stroke="currentColor"
+        strokeWidth={1.9}
+      />
+      <path
+        d="M8.5 10.5V7.75a3.5 3.5 0 1 1 7 0v2.75"
+        stroke="currentColor"
+        strokeWidth={1.9}
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+function EnvelopeInlineIcon({ size = 18, className }: { size?: number; className?: string }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      className={className}
+    >
+      <rect
+        x="3"
+        y="5.25"
+        width="18"
+        height="13.5"
+        rx="2"
+        stroke="currentColor"
+        strokeWidth={1.85}
+      />
+      <path
+        d="m4 6.5 8 6.25 8-6.25"
+        stroke="currentColor"
+        strokeWidth={1.85}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function RSSInlineIcon({ size = 17, className }: { size?: number; className?: string }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      className={className}
+    >
+      <circle cx="6.25" cy="17.75" r="1.75" fill="currentColor" />
+      <path
+        d="M4.5 11.25a8.25 8.25 0 0 1 8.25 8.25M4.5 5.25a14.25 14.25 0 0 1 14.25 14.25"
+        stroke="currentColor"
+        strokeWidth={1.9}
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+function GlobeInlineIcon({ size = 16, className }: { size?: number; className?: string }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      className={className}
+    >
+      <circle cx="12" cy="12" r="8.5" stroke="currentColor" strokeWidth={1.75} />
+      <path
+        d="M3.75 12h16.5M12 3.5c2.25 2.4 3.5 5.4 3.5 8.5s-1.25 6.1-3.5 8.5c-2.25-2.4-3.5-5.4-3.5-8.5s1.25-6.1 3.5-8.5Z"
+        stroke="currentColor"
+        strokeWidth={1.6}
+      />
+    </svg>
+  );
+}
+
 /**
  * Profile Page (`/:handle`, `/:handle/followers`, `/:handle/following`)
  * - ZERO verification badges/checkmarks, ZERO Website/URL row, ZERO bio linkification.
- * - Banner + overlapping 134px Avatar + Follow/Following/Unfollow hover morph + Edit Profile modal.
+ * - Protected account padlock, Requested follow state, optional muted monochrome origin_country
+ *   (ONLY when superadmin enables show_account_country_tag), Message button, and RSS link.
  * - Four chronological tabs: Posts | Replies | Media (3-column square grid) | Likes.
  * - Followers & Following sub-views with tabs + UserRow lists.
  */
@@ -90,6 +191,7 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
   const handleLower = handle.toLowerCase();
   const navigate = useNavigate();
 
+  const config = useAppStore((s) => s.config);
   const currentUser = useAppStore((s) => s.currentUser);
   const storeUser = useAppStore((s) => s.usersByHandle[handleLower]);
   const postsById = useAppStore((s) => s.posts);
@@ -98,6 +200,7 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
   const toggleFollow = useAppStore((s) => s.toggleFollow);
   const toggleMute = useAppStore((s) => s.toggleMute);
   const toggleBlock = useAppStore((s) => s.toggleBlock);
+  const openAuthModal = useAppStore((s) => s.openAuthModal);
   const openLightbox = useAppStore((s) => s.openLightbox);
   const openReportModal = useAppStore((s) => s.openReportModal);
   const addToast = useAppStore((s) => s.addToast);
@@ -113,6 +216,7 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
   const [editModalOpen, setEditModalOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [hoveringFollow, setHoveringFollow] = useState(false);
+  const [hoveringRequested, setHoveringRequested] = useState(false);
   const [hoveringBlock, setHoveringBlock] = useState(false);
 
   // Profile posts feed state
@@ -674,10 +778,18 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
    * Main Profile View (`/:handle`)
    * ============================================================================ */
   const joinedText = formatJoinedDate(profileUser.created_at);
+  const showOriginCountry = Boolean(
+    config.show_account_country_tag && profileUser.origin_country?.trim(),
+  );
+  const showRSSLink = config.enable_rss !== false && !profileUser.is_protected;
+  const showMessageButton = config.enable_dms !== false && !isOwnProfile && !isBlocking;
+  const isProtectedLocked = Boolean(
+    profileUser.is_protected && !isOwnProfile && !profileUser.is_following,
+  );
 
   return (
     <div className="flex flex-1 flex-col">
-      {/* Sticky Back Header (Display Name with ZERO badges + post count) */}
+      {/* Sticky Back Header (Display Name + optional private padlock, ZERO verification badges) */}
       <div className="tw-sticky-header flex items-center gap-5 px-4">
         <button
           type="button"
@@ -688,8 +800,14 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
           <ArrowLeftIcon size={20} />
         </button>
         <div className="min-w-0">
-          <h1 className="m-0 truncate text-[20px] font-bold leading-6 text-[var(--text-primary)]">
-            {profileUser.display_name}
+          <h1 className="m-0 flex items-center gap-1.5 truncate text-[20px] font-bold leading-6 text-[var(--text-primary)]">
+            <span className="truncate">{profileUser.display_name}</span>
+            {profileUser.is_protected && (
+              <LockInlineIcon
+                size={16}
+                className="shrink-0 text-[var(--text-secondary)]"
+              />
+            )}
           </h1>
           <div className="tw-nums text-[13px] leading-4 text-[var(--text-secondary)]">
             {formatFullCount(profileUser.post_count)}{' '}
@@ -737,6 +855,20 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
           </div>
 
           <div className="flex items-center gap-2">
+            {/* Subtle RSS Feed Link (public accounts only, when enable_rss is on) */}
+            {showRSSLink && (
+              <a
+                href={`/${encodeURIComponent(profileUser.handle)}.rss`}
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label={`RSS feed for @${profileUser.handle}`}
+                title={`RSS feed (/${profileUser.handle}.rss)`}
+                className="flex h-[36px] w-[36px] items-center justify-center rounded-full border border-[var(--border-subtle)] bg-transparent text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <RSSInlineIcon size={17} />
+              </a>
+            )}
+
             {isOwnProfile ? (
               <button
                 type="button"
@@ -828,7 +960,26 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
                   )}
                 </div>
 
-                {/* Primary Follow / Following / Blocked Action */}
+                {/* Direct Message Button (when enable_dms is on) */}
+                {showMessageButton && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!currentUser) {
+                        openAuthModal('login');
+                        return;
+                      }
+                      navigate(`/messages?with=${encodeURIComponent(profileUser.handle)}`);
+                    }}
+                    aria-label={`Message @${profileUser.handle}`}
+                    title={`Message @${profileUser.handle}`}
+                    className="flex h-[36px] w-[36px] items-center justify-center rounded-full border border-[var(--border-subtle)] bg-transparent text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                  >
+                    <EnvelopeInlineIcon size={18} />
+                  </button>
+                )}
+
+                {/* Primary Follow / Requested / Following / Blocked Action */}
                 {isBlocking ? (
                   <button
                     type="button"
@@ -854,6 +1005,19 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
                   >
                     {hoveringFollow ? 'Unfollow' : 'Following'}
                   </button>
+                ) : profileUser.follow_request_pending ? (
+                  <button
+                    type="button"
+                    onClick={() => void toggleFollow(profileUser.handle)}
+                    onMouseEnter={() => setHoveringRequested(true)}
+                    onMouseLeave={() => setHoveringRequested(false)}
+                    onFocus={() => setHoveringRequested(true)}
+                    onBlur={() => setHoveringRequested(false)}
+                    aria-label={`Cancel follow request to @${profileUser.handle}`}
+                    className="inline-flex h-[36px] min-w-[104px] items-center justify-center rounded-full border border-[var(--border-subtle)] bg-transparent px-4 text-[15px] font-bold text-[var(--text-primary)] transition-colors hover:border-[var(--danger-border)] hover:bg-[var(--danger-tint)] hover:text-[var(--danger)]"
+                  >
+                    {hoveringRequested ? 'Cancel' : 'Requested'}
+                  </button>
                 ) : (
                   <button
                     type="button"
@@ -869,10 +1033,16 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
           </div>
         </div>
 
-        {/* Display Name (ZERO badges) + @handle + "Follows you" */}
+        {/* Display Name (ZERO verification badges; subtle private padlock if protected) + @handle */}
         <div className="mt-3">
-          <div className="break-words text-[20px] font-extrabold leading-6 text-[var(--text-primary)]">
-            {profileUser.display_name}
+          <div className="flex items-center gap-1.5 break-words text-[20px] font-extrabold leading-6 text-[var(--text-primary)]">
+            <span>{profileUser.display_name}</span>
+            {profileUser.is_protected && (
+              <LockInlineIcon
+                size={17}
+                className="shrink-0 text-[var(--text-secondary)]"
+              />
+            )}
           </div>
           <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
             <span className="text-[15px] leading-5 text-[var(--text-secondary)]">
@@ -898,12 +1068,21 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
           </div>
         )}
 
-        {/* Location + Joined Date ONLY (STRICTLY ZERO Website/URL Row) */}
+        {/* Location + Optional Muted Monochrome Country Metadata (ONLY when superadmin enables) + Joined Date */}
         <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-[15px] leading-5 text-[var(--text-secondary)]">
           {profileUser.location.trim().length > 0 && (
             <span className="inline-flex items-center gap-1">
               <LocationPinIcon size={17} className="shrink-0" />
               <span>{profileUser.location}</span>
+            </span>
+          )}
+          {showOriginCountry && (
+            <span
+              title="Account origin region"
+              className="inline-flex items-center gap-1 font-mono text-[13px] text-[var(--text-secondary)]"
+            >
+              <GlobeInlineIcon size={15} className="shrink-0" />
+              <span>{profileUser.origin_country}</span>
             </span>
           )}
           {joinedText && (
@@ -1078,6 +1257,19 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
                 )}
               </section>
             )
+          ) : isProtectedLocked ? (
+            <div className="mx-auto flex max-w-[360px] flex-col items-start px-6 py-12">
+              <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-full border border-[var(--border-primary)] bg-[var(--bg-secondary)] text-[var(--text-secondary)]">
+                <LockInlineIcon size={20} />
+              </div>
+              <h2 className="m-0 text-[26px] font-extrabold leading-8 text-[var(--text-primary)]">
+                These posts are protected
+              </h2>
+              <p className="mb-0 mt-2 text-[15px] leading-5 text-[var(--text-secondary)]">
+                Only approved followers can see @{profileUser.handle}&apos;s posts. Click Follow to
+                send a request.
+              </p>
+            </div>
           ) : visiblePosts.length === 0 ? (
             <div className="mx-auto flex max-w-[360px] flex-col items-start px-6 py-12">
               <h2 className="m-0 text-[26px] font-extrabold leading-8 text-[var(--text-primary)]">

@@ -385,6 +385,10 @@ func buildGatewayHandler(application *app.App) http.Handler {
 		Engagement:    application.Engagement,
 		Timeline:      application.Timeline,
 		Earlybird:     application.Earlybird,
+		GeoIP:         application.GeoIP,
+		Power:         application.Power,
+		DM:            application.DM,
+		RSS:           application.RSS,
 	})
 }
 

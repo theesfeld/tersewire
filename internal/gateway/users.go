@@ -24,6 +24,21 @@ type updateMeRequest struct {
 
 type followResponse struct {
 	Following bool `json:"following"`
+	Requested bool `json:"requested,omitempty"`
+}
+
+type updateMySettingsRequest struct {
+	IsProtected    *bool   `json:"is_protected"`
+	DMPolicy       *string `json:"dm_policy"`
+	AutoDeleteDays *int    `json:"auto_delete_days"`
+}
+
+type followRequestsResponse struct {
+	Requests []model.FollowRequest `json:"requests"`
+}
+
+type approveFollowRequestResponse struct {
+	Approved bool `json:"approved"`
 }
 
 type blockResponse struct {
@@ -34,6 +49,13 @@ type muteResponse struct {
 	Muting bool `json:"muting"`
 }
 
+func (g *gateway) isProtectedAccountsEnabled() bool {
+	if g.svc.Instance == nil {
+		return true
+	}
+	return g.svc.Instance.Policies().EnableProtectedAccounts
+}
+
 func (g *gateway) handleGetUser(w http.ResponseWriter, r *http.Request) {
 	handle := chi.URLParam(r, "handle")
 	user, err := g.svc.Gizmoduck.GetByHandle(r.Context(), handle)
@@ -42,7 +64,7 @@ func (g *gateway) handleGetUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pub := user.PublicCopy()
+	pub := g.svc.Gizmoduck.PublicCopy(user)
 	if viewerID := viewerIDFromContext(r.Context()); viewerID != nil && g.svc.Flock != nil {
 		_ = g.svc.Flock.AnnotateUsers(r.Context(), viewerID, []*model.User{pub})
 	}
@@ -84,6 +106,36 @@ func (g *gateway) handleUpdateMe(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, userResponse{User: updated})
 }
 
+func (g *gateway) handleUpdateMySettings(w http.ResponseWriter, r *http.Request) {
+	viewer, ok := requireViewer(w, r)
+	if !ok {
+		return
+	}
+
+	var req updateMySettingsRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+
+	if req.IsProtected != nil && *req.IsProtected && !g.isProtectedAccountsEnabled() {
+		writeError(w, model.ErrForbidden("Protected accounts are disabled on this instance"))
+		return
+	}
+
+	updated, err := g.svc.Gizmoduck.UpdateAccountSettings(r.Context(), viewer.ID, gizmoduck.AccountSettingsPatch{
+		IsProtected:    req.IsProtected,
+		DMPolicy:       req.DMPolicy,
+		AutoDeleteDays: req.AutoDeleteDays,
+	})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, userResponse{User: updated})
+}
+
 func (g *gateway) handleUserPosts(w http.ResponseWriter, r *http.Request) {
 	handle := chi.URLParam(r, "handle")
 	target, err := g.svc.Gizmoduck.GetByHandle(r.Context(), handle)
@@ -102,10 +154,48 @@ func (g *gateway) handleUserPosts(w http.ResponseWriter, r *http.Request) {
 		tab = "posts"
 	}
 
-	page, err := g.svc.Timeline.GetUserTimeline(r.Context(), target.ID, viewerIDFromContext(r.Context()), tab, cursor, limit)
+	viewerID := viewerIDFromContext(r.Context())
+
+	// Protected accounts only expose posts to themselves and approved followers.
+	if target.IsProtected {
+		allowed := viewerID != nil && *viewerID == target.ID
+		if !allowed && viewerID != nil && g.svc.Flock != nil {
+			if following, fErr := g.svc.Flock.IsFollowing(r.Context(), *viewerID, target.ID); fErr == nil && following {
+				allowed = true
+			}
+		}
+		if !allowed {
+			writeJSON(w, http.StatusOK, model.CursorPage[model.Post]{
+				Items:   []model.Post{},
+				HasMore: false,
+			})
+			return
+		}
+	}
+
+	page, err := g.svc.Timeline.GetUserTimeline(r.Context(), target.ID, viewerID, tab, cursor, limit)
 	if err != nil {
 		writeError(w, err)
 		return
+	}
+
+	// On the first page of the "posts" tab, prepend the author's pinned post (deduplicating from chronological items).
+	if tab == "posts" && cursor == 0 && target.PinnedPostID != nil && *target.PinnedPostID > 0 {
+		pinnedID := *target.PinnedPostID
+		if pinned, pErr := g.svc.Tweetypie.GetPost(r.Context(), pinnedID, viewerID); pErr == nil && pinned != nil && pinned.AuthorID == target.ID {
+			pinnedCopy := *pinned
+			pinnedCopy.IsPinned = true
+
+			merged := make([]model.Post, 0, len(page.Items)+1)
+			merged = append(merged, pinnedCopy)
+			for _, item := range page.Items {
+				if item.ID == pinnedCopy.ID {
+					continue
+				}
+				merged = append(merged, item)
+			}
+			page.Items = merged
+		}
 	}
 
 	writeJSON(w, http.StatusOK, page)
@@ -276,6 +366,30 @@ func (g *gateway) handleFollow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Protected accounts require follow approval rather than immediate following.
+	if target.IsProtected && g.isProtectedAccountsEnabled() && target.ID != viewer.ID {
+		alreadyFollowing, fErr := g.svc.Flock.IsFollowing(r.Context(), viewer.ID, target.ID)
+		if fErr != nil {
+			writeError(w, fErr)
+			return
+		}
+		if alreadyFollowing {
+			writeJSON(w, http.StatusOK, followResponse{Following: true})
+			return
+		}
+
+		created, reqErr := g.svc.Flock.RequestFollow(r.Context(), viewer.ID, target.ID)
+		if reqErr != nil {
+			writeError(w, reqErr)
+			return
+		}
+		if created && g.svc.Notifications != nil {
+			_ = g.svc.Notifications.Notify(r.Context(), target.ID, viewer.ID, string(model.NotificationFollowRequest), nil)
+		}
+		writeJSON(w, http.StatusOK, followResponse{Following: false, Requested: true})
+		return
+	}
+
 	created, err := g.svc.Flock.Follow(r.Context(), viewer.ID, target.ID)
 	if err != nil {
 		writeError(w, err)
@@ -312,12 +426,104 @@ func (g *gateway) handleUnfollow(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	_ = g.svc.Flock.CancelFollowRequest(r.Context(), viewer.ID, target.ID)
 
 	if removed && g.svc.Timeline != nil {
 		_ = g.svc.Timeline.OnUnfollow(r.Context(), viewer.ID, target.ID)
 	}
 
 	writeJSON(w, http.StatusOK, followResponse{Following: false})
+}
+
+func (g *gateway) handleListFollowRequests(w http.ResponseWriter, r *http.Request) {
+	viewer, ok := requireViewer(w, r)
+	if !ok {
+		return
+	}
+
+	_, limit, err := parseCursorAndLimit(r, 50)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+
+	reqs, err := g.svc.Flock.ListFollowRequests(r.Context(), viewer.ID, limit)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if reqs == nil {
+		reqs = []model.FollowRequest{}
+	}
+
+	if len(reqs) > 0 && g.svc.Gizmoduck != nil {
+		ids := make([]int64, 0, len(reqs))
+		for _, req := range reqs {
+			ids = append(ids, req.RequesterID)
+		}
+		byID, bErr := g.svc.Gizmoduck.BatchGetByIDs(r.Context(), ids)
+		if bErr == nil {
+			for i := range reqs {
+				if u := byID[reqs[i].RequesterID]; u != nil {
+					reqs[i].Requester = g.svc.Gizmoduck.PublicCopy(u)
+				}
+			}
+		}
+	}
+
+	writeJSON(w, http.StatusOK, followRequestsResponse{Requests: reqs})
+}
+
+func (g *gateway) handleApproveFollowRequest(w http.ResponseWriter, r *http.Request) {
+	viewer, ok := requireViewer(w, r)
+	if !ok {
+		return
+	}
+
+	handle := chi.URLParam(r, "handle")
+	requester, err := g.svc.Gizmoduck.GetByHandle(r.Context(), handle)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+
+	approved, err := g.svc.Flock.ApproveFollowRequest(r.Context(), viewer.ID, requester.ID)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+
+	if approved {
+		if g.svc.Timeline != nil {
+			_ = g.svc.Timeline.OnFollow(r.Context(), requester.ID, viewer.ID)
+		}
+		if g.svc.Notifications != nil {
+			_ = g.svc.Notifications.Notify(r.Context(), requester.ID, viewer.ID, string(model.NotificationFollow), nil)
+		}
+	}
+
+	writeJSON(w, http.StatusOK, approveFollowRequestResponse{Approved: approved})
+}
+
+func (g *gateway) handleDeclineFollowRequest(w http.ResponseWriter, r *http.Request) {
+	viewer, ok := requireViewer(w, r)
+	if !ok {
+		return
+	}
+
+	handle := chi.URLParam(r, "handle")
+	requester, err := g.svc.Gizmoduck.GetByHandle(r.Context(), handle)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+
+	if err := g.svc.Flock.DeclineFollowRequest(r.Context(), viewer.ID, requester.ID); err != nil {
+		writeError(w, err)
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (g *gateway) handleBlock(w http.ResponseWriter, r *http.Request) {

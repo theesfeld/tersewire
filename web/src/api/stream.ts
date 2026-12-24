@@ -7,7 +7,7 @@ export type StatusListener = (status: StreamStatus) => void;
 const STREAM_URL = '/api/v1/stream';
 const INITIAL_RECONNECT_MS = 1000;
 const MAX_RECONNECT_MS = 15000;
-const NAMED_EVENTS = ['new_post', 'notification', 'post_deleted'] as const;
+const NAMED_EVENTS = ['new_post', 'notification', 'post_deleted', 'dm_message'] as const;
 
 /**
  * Resilient singleton SSE manager for `/api/v1/stream`.

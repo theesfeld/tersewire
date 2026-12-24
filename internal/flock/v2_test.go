@@ -1,0 +1,188 @@
+package flock
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/theesfeld/tersewire/internal/model"
+)
+
+func isFlockAppErr(err error, code model.ErrorCode) bool {
+	var appErr *model.AppError
+	return errors.As(err, &appErr) && appErr.Code == code
+}
+
+func TestFlockV2IsFollowingAndGetFollowingMap(t *testing.T) {
+	env := setupFlockEnv(t)
+	ctx := context.Background()
+
+	users := env.createTestUsers(t, 4)
+	alice, bob, carol, dave := users[0], users[1], users[2], users[3]
+
+	// Initially false.
+	ok, err := env.flock.IsFollowing(ctx, alice.ID, bob.ID)
+	if err != nil || ok {
+		t.Fatalf("expected IsFollowing=false initially, got ok=%v err=%v", ok, err)
+	}
+	// Self is always false.
+	ok, err = env.flock.IsFollowing(ctx, alice.ID, alice.ID)
+	if err != nil || ok {
+		t.Fatalf("expected IsFollowing(self)=false, got ok=%v err=%v", ok, err)
+	}
+
+	if _, err := env.flock.Follow(ctx, alice.ID, bob.ID); err != nil {
+		t.Fatalf("Follow bob: %v", err)
+	}
+	if _, err := env.flock.Follow(ctx, alice.ID, carol.ID); err != nil {
+		t.Fatalf("Follow carol: %v", err)
+	}
+	if _, err := env.flock.Follow(ctx, alice.ID, dave.ID); err != nil {
+		t.Fatalf("Follow dave: %v", err)
+	}
+	if _, err := env.flock.Unfollow(ctx, alice.ID, dave.ID); err != nil {
+		t.Fatalf("Unfollow dave: %v", err)
+	}
+
+	ok, err = env.flock.IsFollowing(ctx, alice.ID, bob.ID)
+	if err != nil || !ok {
+		t.Fatalf("expected IsFollowing(alice, bob)=true, got ok=%v err=%v", ok, err)
+	}
+	ok, err = env.flock.IsFollowing(ctx, alice.ID, dave.ID)
+	if err != nil || ok {
+		t.Fatalf("expected IsFollowing(alice, dave)=false after unfollow, got ok=%v err=%v", ok, err)
+	}
+
+	fmap, err := env.flock.GetFollowingMap(ctx, alice.ID, []int64{alice.ID, bob.ID, carol.ID, dave.ID, bob.ID})
+	if err != nil {
+		t.Fatalf("GetFollowingMap: %v", err)
+	}
+	if !fmap[bob.ID] || !fmap[carol.ID] || fmap[dave.ID] || fmap[alice.ID] {
+		t.Fatalf("unexpected GetFollowingMap result: %+v", fmap)
+	}
+}
+
+func TestFlockV2FollowRequestsAndAnnotateUsers(t *testing.T) {
+	env := setupFlockEnv(t)
+	ctx := context.Background()
+
+	users := env.createTestUsers(t, 4)
+	alice, bob, carol, dave := users[0], users[1], users[2], users[3]
+
+	// Reject self follow request.
+	if _, err := env.flock.RequestFollow(ctx, alice.ID, alice.ID); !isFlockAppErr(err, model.ErrCodeValidationError) {
+		t.Fatalf("expected validation error for self follow request, got %v", err)
+	}
+
+	// Bob and Carol request to follow Alice (protected target).
+	created, err := env.flock.RequestFollow(ctx, bob.ID, alice.ID)
+	if err != nil || !created {
+		t.Fatalf("RequestFollow bob->alice: created=%v err=%v", created, err)
+	}
+	// Idempotent duplicate request returns created=false.
+	createdAgain, err := env.flock.RequestFollow(ctx, bob.ID, alice.ID)
+	if err != nil || createdAgain {
+		t.Fatalf("duplicate RequestFollow bob->alice: created=%v err=%v", createdAgain, err)
+	}
+	if _, err := env.flock.RequestFollow(ctx, carol.ID, alice.ID); err != nil {
+		t.Fatalf("RequestFollow carol->alice: %v", err)
+	}
+	if _, err := env.flock.RequestFollow(ctx, dave.ID, alice.ID); err != nil {
+		t.Fatalf("RequestFollow dave->alice: %v", err)
+	}
+
+	// ListFollowRequests returns all 3 incoming requests.
+	reqs, err := env.flock.ListFollowRequests(ctx, alice.ID, 10)
+	if err != nil {
+		t.Fatalf("ListFollowRequests: %v", err)
+	}
+	if len(reqs) != 3 {
+		t.Fatalf("expected 3 follow requests, got %d", len(reqs))
+	}
+
+	// AnnotateUsers batch-populates FollowRequestPending for Bob viewing [Alice, Carol, Bob].
+	aliceCopy := alice.PublicCopy()
+	carolCopy := carol.PublicCopy()
+	bobSelf := bob.PublicCopy()
+	if err := env.flock.AnnotateUsers(ctx, &bob.ID, []*model.User{aliceCopy, carolCopy, bobSelf}); err != nil {
+		t.Fatalf("AnnotateUsers: %v", err)
+	}
+	if !aliceCopy.FollowRequestPending {
+		t.Fatalf("expected FollowRequestPending=true for alice when viewed by bob")
+	}
+	if carolCopy.FollowRequestPending {
+		t.Fatalf("expected FollowRequestPending=false for carol when viewed by bob")
+	}
+	if bobSelf.FollowRequestPending {
+		t.Fatalf("expected FollowRequestPending=false for self")
+	}
+
+	// Dave cancels his own request.
+	if err := env.flock.CancelFollowRequest(ctx, dave.ID, alice.ID); err != nil {
+		t.Fatalf("CancelFollowRequest: %v", err)
+	}
+
+	// Alice declines Carol's request -> no follow edge created.
+	if err := env.flock.DeclineFollowRequest(ctx, alice.ID, carol.ID); err != nil {
+		t.Fatalf("DeclineFollowRequest: %v", err)
+	}
+	if following, _ := env.flock.IsFollowing(ctx, carol.ID, alice.ID); following {
+		t.Fatalf("declined request must not create follow edge")
+	}
+
+	// Alice approves Bob's request -> removes request + creates FOLLOW edge + updates counts.
+	approved, err := env.flock.ApproveFollowRequest(ctx, alice.ID, bob.ID)
+	if err != nil || !approved {
+		t.Fatalf("ApproveFollowRequest: approved=%v err=%v", approved, err)
+	}
+	// Approving again returns approved=false.
+	approvedAgain, err := env.flock.ApproveFollowRequest(ctx, alice.ID, bob.ID)
+	if err != nil || approvedAgain {
+		t.Fatalf("second ApproveFollowRequest: approved=%v err=%v", approvedAgain, err)
+	}
+
+	if following, err := env.flock.IsFollowing(ctx, bob.ID, alice.ID); err != nil || !following {
+		t.Fatalf("expected bob following alice after approval, got following=%v err=%v", following, err)
+	}
+	aliceFresh, _ := env.users.GetByID(ctx, alice.ID)
+	bobFresh, _ := env.users.GetByID(ctx, bob.ID)
+	if aliceFresh.FollowerCount != 1 || bobFresh.FollowingCount != 1 {
+		t.Fatalf("expected follower/following counts 1/1, got %d/%d", aliceFresh.FollowerCount, bobFresh.FollowingCount)
+	}
+
+	// AnnotateUsers after approval: IsFollowing=true, FollowRequestPending=false.
+	aliceAfter := alice.PublicCopy()
+	if err := env.flock.AnnotateUsers(ctx, &bob.ID, []*model.User{aliceAfter}); err != nil {
+		t.Fatalf("AnnotateUsers after approval: %v", err)
+	}
+	if aliceAfter.IsFollowing == nil || !*aliceAfter.IsFollowing || aliceAfter.FollowRequestPending {
+		t.Fatalf("expected IsFollowing=true and FollowRequestPending=false after approval, got %+v", aliceAfter)
+	}
+
+	// Already following -> RequestFollow is a no-op (created=false).
+	createdAlready, err := env.flock.RequestFollow(ctx, bob.ID, alice.ID)
+	if err != nil || createdAlready {
+		t.Fatalf("expected no-op RequestFollow when already following, got created=%v err=%v", createdAlready, err)
+	}
+
+	// Blocking rejects follow requests in both directions and clears any pending requests.
+	if _, err := env.flock.RequestFollow(ctx, carol.ID, alice.ID); err != nil {
+		t.Fatalf("re-request carol->alice: %v", err)
+	}
+	if err := env.flock.Block(ctx, alice.ID, carol.ID); err != nil {
+		t.Fatalf("Block alice->carol: %v", err)
+	}
+	reqsAfterBlock, err := env.flock.ListFollowRequests(ctx, alice.ID, 10)
+	if err != nil {
+		t.Fatalf("ListFollowRequests after block: %v", err)
+	}
+	if len(reqsAfterBlock) != 0 {
+		t.Fatalf("expected 0 follow requests after block, got %d", len(reqsAfterBlock))
+	}
+	if _, err := env.flock.RequestFollow(ctx, carol.ID, alice.ID); !isFlockAppErr(err, model.ErrCodeBlocked) {
+		t.Fatalf("expected BLOCKED error on RequestFollow after block, got %v", err)
+	}
+	if _, err := env.flock.RequestFollow(ctx, alice.ID, carol.ID); !isFlockAppErr(err, model.ErrCodeBlocked) {
+		t.Fatalf("expected BLOCKED error on reverse RequestFollow after block, got %v", err)
+	}
+}

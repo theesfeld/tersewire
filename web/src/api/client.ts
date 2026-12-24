@@ -1,25 +1,42 @@
 import type {
   APIError,
   APIErrorCode,
+  AccountSettingsPatch,
   ActiveTag,
+  AddMutedWordDTO,
   AdminConfigExport,
   AdminOverview,
   AdminSettingsPatch,
   AuditLogEntry,
+  BookmarkFolder,
   CacheTestResponse,
+  CountryInfo,
   CreateInviteDTO,
+  CreateListDTO,
   CreatePostRequest,
   CreateReportDTO,
+  CreateStarterPackDTO,
   CursorPage,
   DBTestResponse,
+  DMConversation,
+  DMMessage,
+  DraftDTO,
+  FollowRequest,
+  GeoIPStatus,
+  GeoIPTestResponse,
   InstanceSettings,
   InviteCode,
   LoginRequest,
+  LoginResponse,
   MaintenanceAction,
   MaintenanceResult,
   Media,
+  MutedWord,
   NotificationPage,
+  Poll,
   Post,
+  PostDraft,
+  PostEdit,
   RegisterDTO,
   Report,
   ReportStatus,
@@ -31,9 +48,14 @@ import type {
   SetupCompleteDTO,
   SetupCompleteResponse,
   SetupStatus,
+  StarterPack,
+  TOTPSetupResponse,
   ThreadResponse,
+  TimelineMarker,
+  UpdateListDTO,
   UpdateProfileRequest,
   User,
+  UserList,
   UserRole,
 } from '../types/api';
 
@@ -54,6 +76,11 @@ export interface AuthResponse {
 
 export interface FollowResponse {
   following: boolean;
+  requested?: boolean;
+}
+
+export interface GeoIPStatusResponse extends GeoIPStatus {
+  countries: CountryInfo[];
 }
 
 export interface BlockResponse {
@@ -261,8 +288,33 @@ export function register(dto: RegisterDTO): Promise<AuthResponse> {
   return request<AuthResponse>('/auth/register', { method: 'POST', body: payload });
 }
 
-export function login(dto: LoginRequest): Promise<AuthResponse> {
-  return request<AuthResponse>('/auth/login', { method: 'POST', body: dto });
+export function login(dto: LoginRequest): Promise<LoginResponse> {
+  return request<LoginResponse>('/auth/login', { method: 'POST', body: dto });
+}
+
+export function verify2FA(challengeToken: string, code: string): Promise<AuthResponse> {
+  return request<AuthResponse>('/auth/2fa/verify', {
+    method: 'POST',
+    body: { challenge_token: challengeToken, code },
+  });
+}
+
+export function begin2FASetup(): Promise<TOTPSetupResponse> {
+  return request<TOTPSetupResponse>('/auth/2fa/setup', { method: 'POST' });
+}
+
+export function confirm2FASetup(code: string): Promise<{ recovery_codes: string[] }> {
+  return request<{ recovery_codes: string[] }>('/auth/2fa/confirm', {
+    method: 'POST',
+    body: { code },
+  });
+}
+
+export function disable2FA(password: string, code: string): Promise<void> {
+  return request<void>('/auth/2fa/disable', {
+    method: 'POST',
+    body: { password, code },
+  });
 }
 
 export function logout(): Promise<void> {
@@ -463,9 +515,11 @@ export function unbookmarkPost(id: string): Promise<BookmarkResponse> {
 export function getBookmarks(
   cursor?: string,
   limit?: number,
+  folderId?: string,
+  q?: string,
   signal?: AbortSignal,
 ): Promise<CursorPage<Post>> {
-  const qs = buildQuery({ cursor, limit });
+  const qs = buildQuery({ cursor, limit, folder_id: folderId, q });
   return request<CursorPage<Post>>(`/bookmarks${qs}`, { signal });
 }
 
@@ -728,6 +782,428 @@ export function listAuditLogs(
   return request<CursorPage<AuditLogEntry>>(`/admin/audit-logs${qs}`, { signal });
 }
 
+/* ============================================================================
+ * Tersewire v2 — Account Privacy, Export, Follow Requests & Pinning
+ * ============================================================================ */
+
+export function updateAccountSettings(patch: AccountSettingsPatch): Promise<{ user: User }> {
+  return request<{ user: User }>('/users/me/settings', {
+    method: 'PATCH',
+    body: patch,
+  });
+}
+
+export async function downloadAccountExport(): Promise<Blob> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}/me/export`, {
+      method: 'GET',
+      credentials: 'include',
+      headers: { Accept: 'application/json' },
+    });
+  } catch {
+    throw new TersewireAPIError(
+      0,
+      'NETWORK_ERROR',
+      'Unable to reach Tersewire server. Check your connection and try again.',
+    );
+  }
+
+  if (!response.ok) {
+    let parsed: Partial<APIError> | null = null;
+    try {
+      parsed = (await response.json()) as Partial<APIError>;
+    } catch {
+      parsed = null;
+    }
+    const code = parsed?.error?.code ?? defaultErrorCode(response.status);
+    const message =
+      parsed?.error?.message || response.statusText || `Export failed (${response.status})`;
+    throw new TersewireAPIError(response.status, code, message);
+  }
+
+  const blob = await response.blob();
+  if (typeof document !== 'undefined') {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'tersewire-export.json';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+  return blob;
+}
+
+export function listFollowRequests(
+  signal?: AbortSignal,
+): Promise<{ requests: FollowRequest[] }> {
+  return request<{ requests: FollowRequest[] }>('/follow-requests', { signal });
+}
+
+export function approveFollowRequest(handle: string): Promise<{ approved: boolean }> {
+  return request<{ approved: boolean }>(
+    `/follow-requests/${encodeURIComponent(handle)}/approve`,
+    { method: 'POST' },
+  );
+}
+
+export function declineFollowRequest(handle: string): Promise<void> {
+  return request<void>(`/follow-requests/${encodeURIComponent(handle)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function pinPost(id: string): Promise<{ pinned_post_id: string }> {
+  return request<{ pinned_post_id: string }>(`/posts/${encodeURIComponent(id)}/pin`, {
+    method: 'POST',
+  });
+}
+
+export function unpinPost(id: string): Promise<void> {
+  return request<void>(`/posts/${encodeURIComponent(id)}/pin`, {
+    method: 'DELETE',
+  });
+}
+
+/* ============================================================================
+ * Tersewire v2 — Post Editing & Native Polls
+ * ============================================================================ */
+
+export function editPost(id: string, body: string): Promise<{ post: Post }> {
+  return request<{ post: Post }>(`/posts/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: { body },
+  });
+}
+
+export function getPostHistory(
+  id: string,
+  signal?: AbortSignal,
+): Promise<{ edits: PostEdit[] }> {
+  return request<{ edits: PostEdit[] }>(`/posts/${encodeURIComponent(id)}/history`, {
+    signal,
+  });
+}
+
+export function votePoll(postId: string, optionPosition: number): Promise<{ poll: Poll }> {
+  return request<{ poll: Poll }>(`/posts/${encodeURIComponent(postId)}/poll/vote`, {
+    method: 'POST',
+    body: { option_position: optionPosition },
+  });
+}
+
+/* ============================================================================
+ * Tersewire v2 — Muted Words
+ * ============================================================================ */
+
+export function listMutedWords(signal?: AbortSignal): Promise<{ muted_words: MutedWord[] }> {
+  return request<{ muted_words: MutedWord[] }>('/me/muted-words', { signal });
+}
+
+export function addMutedWord(dto: AddMutedWordDTO): Promise<{ muted_word: MutedWord }> {
+  return request<{ muted_word: MutedWord }>('/me/muted-words', {
+    method: 'POST',
+    body: dto,
+  });
+}
+
+export function deleteMutedWord(id: string): Promise<void> {
+  return request<void>(`/me/muted-words/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+/* ============================================================================
+ * Tersewire v2 — Bookmark Folders
+ * ============================================================================ */
+
+export function listBookmarkFolders(
+  signal?: AbortSignal,
+): Promise<{ folders: BookmarkFolder[] }> {
+  return request<{ folders: BookmarkFolder[] }>('/bookmark-folders', { signal });
+}
+
+export function createBookmarkFolder(name: string): Promise<{ folder: BookmarkFolder }> {
+  return request<{ folder: BookmarkFolder }>('/bookmark-folders', {
+    method: 'POST',
+    body: { name },
+  });
+}
+
+export function renameBookmarkFolder(
+  id: string,
+  name: string,
+): Promise<{ folder: BookmarkFolder }> {
+  return request<{ folder: BookmarkFolder }>(`/bookmark-folders/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: { name },
+  });
+}
+
+export function deleteBookmarkFolder(id: string): Promise<void> {
+  return request<void>(`/bookmark-folders/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function assignBookmarkFolder(postId: string, folderId: string | null): Promise<void> {
+  return request<void>(`/bookmarks/${encodeURIComponent(postId)}`, {
+    method: 'PATCH',
+    body: { folder_id: folderId },
+  });
+}
+
+/* ============================================================================
+ * Tersewire v2 — Drafts & Scheduled Posts
+ * ============================================================================ */
+
+export function listDrafts(signal?: AbortSignal): Promise<{ drafts: PostDraft[] }> {
+  return request<{ drafts: PostDraft[] }>('/drafts', { signal });
+}
+
+export function createDraft(dto: DraftDTO): Promise<{ draft: PostDraft }> {
+  return request<{ draft: PostDraft }>('/drafts', {
+    method: 'POST',
+    body: dto,
+  });
+}
+
+export function updateDraft(id: string, dto: DraftDTO): Promise<{ draft: PostDraft }> {
+  return request<{ draft: PostDraft }>(`/drafts/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: dto,
+  });
+}
+
+export function deleteDraft(id: string): Promise<void> {
+  return request<void>(`/drafts/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+/* ============================================================================
+ * Tersewire v2 — Chronological Lists & Pinned Lists
+ * ============================================================================ */
+
+export function listLists(
+  owner?: string,
+  signal?: AbortSignal,
+): Promise<{ lists: UserList[] }> {
+  const qs = buildQuery({ owner });
+  return request<{ lists: UserList[] }>(`/lists${qs}`, { signal });
+}
+
+export function listPinnedLists(signal?: AbortSignal): Promise<{ lists: UserList[] }> {
+  return request<{ lists: UserList[] }>('/lists/pinned', { signal });
+}
+
+export function createList(dto: CreateListDTO): Promise<{ list: UserList }> {
+  return request<{ list: UserList }>('/lists', {
+    method: 'POST',
+    body: dto,
+  });
+}
+
+export function getList(
+  id: string,
+  signal?: AbortSignal,
+): Promise<{ list: UserList; members?: User[] }> {
+  return request<{ list: UserList; members?: User[] }>(`/lists/${encodeURIComponent(id)}`, {
+    signal,
+  });
+}
+
+export function updateList(id: string, dto: UpdateListDTO): Promise<{ list: UserList }> {
+  return request<{ list: UserList }>(`/lists/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: dto,
+  });
+}
+
+export function deleteList(id: string): Promise<void> {
+  return request<void>(`/lists/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function addListMember(id: string, handle: string): Promise<void> {
+  return request<void>(
+    `/lists/${encodeURIComponent(id)}/members/${encodeURIComponent(handle)}`,
+    { method: 'POST' },
+  );
+}
+
+export function removeListMember(id: string, handle: string): Promise<void> {
+  return request<void>(
+    `/lists/${encodeURIComponent(id)}/members/${encodeURIComponent(handle)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export function pinList(id: string): Promise<void> {
+  return request<void>(`/lists/${encodeURIComponent(id)}/pin`, { method: 'POST' });
+}
+
+export function unpinList(id: string): Promise<void> {
+  return request<void>(`/lists/${encodeURIComponent(id)}/pin`, { method: 'DELETE' });
+}
+
+export function getListTimeline(
+  id: string,
+  cursor?: string,
+  limit?: number,
+  signal?: AbortSignal,
+): Promise<CursorPage<Post>> {
+  const qs = buildQuery({ cursor, limit });
+  return request<CursorPage<Post>>(`/lists/${encodeURIComponent(id)}/timeline${qs}`, {
+    signal,
+  });
+}
+
+/* ============================================================================
+ * Tersewire v2 — Starter Packs
+ * ============================================================================ */
+
+export function listStarterPacks(
+  signal?: AbortSignal,
+): Promise<{ starter_packs: StarterPack[] }> {
+  return request<{ starter_packs: StarterPack[] }>('/starter-packs', { signal });
+}
+
+export function createStarterPack(
+  dto: CreateStarterPackDTO,
+): Promise<{ starter_pack: StarterPack }> {
+  return request<{ starter_pack: StarterPack }>('/starter-packs', {
+    method: 'POST',
+    body: dto,
+  });
+}
+
+export function getStarterPack(
+  slug: string,
+  signal?: AbortSignal,
+): Promise<{ starter_pack: StarterPack }> {
+  return request<{ starter_pack: StarterPack }>(
+    `/starter-packs/${encodeURIComponent(slug)}`,
+    { signal },
+  );
+}
+
+export function followAllStarterPack(
+  slug: string,
+): Promise<{ followed: number; requested?: number }> {
+  return request<{ followed: number; requested?: number }>(
+    `/starter-packs/${encodeURIComponent(slug)}/follow-all`,
+    { method: 'POST' },
+  );
+}
+
+export function deleteStarterPack(id: string): Promise<void> {
+  return request<void>(`/starter-packs/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+/* ============================================================================
+ * Tersewire v2 — Timeline Read-Position Markers
+ * ============================================================================ */
+
+export function getTimelineMarker(
+  feed: string,
+  signal?: AbortSignal,
+): Promise<{ marker: TimelineMarker | null }> {
+  const qs = buildQuery({ feed });
+  return request<{ marker: TimelineMarker | null }>(`/timelines/marker${qs}`, { signal });
+}
+
+export function setTimelineMarker(
+  feed: string,
+  postId: string,
+): Promise<{ marker: TimelineMarker }> {
+  return request<{ marker: TimelineMarker }>('/timelines/marker', {
+    method: 'PUT',
+    body: { feed_key: feed, last_read_post_id: postId },
+  });
+}
+
+/* ============================================================================
+ * Tersewire v2 — Private 1:1 Direct Messages
+ * ============================================================================ */
+
+export function listDMConversations(
+  signal?: AbortSignal,
+): Promise<{ conversations: DMConversation[]; unread_count?: number }> {
+  return request<{ conversations: DMConversation[]; unread_count?: number }>('/dms', {
+    signal,
+  });
+}
+
+export function openDMWith(handle: string): Promise<{ conversation: DMConversation }> {
+  return request<{ conversation: DMConversation }>(
+    `/dms/with/${encodeURIComponent(handle)}`,
+    { method: 'POST' },
+  );
+}
+
+export function listDMMessages(
+  convId: string,
+  cursor?: string,
+  limit?: number,
+  signal?: AbortSignal,
+): Promise<CursorPage<DMMessage>> {
+  const qs = buildQuery({ cursor, limit });
+  return request<CursorPage<DMMessage>>(
+    `/dms/${encodeURIComponent(convId)}/messages${qs}`,
+    { signal },
+  );
+}
+
+export function sendDMMessage(
+  convId: string,
+  body: string,
+): Promise<{ message: DMMessage }> {
+  return request<{ message: DMMessage }>(
+    `/dms/${encodeURIComponent(convId)}/messages`,
+    {
+      method: 'POST',
+      body: { body },
+    },
+  );
+}
+
+export function markDMRead(convId: string, lastMsgId: string): Promise<void> {
+  return request<void>(`/dms/${encodeURIComponent(convId)}/read`, {
+    method: 'POST',
+    body: { last_message_id: lastMsgId },
+  });
+}
+
+/* ============================================================================
+ * Tersewire v2 — Offline GeoIP Admin Control Plane
+ * ============================================================================ */
+
+export function getGeoIPStatus(signal?: AbortSignal): Promise<GeoIPStatusResponse> {
+  return request<GeoIPStatusResponse>('/admin/geoip/status', { signal });
+}
+
+export function uploadGeoIPMMDB(file: File): Promise<GeoIPStatusResponse> {
+  const formData = new FormData();
+  formData.append('file', file);
+  return request<GeoIPStatusResponse>('/admin/geoip/upload', {
+    method: 'POST',
+    formData,
+  });
+}
+
+export function testGeoIPIP(ip: string): Promise<GeoIPTestResponse> {
+  return request<GeoIPTestResponse>('/admin/geoip/test', {
+    method: 'POST',
+    body: { ip },
+  });
+}
+
 /**
  * Grouped API client export for ergonomic `api.<method>(...)` usage.
  */
@@ -738,10 +1214,16 @@ export const api = {
   createReport,
   register,
   login,
+  verify2FA,
+  begin2FASetup,
+  confirm2FASetup,
+  disable2FA,
   logout,
   getMe,
   getUser,
   updateMe,
+  updateAccountSettings,
+  downloadAccountExport,
   getUserPosts,
   getFollowers,
   getFollowing,
@@ -749,15 +1231,25 @@ export const api = {
   getBlockedUsers,
   followUser,
   unfollowUser,
+  listFollowRequests,
+  approveFollowRequest,
+  declineFollowRequest,
   blockUser,
   unblockUser,
   muteUser,
   unmuteUser,
   createPost,
+  editPost,
+  getPostHistory,
+  votePoll,
+  pinPost,
+  unpinPost,
   getThread,
   deletePost,
   getFollowingTimeline,
   getLatestTimeline,
+  getTimelineMarker,
+  setTimelineMarker,
   likePost,
   unlikePost,
   repostPost,
@@ -766,6 +1258,39 @@ export const api = {
   unbookmarkPost,
   getBookmarks,
   clearBookmarks,
+  listBookmarkFolders,
+  createBookmarkFolder,
+  renameBookmarkFolder,
+  deleteBookmarkFolder,
+  assignBookmarkFolder,
+  listMutedWords,
+  addMutedWord,
+  deleteMutedWord,
+  listDrafts,
+  createDraft,
+  updateDraft,
+  deleteDraft,
+  listLists,
+  listPinnedLists,
+  createList,
+  getList,
+  updateList,
+  deleteList,
+  addListMember,
+  removeListMember,
+  pinList,
+  unpinList,
+  getListTimeline,
+  listStarterPacks,
+  createStarterPack,
+  getStarterPack,
+  followAllStarterPack,
+  deleteStarterPack,
+  listDMConversations,
+  openDMWith,
+  listDMMessages,
+  sendDMMessage,
+  markDMRead,
   recordViews,
   searchPosts,
   searchPeople,
@@ -796,4 +1321,7 @@ export const api = {
   runMaintenance,
   exportAdminConfig,
   listAuditLogs,
+  getGeoIPStatus,
+  uploadGeoIPMMDB,
+  testGeoIPIP,
 } as const;

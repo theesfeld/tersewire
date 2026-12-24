@@ -17,16 +17,20 @@ import {
   CloseIcon,
   ComposeIcon,
   DisplayIcon,
+  DraftsIcon,
   ExploreIcon,
   HashIcon,
   HomeIcon,
   KeyboardIcon,
+  ListsIcon,
   LogoutIcon,
+  MessagesIcon,
   MoreHorizontalIcon,
   NotificationsIcon,
   ProfileIcon,
   SearchIcon,
   SettingsIcon,
+  StarterPacksIcon,
   TersewireLogo,
 } from './Icons';
 
@@ -53,9 +57,11 @@ export function AppShell({ children }: AppShellProps) {
   const location = useLocation();
   const navigate = useNavigate();
 
+  const config = useAppStore((s) => s.config);
   const currentUser = useAppStore((s) => s.currentUser);
   const authChecked = useAppStore((s) => s.authChecked);
   const unreadNotifications = useAppStore((s) => s.unreadNotifications);
+  const unreadDMs = useAppStore((s) => s.unreadDMs);
   const pendingFollowing = useAppStore((s) => s.pendingNewPosts.following);
   const pendingLatest = useAppStore((s) => s.pendingNewPosts.latest);
   const activeTags = useAppStore((s) => s.activeTags);
@@ -84,7 +90,11 @@ export function AppShell({ children }: AppShellProps) {
   const isHomeActive = pathname === '/' || pathname === '/home';
   const isExploreActive = pathname.startsWith('/explore') || pathname.startsWith('/search');
   const isNotificationsActive = pathname.startsWith('/notifications');
+  const isMessagesActive = pathname.startsWith('/messages');
+  const isListsActive = pathname.startsWith('/lists');
   const isBookmarksActive = pathname.startsWith('/bookmarks');
+  const isStarterPacksActive = pathname.startsWith('/starter-packs');
+  const isDraftsActive = pathname.startsWith('/drafts');
   const isSettingsActive = pathname.startsWith('/settings');
   const isProfileActive = Boolean(
     currentUser &&
@@ -92,6 +102,7 @@ export function AppShell({ children }: AppShellProps) {
       !pathname.includes('/status/'),
   );
 
+  const showDMsNav = Boolean(currentUser) && config.enable_dms !== false;
   const hideRightSearch = pathname.startsWith('/explore') || pathname.startsWith('/search');
   const hasPendingHomePosts = pendingFollowing + pendingLatest > 0;
   const showGuestBanner = authChecked && !currentUser;
@@ -231,6 +242,7 @@ export function AppShell({ children }: AppShellProps) {
   }
 
   const unreadLabel = unreadNotifications > 99 ? '99+' : String(unreadNotifications);
+  const unreadDMsLabel = unreadDMs > 99 ? '99+' : String(unreadDMs);
 
   return (
     <div className="tw-shell">
@@ -243,18 +255,18 @@ export function AppShell({ children }: AppShellProps) {
           <Link
             to="/home"
             aria-label="Tersewire Home"
-            className="mb-1 flex h-[50px] w-[50px] items-center justify-center rounded-full text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+            className="mb-1 flex h-[48px] w-[48px] items-center justify-center rounded-full text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
           >
             <TersewireLogo size={28} />
           </Link>
 
           {/* Primary Navigation */}
-          <nav aria-label="Primary" className="flex w-full flex-col items-center gap-1 xl:items-start">
+          <nav aria-label="Primary" className="flex w-full flex-col items-center gap-0.5 xl:items-start">
             <Link
               to="/home"
               title="Home"
               aria-current={isHomeActive ? 'page' : undefined}
-              className="group flex h-[50px] w-fit items-center gap-[20px] rounded-full p-3 text-[20px] leading-6 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] xl:pr-6"
+              className="group flex h-[46px] w-fit items-center gap-[20px] rounded-full p-2.5 text-[20px] leading-6 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] xl:pr-6"
             >
               <span className="relative inline-flex shrink-0">
                 <HomeIcon size={26} active={isHomeActive} />
@@ -274,7 +286,7 @@ export function AppShell({ children }: AppShellProps) {
               to="/explore"
               title="Explore"
               aria-current={isExploreActive ? 'page' : undefined}
-              className="group flex h-[50px] w-fit items-center gap-[20px] rounded-full p-3 text-[20px] leading-6 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] xl:pr-6"
+              className="group flex h-[46px] w-fit items-center gap-[20px] rounded-full p-2.5 text-[20px] leading-6 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] xl:pr-6"
             >
               <ExploreIcon size={26} active={isExploreActive} className="shrink-0" />
               <span className={`hidden xl:inline ${isExploreActive ? 'font-bold' : 'font-normal'}`}>
@@ -286,7 +298,7 @@ export function AppShell({ children }: AppShellProps) {
               to="/notifications"
               title="Notifications"
               aria-current={isNotificationsActive ? 'page' : undefined}
-              className="group flex h-[50px] w-fit items-center gap-[20px] rounded-full p-3 text-[20px] leading-6 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] xl:pr-6"
+              className="group flex h-[46px] w-fit items-center gap-[20px] rounded-full p-2.5 text-[20px] leading-6 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] xl:pr-6"
             >
               <span className="relative inline-flex shrink-0">
                 <NotificationsIcon size={26} active={isNotificationsActive} />
@@ -306,11 +318,53 @@ export function AppShell({ children }: AppShellProps) {
               </span>
             </Link>
 
+            {showDMsNav && (
+              <Link
+                to="/messages"
+                title="Messages"
+                aria-current={isMessagesActive ? 'page' : undefined}
+                className="group flex h-[46px] w-fit items-center gap-[20px] rounded-full p-2.5 text-[20px] leading-6 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] xl:pr-6"
+              >
+                <span className="relative inline-flex shrink-0">
+                  <MessagesIcon size={26} active={isMessagesActive} />
+                  {unreadDMs > 0 && (
+                    <span
+                      aria-label={`${unreadDMs} unread messages`}
+                      className="tw-nums absolute -right-[5px] -top-[5px] flex h-[18px] min-w-[18px] items-center justify-center rounded-full border-[1.5px] border-[var(--bg-primary)] bg-[var(--accent)] px-[4px] text-[11px] font-bold leading-none text-[var(--accent-text-on)]"
+                    >
+                      {unreadDMsLabel}
+                    </span>
+                  )}
+                </span>
+                <span
+                  className={`hidden xl:inline ${isMessagesActive ? 'font-bold' : 'font-normal'}`}
+                >
+                  Messages
+                </span>
+              </Link>
+            )}
+
+            {currentUser && (
+              <Link
+                to="/lists"
+                title="Lists"
+                aria-current={isListsActive ? 'page' : undefined}
+                className="group flex h-[46px] w-fit items-center gap-[20px] rounded-full p-2.5 text-[20px] leading-6 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] xl:pr-6"
+              >
+                <ListsIcon size={26} active={isListsActive} className="shrink-0" />
+                <span
+                  className={`hidden xl:inline ${isListsActive ? 'font-bold' : 'font-normal'}`}
+                >
+                  Lists
+                </span>
+              </Link>
+            )}
+
             <Link
               to="/bookmarks"
               title="Bookmarks"
               aria-current={isBookmarksActive ? 'page' : undefined}
-              className="group flex h-[50px] w-fit items-center gap-[20px] rounded-full p-3 text-[20px] leading-6 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] xl:pr-6"
+              className="group flex h-[46px] w-fit items-center gap-[20px] rounded-full p-2.5 text-[20px] leading-6 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] xl:pr-6"
             >
               <BookmarksIcon size={26} active={isBookmarksActive} className="shrink-0" />
               <span
@@ -320,12 +374,42 @@ export function AppShell({ children }: AppShellProps) {
               </span>
             </Link>
 
+            <Link
+              to="/starter-packs"
+              title="Starter Packs"
+              aria-current={isStarterPacksActive ? 'page' : undefined}
+              className="group flex h-[46px] w-fit items-center gap-[20px] rounded-full p-2.5 text-[20px] leading-6 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] xl:pr-6"
+            >
+              <StarterPacksIcon size={26} active={isStarterPacksActive} className="shrink-0" />
+              <span
+                className={`hidden xl:inline ${isStarterPacksActive ? 'font-bold' : 'font-normal'}`}
+              >
+                Starter Packs
+              </span>
+            </Link>
+
+            {currentUser && (
+              <Link
+                to="/drafts"
+                title="Drafts"
+                aria-current={isDraftsActive ? 'page' : undefined}
+                className="group flex h-[46px] w-fit items-center gap-[20px] rounded-full p-2.5 text-[20px] leading-6 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] xl:pr-6"
+              >
+                <DraftsIcon size={26} active={isDraftsActive} className="shrink-0" />
+                <span
+                  className={`hidden xl:inline ${isDraftsActive ? 'font-bold' : 'font-normal'}`}
+                >
+                  Drafts
+                </span>
+              </Link>
+            )}
+
             {currentUser ? (
               <Link
                 to={`/${currentUser.handle}`}
                 title="Profile"
                 aria-current={isProfileActive ? 'page' : undefined}
-                className="group flex h-[50px] w-fit items-center gap-[20px] rounded-full p-3 text-[20px] leading-6 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] xl:pr-6"
+                className="group flex h-[46px] w-fit items-center gap-[20px] rounded-full p-2.5 text-[20px] leading-6 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] xl:pr-6"
               >
                 <ProfileIcon size={26} active={isProfileActive} className="shrink-0" />
                 <span
@@ -339,7 +423,7 @@ export function AppShell({ children }: AppShellProps) {
                 type="button"
                 title="Profile"
                 onClick={handleProfileNavClick}
-                className="group flex h-[50px] w-fit items-center gap-[20px] rounded-full border-0 bg-transparent p-3 text-[20px] font-normal leading-6 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] xl:pr-6"
+                className="group flex h-[46px] w-fit items-center gap-[20px] rounded-full border-0 bg-transparent p-2.5 text-[20px] font-normal leading-6 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] xl:pr-6"
               >
                 <ProfileIcon size={26} className="shrink-0" />
                 <span className="hidden xl:inline">Profile</span>
@@ -351,7 +435,7 @@ export function AppShell({ children }: AppShellProps) {
               title="Display"
               aria-haspopup="dialog"
               onClick={() => setDisplayModalOpen(true)}
-              className="group flex h-[50px] w-fit items-center gap-[20px] rounded-full border-0 bg-transparent p-3 text-[20px] leading-6 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] xl:pr-6"
+              className="group flex h-[46px] w-fit items-center gap-[20px] rounded-full border-0 bg-transparent p-2.5 text-[20px] leading-6 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] xl:pr-6"
             >
               <DisplayIcon size={26} active={displayModalOpen} className="shrink-0" />
               <span
@@ -365,7 +449,7 @@ export function AppShell({ children }: AppShellProps) {
               to="/settings"
               title="Settings"
               aria-current={isSettingsActive ? 'page' : undefined}
-              className="group flex h-[50px] w-fit items-center gap-[20px] rounded-full p-3 text-[20px] leading-6 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] xl:pr-6"
+              className="group flex h-[46px] w-fit items-center gap-[20px] rounded-full p-2.5 text-[20px] leading-6 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] xl:pr-6"
             >
               <SettingsIcon size={26} active={isSettingsActive} className="shrink-0" />
               <span
@@ -920,21 +1004,70 @@ export function AppShell({ children }: AppShellProps) {
                 <Link
                   to={`/${currentUser.handle}`}
                   onClick={() => setMobileDrawerOpen(false)}
-                  className="flex items-center gap-4 px-4 py-3.5 text-[18px] font-bold text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                  className="flex items-center gap-4 px-4 py-3 text-[17px] font-bold text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                 >
                   <ProfileIcon size={22} />
                   <span>Profile</span>
                 </Link>
               )}
 
+              {showDMsNav && (
+                <Link
+                  to="/messages"
+                  onClick={() => setMobileDrawerOpen(false)}
+                  className="flex items-center justify-between gap-4 px-4 py-3 text-[17px] font-bold text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                >
+                  <span className="flex items-center gap-4">
+                    <MessagesIcon size={22} />
+                    <span>Messages</span>
+                  </span>
+                  {unreadDMs > 0 && (
+                    <span className="tw-nums inline-flex h-[20px] min-w-[20px] items-center justify-center rounded-full bg-[var(--accent)] px-1.5 text-[11px] font-bold text-[var(--accent-text-on)]">
+                      {unreadDMsLabel}
+                    </span>
+                  )}
+                </Link>
+              )}
+
+              {currentUser && (
+                <Link
+                  to="/lists"
+                  onClick={() => setMobileDrawerOpen(false)}
+                  className="flex items-center gap-4 px-4 py-3 text-[17px] font-bold text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                >
+                  <ListsIcon size={22} />
+                  <span>Lists</span>
+                </Link>
+              )}
+
               <Link
                 to="/bookmarks"
                 onClick={() => setMobileDrawerOpen(false)}
-                className="flex items-center gap-4 px-4 py-3.5 text-[18px] font-bold text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                className="flex items-center gap-4 px-4 py-3 text-[17px] font-bold text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
               >
                 <BookmarksIcon size={22} />
                 <span>Bookmarks</span>
               </Link>
+
+              <Link
+                to="/starter-packs"
+                onClick={() => setMobileDrawerOpen(false)}
+                className="flex items-center gap-4 px-4 py-3 text-[17px] font-bold text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+              >
+                <StarterPacksIcon size={22} />
+                <span>Starter Packs</span>
+              </Link>
+
+              {currentUser && (
+                <Link
+                  to="/drafts"
+                  onClick={() => setMobileDrawerOpen(false)}
+                  className="flex items-center gap-4 px-4 py-3 text-[17px] font-bold text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                >
+                  <DraftsIcon size={22} />
+                  <span>Drafts</span>
+                </Link>
+              )}
 
               <button
                 type="button"
@@ -942,7 +1075,7 @@ export function AppShell({ children }: AppShellProps) {
                   setMobileDrawerOpen(false);
                   setDisplayModalOpen(true);
                 }}
-                className="flex w-full items-center gap-4 border-0 bg-transparent px-4 py-3.5 text-left text-[18px] font-bold text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                className="flex w-full items-center gap-4 border-0 bg-transparent px-4 py-3 text-left text-[17px] font-bold text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
               >
                 <DisplayIcon size={22} />
                 <span>Display</span>
@@ -951,7 +1084,7 @@ export function AppShell({ children }: AppShellProps) {
               <Link
                 to="/settings"
                 onClick={() => setMobileDrawerOpen(false)}
-                className="flex items-center gap-4 px-4 py-3.5 text-[18px] font-bold text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                className="flex items-center gap-4 px-4 py-3 text-[17px] font-bold text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
               >
                 <SettingsIcon size={22} />
                 <span>Settings</span>
@@ -963,7 +1096,7 @@ export function AppShell({ children }: AppShellProps) {
                   <button
                     type="button"
                     onClick={() => void handleLogout()}
-                    className="flex w-full items-center gap-4 border-0 bg-transparent px-4 py-3.5 text-left text-[16px] font-bold text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                    className="flex w-full items-center gap-4 border-0 bg-transparent px-4 py-3 text-left text-[16px] font-bold text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                   >
                     <LogoutIcon size={20} />
                     <span>Log out</span>
@@ -1018,30 +1151,50 @@ export function AppShell({ children }: AppShellProps) {
           </span>
         </Link>
 
-        <Link
-          to="/bookmarks"
-          aria-label="Bookmarks"
-          aria-current={isBookmarksActive ? 'page' : undefined}
-          className="flex h-full flex-1 items-center justify-center text-[var(--text-primary)]"
-        >
-          <BookmarksIcon size={26} active={isBookmarksActive} />
-        </Link>
+        {showDMsNav ? (
+          <Link
+            to="/messages"
+            aria-label="Messages"
+            aria-current={isMessagesActive ? 'page' : undefined}
+            className="flex h-full flex-1 items-center justify-center text-[var(--text-primary)]"
+          >
+            <span className="relative inline-flex">
+              <MessagesIcon size={26} active={isMessagesActive} />
+              {unreadDMs > 0 && (
+                <span className="tw-nums absolute -right-[5px] -top-[5px] flex h-[18px] min-w-[18px] items-center justify-center rounded-full border-[1.5px] border-[var(--bg-primary)] bg-[var(--accent)] px-[4px] text-[11px] font-bold leading-none text-[var(--accent-text-on)]">
+                  {unreadDMsLabel}
+                </span>
+              )}
+            </span>
+          </Link>
+        ) : (
+          <Link
+            to="/bookmarks"
+            aria-label="Bookmarks"
+            aria-current={isBookmarksActive ? 'page' : undefined}
+            className="flex h-full flex-1 items-center justify-center text-[var(--text-primary)]"
+          >
+            <BookmarksIcon size={26} active={isBookmarksActive} />
+          </Link>
+        )}
       </nav>
 
       {/* Mobile Compose FAB */}
-      <button
-        type="button"
-        onClick={() => openCompose()}
-        aria-label="Compose new post"
-        style={
-          showGuestBanner
-            ? { bottom: 'calc(136px + env(safe-area-inset-bottom, 0px))' }
-            : undefined
-        }
-        className="tw-compose-fab border-0"
-      >
-        <ComposeIcon size={24} />
-      </button>
+      {!isMessagesActive && (
+        <button
+          type="button"
+          onClick={() => openCompose()}
+          aria-label="Compose new post"
+          style={
+            showGuestBanner
+              ? { bottom: 'calc(136px + env(safe-area-inset-bottom, 0px))' }
+              : undefined
+          }
+          className="tw-compose-fab border-0"
+        >
+          <ComposeIcon size={24} />
+        </button>
+      )}
 
       {/* =====================================================================
        * Sticky Bottom Guest Banner (when authChecked && !currentUser)

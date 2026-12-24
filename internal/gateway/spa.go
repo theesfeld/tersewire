@@ -43,9 +43,10 @@ func newSPAHandler(staticDir string) *spaHandler {
 func (s *spaHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Path
 
-	// Never intercept API, GraphQL, or media namespaces.
+	// Never intercept API, GraphQL, RSS, or media namespaces.
 	if p == "/api" || strings.HasPrefix(p, "/api/") ||
 		p == "/graphql" || strings.HasPrefix(p, "/graphql/") ||
+		p == "/rss" || strings.HasPrefix(p, "/rss/") ||
 		p == "/media" || strings.HasPrefix(p, "/media/") {
 		http.NotFound(w, r)
 		return

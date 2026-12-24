@@ -40,10 +40,10 @@
 
 **Tersewire** (`github.com/theesfeld/tersewire` · `tersewire.com`) is a fast, 100% self-hosted microblogging engine modeled after the real non-algorithmic core of Twitter/X — **64-bit Snowflake IDs**, **Gizmoduck** user service, **Tweetypie** post hydration, **Flock** directed social graph, hybrid push/pull **Timeline Service**, Redis write-behind view buffering, and **Earlybird** real-time search — stripped of every ranking model, ad mixer, creator dashboard, verification checkmark, and external SaaS dependency.
 
-Ship it as a **single Go binary** with an embedded React 19 SPA, self-managed private PostgreSQL + in-process Redis-compatible cache (or connect your own PostgreSQL 16 + Redis 7), a 5-step browser **`/setup`** wizard, and a 10-section live **`/admin`** Superadmin Control Panel. **Nothing phones home.**
+Ship it as a **single Go binary** with an embedded React 19 SPA, self-managed private PostgreSQL + in-process Redis-compatible cache (or connect your own PostgreSQL 16 + Redis 7), a 5-step browser **`/setup`** wizard, and an **11-section live `/admin` Superadmin Control Panel**. **Nothing phones home.**
 
 > [!IMPORTANT]
-> **100% Self-Hosted, Zero Outside Services:** Tersewire loads zero external CDNs, zero external web fonts, zero third-party avatar/image hosts, zero external analytics scripts, and zero SaaS mail/auth providers. System fonts, local disk media (`./data/media`), embedded SQL migrations, and the embedded SPA run entirely on your own hardware.
+> **100% Self-Hosted, Zero Outside Services:** Tersewire loads zero external CDNs, zero external web fonts, zero third-party avatar/image hosts, zero external QR or GeoIP APIs, zero external analytics scripts, and zero SaaS mail/auth providers. System fonts, local disk media (`./data/media`), local offline `.mmdb` GeoIP lookup, offline TOTP QR generation, embedded SQL migrations, and the embedded SPA run entirely on your own hardware.
 
 ---
 
@@ -53,13 +53,37 @@ Every core anti-bloat rule is enforced in the database schema, Go services, API 
 
 | Guarantee | What Tersewire Enforces | Where It Lives |
 |---|---|---|
-| **Reverse-Chronological Only** | Every feed (`Following`, `Latest`), search result, profile tab, and notification inbox is strictly ordered by `Snowflake ID DESC` (thread replies: `id ASC`). Zero "For You" tabs, zero ranking weights, zero ML scoring. | `internal/timeline`, `internal/earlybird`, `internal/notifications` |
+| **Reverse-Chronological Only** | Every feed (`Following`, `Latest`, pinned Lists), search result, profile tab, and notification inbox is strictly ordered by `Snowflake ID DESC` (thread replies: `id ASC`). Zero "For You" tabs, zero ranking weights, zero ML scoring. | `internal/timeline`, `internal/earlybird`, `internal/notifications` |
 | **256-Character Limit** | Posts default to **256 NFC-normalized Unicode grapheme clusters** (live-configurable `64–512` via `/setup` or `/admin` with `140` / `256` / `280` / `512` presets). Emojis and CJK scripts count fairly; no essay walls or "Show more" traps. | `internal/tweetypie` + `rivo/uniseg`, `web/src/lib/text.ts` |
 | **Zero Links in Bios** | The `users` table has no `website` or `url` column. Any URL, scheme, `www.`, punycode, IPv4, bare domain, or NFKC/homoglyph-obfuscated domain in a bio returns HTTP `422 BIO_LINKS_FORBIDDEN`. **Cannot be disabled.** | `migrations/001_initial.sql`, `internal/gizmoduck/bio.go`, `internal/gateway/users.go` |
 | **Zero Monetization, Ads, or AI** | No ads, no promoted posts, no subscriptions, no payouts, no tips, no Grok or AI sidebars, no AI summaries, and no behavioral dwell/click telemetry. | Excluded by architecture ([ARCHITECTURE.md](docs/ARCHITECTURE.md)) |
 | **Zero Blue Checks or Badges** | Zero `verified`, `blue_verified`, `badge`, or `premium` fields anywhere in SQL, JSON, or UI. Staff roles (`superadmin`, `moderator`) are strictly internal permissions, stripped by `PublicCopy()` on all public responses, and never rendered as public badges. | `migrations/001_initial.sql`, `internal/model/model.go` |
 | **Plain Read-Only Counters** | Posts display plain reply, repost, like, bookmark, and deduplicated 24-hour `view_count` numbers (toggleable in `/admin`). Zero reach charts, zero impression dashboards, zero creator analytics. | `internal/engagement/views.go`, `internal/model/model.go` |
-| **100% Self-Hosted** | Zero external CDNs, font fetches, SaaS dependencies, or tracking beacons. Built-in private PostgreSQL + in-process cache or external PostgreSQL 16 + Redis 7, plus optional built-in ACME HTTPS. | `internal/selfhost`, `internal/media`, `internal/gateway/spa.go` |
+| **100% Self-Hosted** | Zero external CDNs, font fetches, SaaS dependencies, or tracking beacons. Built-in private PostgreSQL + in-process cache or external PostgreSQL 16 + Redis 7, offline `.mmdb` GeoIP, offline TOTP QR codes, and optional built-in ACME HTTPS. | `internal/selfhost`, `internal/geoip`, `internal/totp`, `internal/media` |
+
+---
+
+## Community Power Features (What X Paywalled or Never Shipped)
+
+Built cleanly into **Tersewire v2** — all free, zero paywalls, zero external APIs, and every admin-controlled privacy/security knob toggleable live in `/admin?tab=geoip`:
+
+| Feature | How It Works in Tersewire | Default |
+|---|---|---|
+| **Offline GeoIP Country Controls** | Upload any local MaxMind GeoLite2-Country / DB-IP Country Lite `.mmdb` file right in `/admin?tab=geoip`. Supports **Blocklist** or **Allowlist** mode across `All traffic`, `Registrations only`, or `Writes only`, live IP test lookup, optional trusted reverse-proxy header (`X-Geo-Country` / `GeoIP-Country-Code`), and loopback/superadmin lockout protection. | **Off** *(superadmin opt-in)* |
+| **Account Country-of-Origin Tag** | Optional subtle monochrome ISO country code recorded once at signup and displayed on profiles (never a badge or verification mark). | **Off** *(superadmin opt-in)* |
+| **Timed Post Editing + Public History** | Free post editing within a superadmin-configurable window (`1–60` min, default `15` min) with a clickable `· Edited` public revision history modal. | **On** (`15m`) |
+| **Native Polls** | 2–4 option polls (`1h` to `7d` duration), one vote per account, live percentage bars, and zero-N+1 batch hydration on timelines. | **On** |
+| **Offline TOTP 2FA & Recovery Codes** | RFC 6238 authenticator app 2FA with 100% server-generated offline QR PNGs (`internal/totp`), 8 one-time recovery codes, and optional `Require Staff 2FA` policy. | **On** *(staff req: Off)* |
+| **Protected Accounts & Follow Requests** | Lock posts to approved followers only with an inline Approve / Decline follow-request inbox in `/settings`. | **On** |
+| **Muted Words & Phrases** | Filter timelines and/or notifications by substring, whole word, or `#hashtag` with optional auto-expiry (`24h`, `7d`, `30d`, or `Forever`). | **On** |
+| **Bookmark Folders & Search** | Organize saved posts into named folders and search across your own bookmarks instantaneously — free for everyone. | **On** |
+| **Drafts & Scheduled Posts** | Save drafts and schedule future posts (including polls) published automatically by a `FOR UPDATE SKIP LOCKED` background worker. | **On** |
+| **Chronological Lists + Pinned Home Tabs** | Build public or private lists, pin up to 5 directly beside `Following` and `Latest` on `/home`, and subscribe to public lists via RSS. | **On** |
+| **1-Click Starter Packs** | Curate shareable collections of accounts (`/starter-packs/:slug`) with a single **Follow all** button for instant community onboarding. | **On** |
+| **Private 1:1 Direct Messages** | Live SSE-powered 1:1 DMs with per-user privacy (`Everyone`, `Following only`, `Nobody`), block enforcement, and unread counters. | **On** |
+| **Native RSS 2.0 Feeds** | Built-in XML feeds at `/rss/users/:handle.xml` (`/:handle.rss`), `/rss/tags/:tag.xml`, and `/rss/lists/:id.xml` (automatically excluding protected accounts and private lists). | **On** |
+| **Timeline Read-Position Markers** | Save your exact chronological place on `Following` (`Mark caught up`, `"You're caught up to here"` divider, and `Jump to unread`). | **On** |
+| **Full JSON Account Export & Auto-Delete** | One-click full JSON archive download of all your data plus optional automatic deletion of old posts (`30d` / `90d` / `365d`, always preserving pinned posts). | **On** |
 
 ---
 
@@ -142,21 +166,52 @@ Every screenshot below was captured directly from a running Tersewire instance �
   </tr>
 </table>
 
-### 10-Section Superadmin Control Panel (`/admin`)
+### 11-Section Superadmin Control Panel (`/admin`)
 
 <table>
   <tr>
-    <td width="33%" align="center" valign="top">
+    <td width="50%" align="center" valign="top">
       <img src="docs/screenshots/11-admin-overview.png" alt="Superadmin Control Panel: Overview and Maintenance" width="100%" /><br />
       <sub><strong>11. Overview &amp; Maintenance</strong> — Operational metrics, live <code>pgxpool</code> utilization bar, and one-click audited maintenance tasks.</sub>
     </td>
-    <td width="33%" align="center" valign="top">
-      <img src="docs/screenshots/12-admin-content.png" alt="Superadmin Control Panel: Content and Media Policies" width="100%" /><br />
-      <sub><strong>12. Content &amp; Media Policies</strong> — Live char-limit presets, image format toggles, EXIF stripping, and keyword/domain filters.</sub>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/screenshots/18-admin-geoip-features.png" alt="Superadmin Control Panel: Offline GeoIP Country Blocking and v2 Feature Toggles" width="100%" /><br />
+      <sub><strong>12. Offline GeoIP &amp; v2 Features (<code>/admin?tab=geoip</code>)</strong> — Local <code>.mmdb</code> upload, default-OFF country blocklist/allowlist, searchable 250-country picker, live IP tester, and platform toggles.</sub>
     </td>
-    <td width="33%" align="center" valign="top">
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/screenshots/12-admin-content.png" alt="Superadmin Control Panel: Content and Media Policies" width="100%" /><br />
+      <sub><strong>13. Content &amp; Media Policies</strong> — Live char-limit presets, image format toggles, EXIF stripping, and keyword/domain filters.</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
       <img src="docs/screenshots/13-admin-network.png" alt="Superadmin Control Panel: Domain, Network and Live Proxy Config Generator" width="100%" /><br />
-      <sub><strong>13. Domain, Network &amp; TLS</strong> — Domain/proxy settings + live-generated Caddy, nginx, HAProxy, and systemd snippets.</sub>
+      <sub><strong>14. Domain, Network &amp; TLS</strong> — Domain/proxy settings + live-generated Caddy, nginx, HAProxy, and systemd snippets.</sub>
+    </td>
+  </tr>
+</table>
+
+### Community Power Features (Polls, Edits, Lists, Starter Packs, DMs & Offline 2FA)
+
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/screenshots/14-v2-polls-timeline.png" alt="Native Polls, Timed Edits, Pinned Chronological Lists, and Read-Position Markers" width="100%" /><br />
+      <sub><strong>15. Polls, Timed Edits &amp; Pinned List Tabs</strong> — Native 2–4 option polls, public <code>· Edited</code> history, pinned chronological list tabs beside <code>Following</code>/<code>Latest</code>, and read-position markers.</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/screenshots/15-v2-starter-pack.png" alt="Starter Pack with One-Click Follow All" width="100%" /><br />
+      <sub><strong>16. 1-Click Starter Packs (<code>/starter-packs/:slug</code>)</strong> — Shareable community onboarding collections with one-click <strong>Follow all</strong>.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/screenshots/16-v2-messages.png" alt="Private 1:1 Direct Messages with Live SSE Updates" width="100%" /><br />
+      <sub><strong>17. Private 1:1 Direct Messages (<code>/messages</code>)</strong> — Responsive 2-pane inbox with live SSE delivery, per-user privacy controls, and block enforcement.</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/screenshots/17-v2-settings-privacy-2fa.png" alt="Settings: Protected Accounts, Offline TOTP 2FA, Muted Words, and JSON Export" width="100%" /><br />
+      <sub><strong>18. Privacy, Offline TOTP 2FA &amp; Muted Words (<code>/settings</code>)</strong> — Protected accounts, follow-request inbox, offline QR TOTP 2FA, expiring muted words, auto-delete, and JSON export.</sub>
     </td>
   </tr>
 </table>
@@ -494,7 +549,19 @@ Every signed-in (or guest, where permitted) user can personalize their view and 
 4. **Reporting Posts & Accounts:**
    - Open the `···` menu on any other user's post -> **Report post**, or on another profile -> **Report @handle**.
    - Select a reason (`Spam`, `Harassment`, `Impersonation`, `Illegal content`, or `Other`) and optional details (up to 500 characters). Reports appear immediately in the staff **Moderation Queue**.
-5. **Account & Guarantees Card & Instance Rules (`/settings` & `/rules`):**
+5. **Privacy & Protected Account (`/settings#privacy`):**
+   - Toggle **Protect your posts** so only approved followers can view your posts, and manage incoming requests directly from the **Pending follow requests** Approve / Decline inbox.
+   - Choose who can send you **Direct Messages** (`Everyone`, `People you follow`, or `Nobody`).
+   - Enable **Auto-Delete Old Posts** (`Off`, `30 days`, `90 days`, or `365 days`) — pinned posts are always preserved.
+6. **Two-Factor Authentication (`/settings#security`):**
+   - Enroll any RFC 6238 authenticator app using a **100% offline server-generated QR code**, verify with a 6-digit TOTP code, and copy or download your **8 one-time recovery codes**.
+7. **Muted Words & Phrases (`/settings#muted-words`):**
+   - Mute words, phrases, or `#hashtags` using `Contains`, `Whole word`, or `Hashtag` matching across `Timelines & Notifications`, `Timelines only`, or `Notifications only`, with optional expiry (`24h`, `7d`, `30d`, or `Forever`).
+8. **Data Portability (`/settings#data`):**
+   - Click **Download JSON archive** to export your profile, posts, bookmarks, lists, muted words, followers, following, blocks, and mutes in one click.
+9. **Lists, Starter Packs, Drafts, DMs & RSS:**
+   - Curate public/private chronological lists at **`/lists`** (pin up to 5 directly to your `/home` tabs), browse or create 1-click onboarding packs at **`/starter-packs`**, manage drafts and scheduled posts at **`/drafts`**, chat in private 1:1 threads at **`/messages`**, organize bookmarks into searchable folders at **`/bookmarks`**, and subscribe to public accounts, hashtags, or lists via native **RSS 2.0** (`/rss/users/:handle.xml`, `/:handle.rss`, `/rss/tags/:tag.xml`, `/rss/lists/:id.xml`).
+10. **Account & Guarantees Card & Instance Rules (`/settings` & `/rules`):**
    - Displays the live server invariants (`Feed order`, `Post limit`, `Bio links`, `Media per post`, `Algorithms / Monetization / Badges: None`), a link to **`/rules`** whenever custom rules are published, a staff shortcut card to **`/admin`** for superadmins/moderators, and **Log out**.
 
 #### Keyboard Shortcuts
@@ -528,10 +595,10 @@ Press **`?`** anywhere outside a text input to open the built-in Keyboard Shortc
 Access **`/admin`** via **Settings -> Open Superadmin Console** (or directly at `/admin?tab=<section>`).
 
 - **Roles & Access Control:**
-  - **`superadmin`** — Full access to all **10 tabs** below.
-  - **`moderator`** — Access exclusively to the **Moderation** tab (cannot read or modify instance settings, invites, accounts, SMTP, or audit logs).
+  - **`superadmin`** — Full access to all **11 tabs** below.
+  - **`moderator`** — Access exclusively to the **Moderation** tab (cannot read or modify instance settings, invites, accounts, GeoIP, SMTP, or audit logs).
   - **`user`** — Standard account; receives `403` on all `/api/v1/admin/*` routes.
-- **Live Hot-Reload (Zero Restarts):** Saving any policy section persists immediately to PostgreSQL (`instance_settings.config_json`), pushes updated `ServerConfig` to connected clients, and hot-reloads active server guards (character limit, global RPS rate limiter, live IP blocklist/allowlist, reverse-proxy trust, blocked keywords/domains, media caps, guest browsing gate, global Latest tab, and plain view counters) with **zero restart**.
+- **Live Hot-Reload (Zero Restarts):** Saving any policy section persists immediately to PostgreSQL (`instance_settings.config_json`), pushes updated `ServerConfig` to connected clients, and hot-reloads active server guards (character limit, global RPS rate limiter, live IP blocklist/allowlist, offline GeoIP rules, v2 feature toggles, reverse-proxy trust, blocked keywords/domains, media caps, guest browsing gate, global Latest tab, and plain view counters) with **zero restart**.
 - **Locked Core Invariants:** Two rules are intentionally locked and displayed with read-only notices inside `/admin`: **Bio links are strictly forbidden** (`Content & Media`) and **Feed order is strictly reverse-chronological (`Snowflake ID DESC`)** (`Timeline`).
 
 ---
@@ -668,6 +735,28 @@ Accessible to both **`superadmin`** and **`moderator`** accounts.
 - **Self-Hosted SMTP (Optional):** Connect your own local or self-hosted mail relay (zero third-party SaaS mail services required). Configure `Enable Self-Hosted SMTP`, `Use TLS / STARTTLS`, `SMTP Host`, `SMTP Port` (default `587`), `SMTP Username`, `SMTP Password` (stored secret returned masked as `********` and preserved unchanged unless you type a new password), and `From address`. Click **Test SMTP Connection** to run a live dial/TLS/auth probe with millisecond latency feedback.
 - **Immutable Audit Log:** Append-only chronological record of every superadmin and moderator action with columns `Time`, `Actor`, `Action`, `Target`, `Summary`, and `IP`. Filterable by all 12 action types: `settings.update`, `invite.create`, `invite.revoke`, `user.suspend`, `user.restore`, `user.role_change`, `user.force_logout`, `user.delete`, `report.resolve`, `maintenance.flush_views`, `maintenance.rebuild_timelines`, and `maintenance.prune_sessions`.
 
+#### 11. `GeoIP & Features` — Offline GeoIP Country Blocking & Platform Features (`/admin?tab=geoip`)
+
+100% offline IP-to-country enforcement and live platform feature toggles — **zero external APIs**. All GeoIP and country-tag controls **default to `Off`**.
+
+| Control | Default | Range / Options | Behavior |
+|---|---|---|---|
+| **Offline `.mmdb` Database** | *(not loaded)* | Upload `.mmdb` (up to `64 MiB`) | Upload any local MaxMind GeoLite2-Country or DB-IP Country Lite `.mmdb` file right from `/admin`; stored atomically in `$DATA_DIR/geoip/country.mmdb` and reloaded live. |
+| **Enable GeoIP Country Blocking** | `Off` (`false`) | Boolean toggle | Enforces country allowlist/blocklist via offline IP lookup. Loopback/private LAN IPs, `/api/v1/health`, `/setup`, `/api/v1/auth/login`, and authenticated superadmins are never locked out. |
+| **Country filter mode** | `Blocklist` | `Blocklist` / `Allowlist` | Block selected ISO-3166 alpha-2 countries, or allow *only* selected countries. |
+| **Enforcement scope** | `All traffic` | `All traffic` / `Registrations only` / `Writes only` | Apply GeoIP filtering globally (HTTP `403 GEO_BLOCKED`), only on `/api/v1/auth/register`, or only on mutating requests. |
+| **Country Multi-Picker** | *(empty)* | Searchable `250` ISO-3166 countries | Search by country name or 2-letter ISO code with one-click removable chips. |
+| **Trust GeoIP Proxy Headers** | `Off` (`false`) | Boolean toggle | Optionally accept `X-Geo-Country` or `GeoIP-Country-Code` when `TRUST_PROXY` is enabled. |
+| **Show Account Country-of-Origin Tag** | `Off` (`false`) | Boolean toggle | Displays a subtle monochrome ISO country code (recorded once at signup) on profiles — never a verification badge. |
+| **Live IP Test Lookup** | — | Any IPv4 / IPv6 address | Tests live country resolution and shows whether current rules would **ALLOW** or **BLOCK** that IP. |
+| **Allow Post Editing & Window** | `On` (`15 min`) | Boolean + `1–60` min | Enables free timed post edits with public `· Edited` revision history. |
+| **Native Polls** | `On` (`true`) | Boolean toggle | Enables 2–4 option polls (`1h`–`7d`) in the composer and timelines. |
+| **Two-Factor Authentication (TOTP)** | `On` (`true`) | Boolean toggle | Enables offline QR TOTP 2FA and 8 recovery codes in `/settings`. |
+| **Require 2FA for Staff** | `Off` (`false`) | Boolean toggle | Optionally requires `superadmin` and `moderator` accounts to enable TOTP 2FA. |
+| **Protected / Locked Accounts** | `On` (`true`) | Boolean toggle | Enables private accounts and follow-request approvals. |
+| **Native RSS 2.0 Feeds** | `On` (`true`) | Boolean toggle | Enables public `/rss/users/:handle.xml`, `/:handle.rss`, `/rss/tags/:tag.xml`, and `/rss/lists/:id.xml` feeds. |
+| **1:1 Direct Messages** | `On` (`true`) | Boolean toggle | Enables live SSE-powered private 1:1 conversations at `/messages`. |
+
 ---
 
 ## Architecture
@@ -677,20 +766,21 @@ Tersewire runs as a modular **Go 1.26** monolith (`cmd/tersewire`) with clean in
 ```mermaid
 flowchart TD
     Browser["Browser SPA (React 19 + TypeScript + Zustand + TanStack Virtual)"]
-    Gateway["internal/gateway (chi API Gateway, /api/v1/*, /graphql BFF, SSE /api/v1/stream, 64-Shard Limiter, Embedded SPA)"]
+    Gateway["internal/gateway (chi API Gateway, /api/v1/*, /graphql BFF, /rss/*, SSE /api/v1/stream, 64-Shard Limiter, Offline GeoIP, Embedded SPA)"]
 
-    Browser -->|"REST /api/v1/* & /graphql"| Gateway
+    Browser -->|"REST /api/v1/*, /graphql & /rss/*"| Gateway
     Browser -->|"Server-Sent Events /api/v1/stream"| Gateway
 
-    Gateway --> Gizmoduck["internal/gizmoduck (Users, Argon2id, Sessions, No-URL Bio Guard)"]
-    Gateway --> Flock["internal/flock (Directed Graph: FOLLOW, BLOCK, MUTE)"]
-    Gateway --> Tweetypie["internal/tweetypie (Posts, Entities, O(1) Batch Hydrator)"]
+    Gateway --> Gizmoduck["internal/gizmoduck & totp (Users, Argon2id, Offline TOTP 2FA, Sessions, No-URL Bio Guard)"]
+    Gateway --> Flock["internal/flock (Directed Graph: FOLLOW, FOLLOW_REQUEST, BLOCK, MUTE)"]
+    Gateway --> Tweetypie["internal/tweetypie (Posts, Edits, Native Polls, O(1) Batch Hydrator)"]
     Gateway --> Timeline["internal/timeline (Hybrid Push/Pull TLS, Strictly ID DESC)"]
     Gateway --> Engagement["internal/engagement (Likes, Reposts, Bookmarks, Lua View Buffer)"]
     Gateway --> Earlybird["internal/earlybird (tsvector GIN + pg_trgm Real-Time Search)"]
+    Gateway --> Power["internal/power, dm & rss (Lists, Starter Packs, Drafts, Muted Words, Folders, DMs, RSS 2.0)"]
     Gateway --> Media["internal/media (EXIF Strip, Magic-Byte Check, Local Disk)"]
     Gateway --> Notifications["internal/notifications (Chronological Inbox + SSE Push)"]
-    Gateway --> Instance["internal/instance & selfhost (Setup Wizard, Live Policies, Embedded PG/Cache, ACME TLS)"]
+    Gateway --> Instance["internal/instance, selfhost & geoip (Setup Wizard, Live Policies, Offline .mmdb GeoIP, Embedded PG/Cache, ACME TLS)"]
 
     Snowflake["internal/snowflake (64-bit Time-Ordered IDs, 0 allocs/op)"] -.->|"IDs"| Tweetypie
     Snowflake -.->|"IDs"| Gizmoduck
@@ -702,6 +792,7 @@ flowchart TD
     Timeline --> PG
     Engagement --> PG
     Earlybird --> PG
+    Power --> PG
     Notifications --> PG
     Instance --> PG
 
@@ -709,10 +800,11 @@ flowchart TD
     Tweetypie --> Redis
     Timeline --> Redis
     Engagement --> Redis
+    Power --> Redis
     Notifications --> Redis
     Instance --> Redis
 
-    Media --> Disk[("Local Disk Storage (./data/media, Content-Keyed Immutable Files)")]
+    Media --> Disk[("Local Disk Storage (./data/media & ./data/geoip)")]
 ```
 
 ### Twitter/X Subsystem Mapping
@@ -720,16 +812,17 @@ flowchart TD
 | Twitter/X Subsystem | Tersewire Package | Responsibility |
 |---|---|---|
 | **Snowflake** | `internal/snowflake` | 64-bit time-ordered IDs (`Twepoch=1288834974657`, `41\|5\|5\|12` bits), zero-allocation, clock-rollback safe, serialized as JSON strings. |
-| **Gizmoduck** | `internal/gizmoduck` | Users, Argon2id password auth, opaque SHA-256 sessions, Redis `user:{id}` cache, strict NFKC + homoglyph bio-link blocker. |
-| **Tweetypie** | `internal/tweetypie` | Post CRUD (original, reply, repost, quote, soft-delete), `@mention`/`#hashtag`/URL entity extraction, O(1) batch `MGET` + `ANY($1)` hydrator. |
-| **FlockDB** | `internal/flock` | Directed adjacency lists (`FOLLOW`, `BLOCK`, `MUTE`), forward/backward indexes, deadlock-free pair locking, atomic mutual unfollow on block. |
+| **Gizmoduck & TOTP** | `internal/gizmoduck`, `internal/totp` | Users, Argon2id password auth, opaque SHA-256 sessions, offline RFC 6238 TOTP 2FA + QR PNG generation + recovery codes, Redis `user:{id}` cache, strict NFKC + homoglyph bio-link blocker. |
+| **Tweetypie** | `internal/tweetypie` | Post CRUD (original, reply, repost, quote, soft-delete), timed post edits + history, native 2–4 option polls + batch hydration, protected visibility checks, `@mention`/`#hashtag`/URL entity extraction, O(1) batch `MGET` + `ANY($1)` hydrator. |
+| **FlockDB** | `internal/flock` | Directed adjacency lists (`FOLLOW`, `BLOCK`, `MUTE`), protected account follow-request inbox (`Approve`/`Decline`), forward/backward indexes, deadlock-free pair locking, atomic mutual unfollow on block. |
 | **Timeline Service (TLS)** | `internal/timeline` | Pure reverse-chronological feeds. 16-worker async push fan-out in 500-follower Redis pipelines (`<= 800` IDs) + celebrity pull-merge (`>= fanout_celebrity_threshold`). |
 | **Engagement / Counters** | `internal/engagement` | Transactional likes, reposts, bookmarks, and atomic Lua deduplicated write-behind view counter flushed to Postgres via bulk `unnest`. |
 | **Earlybird** | `internal/earlybird` | Real-time full-text search (`tsvector` GIN + `pg_trgm` + hashtag/mention posting lists) supporting `from:`, `#tag`, `@mention`, `"phrase"`, and 24h raw active tags. |
+| **Power Features, DMs & RSS** | `internal/power`, `internal/dm`, `internal/rss` | Muted words, bookmark folders + search, drafts & `FOR UPDATE SKIP LOCKED` scheduled posts, chronological lists + Home pinning, 1-click starter packs, read-position markers, JSON export & auto-delete worker, live SSE 1:1 DMs, and native RSS 2.0 XML feeds. |
 | **Media Service** | `internal/media` | Multipart upload (up to 4/post, configurable formats & MB cap), magic-byte + dimension validation, JPEG/PNG EXIF stripping, immutable local disk serving. |
-| **Notifications** | `internal/notifications` | Strictly chronological inbox (`REPLY`, `REPOST`, `QUOTE`, `LIKE`, `MENTION`, `FOLLOW`), block/mute suppression, live SSE delivery. |
-| **Instance & Self-Host** | `internal/instance`, `internal/selfhost` | Pre-Boot Bootstrap mode, guided `/setup`, 10-section live `/admin` policies, invites, moderation queue, audit log, embedded Postgres/Redis, and automatic ACME TLS. |
-| **API Gateway / BFF** | `internal/gateway` | Typed REST `/api/v1/*`, zero-dependency `/graphql` BFF, Redis Pub/Sub SSE hub (`/api/v1/stream`), 64-shard rate limiter, live IP allow/block lists, embedded/disk SPA server. |
+| **Notifications** | `internal/notifications` | Strictly chronological inbox (`REPLY`, `REPOST`, `QUOTE`, `LIKE`, `MENTION`, `FOLLOW`, `FOLLOW_REQUEST`), block/mute suppression, live SSE delivery. |
+| **Instance, Self-Host & GeoIP** | `internal/instance`, `internal/selfhost`, `internal/geoip` | Pre-Boot Bootstrap mode, guided `/setup`, 11-section live `/admin` policies, offline `.mmdb` GeoIP country controls, invites, moderation queue, audit log, embedded Postgres/Redis, and automatic ACME TLS. |
+| **API Gateway / BFF** | `internal/gateway` | Typed REST `/api/v1/*`, zero-dependency `/graphql` BFF, RSS 2.0 endpoints, Redis Pub/Sub SSE hub (`/api/v1/stream`), 64-shard rate limiter, live IP & offline GeoIP guards, embedded/disk SPA server. |
 
 <details>
 <summary><strong>Environment Variables Reference (<code>internal/config/config.go</code>)</strong></summary>

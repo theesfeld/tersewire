@@ -30,8 +30,34 @@ const WelcomePage = lazy(() =>
   import('./pages/WelcomePage').then((m) => ({ default: m.WelcomePage })),
 );
 const RulesPage = lazy(() => import('./pages/RulesPage').then((m) => ({ default: m.RulesPage })));
+const MessagesPage = lazy(() =>
+  import('./pages/MessagesPage').then((m) => ({ default: m.MessagesPage })),
+);
+const ListsPage = lazy(() => import('./pages/ListsPage').then((m) => ({ default: m.ListsPage })));
+const StarterPacksPage = lazy(() =>
+  import('./pages/StarterPacksPage').then((m) => ({ default: m.StarterPacksPage })),
+);
+const DraftsPage = lazy(() =>
+  import('./pages/DraftsPage').then((m) => ({ default: m.DraftsPage })),
+);
 
-const GUEST_GATED_PATHS = new Set(['/home', '/explore', '/search', '/notifications', '/bookmarks']);
+const GUEST_GATED_PREFIXES = [
+  '/home',
+  '/explore',
+  '/search',
+  '/notifications',
+  '/bookmarks',
+  '/messages',
+  '/lists',
+  '/starter-packs',
+  '/drafts',
+] as const;
+
+function isGuestGatedPath(pathname: string): boolean {
+  return GUEST_GATED_PREFIXES.some(
+    (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
+  );
+}
 
 function RouteFallback() {
   return (
@@ -138,6 +164,16 @@ function AppContent() {
         return;
       }
 
+      if (event.type === 'dm_message') {
+        if (state.currentUser) {
+          if (window.location.pathname !== '/messages') {
+            state.setUnreadDMs(state.unreadDMs + 1);
+          }
+          window.dispatchEvent(new CustomEvent('tersewire:dm_message', { detail: event }));
+        }
+        return;
+      }
+
       if (event.type === 'post_deleted' && event.post_id) {
         state.removePost(event.post_id);
       }
@@ -170,7 +206,7 @@ function AppContent() {
     authChecked &&
     !currentUser &&
     config.allow_guest_browsing === false &&
-    GUEST_GATED_PATHS.has(location.pathname)
+    isGuestGatedPath(location.pathname)
   ) {
     return <Navigate to="/" replace />;
   }
@@ -235,6 +271,12 @@ function AppContent() {
             <Route path="/explore" element={<ExplorePage />} />
             <Route path="/search" element={<ExplorePage />} />
             <Route path="/notifications" element={<NotificationsPage />} />
+            <Route path="/messages" element={<MessagesPage />} />
+            <Route path="/lists" element={<ListsPage />} />
+            <Route path="/lists/:id" element={<ListsPage />} />
+            <Route path="/starter-packs" element={<StarterPacksPage />} />
+            <Route path="/starter-packs/:slug" element={<StarterPacksPage />} />
+            <Route path="/drafts" element={<DraftsPage />} />
             <Route path="/bookmarks" element={<BookmarksPage />} />
             <Route path="/rules" element={<RulesPage />} />
             <Route path="/settings" element={<SettingsPage />} />

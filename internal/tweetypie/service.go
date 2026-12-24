@@ -71,12 +71,13 @@ type ContentPolicyChecker interface {
 	CheckPostContent(body string, hashtags, mentions, urls []string) error
 }
 
-// CreatePostInput holds validated input fields for creating a post, reply, or quote.
+// CreatePostInput holds validated input fields for creating a post, reply, quote, or poll.
 type CreatePostInput struct {
 	Body            string
 	MediaIDs        []int64
 	InReplyToPostID *int64
 	QuoteOfID       *int64
+	Poll            *model.CreatePollInput
 }
 
 // Service implements Tweetypie: post lifecycle, thread retrieval, and batch hydration.
@@ -89,11 +90,12 @@ type Service struct {
 	graph GraphStore
 	media MediaStore
 
-	hookMu        sync.RWMutex
-	postHook      PostHook
-	notifyHook    NotifyHook
-	maxCharsFn    func() int
-	policyChecker ContentPolicyChecker
+	hookMu           sync.RWMutex
+	postHook         PostHook
+	notifyHook       NotifyHook
+	maxCharsFn       func() int
+	policyChecker    ContentPolicyChecker
+	showCountryTagFn func() bool
 }
 
 // New constructs a Tweetypie Service. Optional hooks (postHook, notifyHook),
@@ -149,6 +151,21 @@ func (s *Service) SetPolicyChecker(p ContentPolicyChecker) {
 	s.hookMu.Lock()
 	s.policyChecker = p
 	s.hookMu.Unlock()
+}
+
+// SetShowCountryTagFunc wires an optional superadmin toggle controlling whether
+// hydrated post authors expose OriginCountry (default false).
+func (s *Service) SetShowCountryTagFunc(fn func() bool) {
+	s.hookMu.Lock()
+	s.showCountryTagFn = fn
+	s.hookMu.Unlock()
+}
+
+func (s *Service) showCountryTag() bool {
+	s.hookMu.RLock()
+	fn := s.showCountryTagFn
+	s.hookMu.RUnlock()
+	return fn != nil && fn()
 }
 
 func (s *Service) getPolicyChecker() ContentPolicyChecker {
@@ -264,6 +281,15 @@ func (s *Service) CreatePost(ctx context.Context, authorID int64, req CreatePost
 		}
 		if err := s.media.ValidateOwnership(ctx, authorID, req.MediaIDs); err != nil {
 			return nil, err
+		}
+	}
+
+	var pollLabels []string
+	if req.Poll != nil {
+		var pollErr error
+		pollLabels, pollErr = validateCreatePollInput(req.Poll)
+		if pollErr != nil {
+			return nil, pollErr
 		}
 	}
 
@@ -459,6 +485,27 @@ func (s *Service) CreatePost(ctx context.Context, authorID int64, req CreatePost
 			FROM unnest($2::bigint[], $3::smallint[]) AS m(mid, pos)
 		`, postID, req.MediaIDs, positions); err != nil {
 			return nil, fmt.Errorf("insert post_media: %w", err)
+		}
+	}
+
+	if req.Poll != nil && len(pollLabels) > 0 {
+		expiresAt := createdAt.Add(time.Duration(req.Poll.DurationMin) * time.Minute)
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO polls (post_id, expires_at, created_at)
+			VALUES ($1, $2, $3)
+		`, postID, expiresAt, createdAt); err != nil {
+			return nil, fmt.Errorf("insert poll: %w", err)
+		}
+		positions := make([]int16, len(pollLabels))
+		for i := range pollLabels {
+			positions[i] = int16(i)
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO poll_options (poll_id, position, label)
+			SELECT $1, o.pos, o.lbl
+			FROM unnest($2::smallint[], $3::text[]) AS o(pos, lbl)
+		`, postID, positions, pollLabels); err != nil {
+			return nil, fmt.Errorf("insert poll_options: %w", err)
 		}
 	}
 

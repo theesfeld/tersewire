@@ -36,6 +36,7 @@ const (
 var (
 	reValidHandleChars = regexp.MustCompile(`^[A-Za-z0-9_]{1,30}$`)
 	reLocalMediaURL    = regexp.MustCompile(`^/media/[0-9]+(?:\.(?:jpg|jpeg|png|gif|webp|svg))?$`)
+	reCountryCode      = regexp.MustCompile(`^[A-Z]{2}$`)
 
 	reservedHandles = map[string]struct{}{
 		"home": {}, "explore": {}, "notifications": {}, "bookmarks": {},
@@ -46,6 +47,10 @@ var (
 		"config": {}, "stream": {}, "setup": {}, "rules": {},
 	}
 )
+
+const userSelectColumns = `id, handle, display_name, bio, location, avatar_url, banner_url,
+		       follower_count, following_count, post_count, created_at, role, suspended_at,
+		       origin_country, is_protected, pinned_post_id, dm_policy, auto_delete_days, totp_enabled`
 
 // PolicyChecker provides live superadmin registration and profile policies without circular imports.
 type PolicyChecker interface {
@@ -65,6 +70,13 @@ type ProfilePatch struct {
 	BannerURL   *string `json:"banner_url,omitempty"`
 }
 
+// AccountSettingsPatch holds optional v2 privacy and retention settings for an account.
+type AccountSettingsPatch struct {
+	IsProtected    *bool   `json:"is_protected,omitempty"`
+	DMPolicy       *string `json:"dm_policy,omitempty"`
+	AutoDeleteDays *int    `json:"auto_delete_days,omitempty"`
+}
+
 // Service implements Gizmoduck: user accounts, Argon2id auth, opaque sessions,
 // profile management with strict no-bio-links enforcement, and zero-N+1 batch hydration.
 type Service struct {
@@ -73,17 +85,22 @@ type Service struct {
 	sf  *snowflake.Generator
 	cfg *config.Config
 
-	policyMu sync.RWMutex
-	policy   PolicyChecker
+	policyMu         sync.RWMutex
+	policy           PolicyChecker
+	showCountryTagFn func() bool
+
+	challengeMu sync.Mutex
+	challenges  map[string]totpChallengeEntry
 }
 
 // New constructs a Gizmoduck Service.
 func New(db *pgxpool.Pool, rdb *redis.Client, sf *snowflake.Generator, cfg *config.Config) *Service {
 	return &Service{
-		db:  db,
-		rdb: rdb,
-		sf:  sf,
-		cfg: cfg,
+		db:         db,
+		rdb:        rdb,
+		sf:         sf,
+		cfg:        cfg,
+		challenges: make(map[string]totpChallengeEntry),
 	}
 }
 
@@ -99,6 +116,32 @@ func (s *Service) getPolicy() PolicyChecker {
 	p := s.policy
 	s.policyMu.RUnlock()
 	return p
+}
+
+// SetShowCountryTagFunc wires an optional superadmin toggle controlling whether
+// users' origin_country metadata is exposed on public profile responses (default false).
+func (s *Service) SetShowCountryTagFunc(fn func() bool) {
+	s.policyMu.Lock()
+	s.showCountryTagFn = fn
+	s.policyMu.Unlock()
+}
+
+// ShowCountryTag reports whether superadmin-enabled public country tags are active (default false).
+func (s *Service) ShowCountryTag() bool {
+	s.policyMu.RLock()
+	fn := s.showCountryTagFn
+	s.policyMu.RUnlock()
+	return fn != nil && fn()
+}
+
+// PublicCopy returns a sanitized public copy of u, stripping OriginCountry whenever
+// ShowCountryTag() is false (default).
+func (s *Service) PublicCopy(u *model.User) *model.User {
+	pub := u.PublicCopy()
+	if pub != nil && !s.ShowCountryTag() {
+		pub.OriginCountry = ""
+	}
+	return pub
 }
 
 func userCacheKey(id int64) string {
@@ -168,18 +211,10 @@ func (s *Service) Register(ctx context.Context, handle, email, password, display
 		return nil, "", fmt.Errorf("hash password: %w", err)
 	}
 
-	user := &model.User{}
-	var dbRole string
-	err = s.db.QueryRow(ctx, `
+	user, err := scanUser(s.db.QueryRow(ctx, `
 		INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name)
 		VALUES ($1, $2, $3, $4, $5, $6)
-		RETURNING id, handle, display_name, bio, location, avatar_url, banner_url,
-		          follower_count, following_count, post_count, created_at, role, suspended_at
-	`, id, handle, handleLower, email, passwordHash, displayName).Scan(
-		&user.ID, &user.Handle, &user.DisplayName, &user.Bio, &user.Location,
-		&user.AvatarURL, &user.BannerURL, &user.FollowerCount, &user.FollowingCount,
-		&user.PostCount, &user.CreatedAt, &dbRole, &user.SuspendedAt,
-	)
+		RETURNING `+userSelectColumns, id, handle, handleLower, email, passwordHash, displayName))
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == pgUniqueViolation {
@@ -192,7 +227,6 @@ func (s *Service) Register(ctx context.Context, handle, email, password, display
 		}
 		return nil, "", fmt.Errorf("insert user: %w", err)
 	}
-	user.Role = normalizeRole(dbRole)
 
 	token, err := s.CreateSession(ctx, user.ID)
 	if err != nil {
@@ -203,11 +237,11 @@ func (s *Service) Register(ctx context.Context, handle, email, password, display
 	return user, token, nil
 }
 
-// Login authenticates a user by handle or email (case-insensitive) and issues a new session token.
-func (s *Service) Login(ctx context.Context, identifier, password string) (*model.User, string, error) {
+// verifyLoginCredentials validates handle/email + password and suspension state without creating a session.
+func (s *Service) verifyLoginCredentials(ctx context.Context, identifier, password string) (*model.User, error) {
 	ident := strings.TrimSpace(identifier)
 	if ident == "" || password == "" {
-		return nil, "", model.ErrUnauthorized("Invalid credentials")
+		return nil, model.ErrUnauthorized("Invalid credentials")
 	}
 
 	// Support optional leading '@' when logging in by handle (e.g. "@ada").
@@ -219,44 +253,44 @@ func (s *Service) Login(ctx context.Context, identifier, password string) (*mode
 	var query string
 	if strings.Contains(identLower, "@") {
 		query = `
-			SELECT id, handle, display_name, bio, location, avatar_url, banner_url,
-			       follower_count, following_count, post_count, created_at, role, suspended_at, password_hash
+			SELECT ` + userSelectColumns + `, password_hash
 			FROM users
 			WHERE email = $1
 		`
 	} else {
 		query = `
-			SELECT id, handle, display_name, bio, location, avatar_url, banner_url,
-			       follower_count, following_count, post_count, created_at, role, suspended_at, password_hash
+			SELECT ` + userSelectColumns + `, password_hash
 			FROM users
 			WHERE handle_lower = $1
 		`
 	}
 
-	user := &model.User{}
-	var dbRole string
-	var passwordHash string
-	err := s.db.QueryRow(ctx, query, identLower).Scan(
-		&user.ID, &user.Handle, &user.DisplayName, &user.Bio, &user.Location,
-		&user.AvatarURL, &user.BannerURL, &user.FollowerCount, &user.FollowingCount,
-		&user.PostCount, &user.CreatedAt, &dbRole, &user.SuspendedAt, &passwordHash,
-	)
+	user, passwordHash, err := scanUserWithPasswordHash(s.db.QueryRow(ctx, query, identLower))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			_, _ = VerifyPassword(password, dummyArgon2Hash)
-			return nil, "", model.ErrUnauthorized("Invalid credentials")
+			return nil, model.ErrUnauthorized("Invalid credentials")
 		}
-		return nil, "", fmt.Errorf("query login user: %w", err)
+		return nil, fmt.Errorf("query login user: %w", err)
 	}
-	user.Role = normalizeRole(dbRole)
 
 	ok, err := VerifyPassword(password, passwordHash)
 	if err != nil || !ok {
-		return nil, "", model.ErrUnauthorized("Invalid credentials")
+		return nil, model.ErrUnauthorized("Invalid credentials")
 	}
 
 	if user.SuspendedAt != nil {
-		return nil, "", model.ErrAccountSuspended()
+		return nil, model.ErrAccountSuspended()
+	}
+
+	return user, nil
+}
+
+// Login authenticates a user by handle or email (case-insensitive) and issues a new session token.
+func (s *Service) Login(ctx context.Context, identifier, password string) (*model.User, string, error) {
+	user, err := s.verifyLoginCredentials(ctx, identifier, password)
+	if err != nil {
+		return nil, "", err
 	}
 
 	token, err := s.CreateSession(ctx, user.ID)
@@ -285,36 +319,30 @@ func (s *Service) GetByID(ctx context.Context, id int64) (*model.User, error) {
 			var u model.User
 			if unmarshalErr := json.Unmarshal(raw, &u); unmarshalErr == nil && u.ID == id {
 				u.Role = normalizeRole(u.Role)
+				u.OriginCountry = normalizeCountryValue(u.OriginCountry)
 				return &u, nil
 			}
 		}
 	}
 
-	user := &model.User{}
-	var dbRole string
-	err := s.db.QueryRow(ctx, `
-		SELECT id, handle, display_name, bio, location, avatar_url, banner_url,
-		       follower_count, following_count, post_count, created_at, role, suspended_at
+	user, err := scanUser(s.db.QueryRow(ctx, `
+		SELECT `+userSelectColumns+`
 		FROM users
 		WHERE id = $1
-	`, id).Scan(
-		&user.ID, &user.Handle, &user.DisplayName, &user.Bio, &user.Location,
-		&user.AvatarURL, &user.BannerURL, &user.FollowerCount, &user.FollowingCount,
-		&user.PostCount, &user.CreatedAt, &dbRole, &user.SuspendedAt,
-	)
+	`, id))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, model.ErrNotFound("User not found")
 		}
 		return nil, fmt.Errorf("get user by id: %w", err)
 	}
-	user.Role = normalizeRole(dbRole)
 
 	s.cacheUser(ctx, user)
 	return user, nil
 }
 
 // GetByHandle fetches a user case-insensitively via handle_lower.
+// Public lookups strip OriginCountry unless superadmin enabled ShowAccountCountryTag.
 func (s *Service) GetByHandle(ctx context.Context, handle string) (*model.User, error) {
 	handleLower := normalizeHandleLookup(handle)
 	if handleLower == "" {
@@ -326,7 +354,7 @@ func (s *Service) GetByHandle(ctx context.Context, handle string) (*model.User, 
 			if id, parseErr := strconv.ParseInt(rawID, 10, 64); parseErr == nil && id > 0 {
 				user, getErr := s.GetByID(ctx, id)
 				if getErr == nil {
-					return user, nil
+					return s.applyCountryTagPolicy(user), nil
 				}
 				var appErr *model.AppError
 				if errors.As(getErr, &appErr) && appErr.Code == model.ErrCodeNotFound {
@@ -338,33 +366,25 @@ func (s *Service) GetByHandle(ctx context.Context, handle string) (*model.User, 
 		}
 	}
 
-	user := &model.User{}
-	var dbRole string
-	err := s.db.QueryRow(ctx, `
-		SELECT id, handle, display_name, bio, location, avatar_url, banner_url,
-		       follower_count, following_count, post_count, created_at, role, suspended_at
+	user, err := scanUser(s.db.QueryRow(ctx, `
+		SELECT `+userSelectColumns+`
 		FROM users
 		WHERE handle_lower = $1
-	`, handleLower).Scan(
-		&user.ID, &user.Handle, &user.DisplayName, &user.Bio, &user.Location,
-		&user.AvatarURL, &user.BannerURL, &user.FollowerCount, &user.FollowingCount,
-		&user.PostCount, &user.CreatedAt, &dbRole, &user.SuspendedAt,
-	)
+	`, handleLower))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, model.ErrNotFound("User not found")
 		}
 		return nil, fmt.Errorf("get user by handle: %w", err)
 	}
-	user.Role = normalizeRole(dbRole)
 
 	s.cacheUser(ctx, user)
-	return user, nil
+	return s.applyCountryTagPolicy(user), nil
 }
 
 // BatchGetByIDs hydrates users in bulk using a single Redis MGET followed by a single
 // PostgreSQL WHERE id = ANY($1) query for misses — strictly zero N+1 queries.
-// Returned user copies omit internal role and suspension metadata for public timelines.
+// Returned user copies omit internal role, private account settings, and (unless enabled) origin_country.
 func (s *Service) BatchGetByIDs(ctx context.Context, ids []int64) (map[int64]*model.User, error) {
 	result := make(map[int64]*model.User, len(ids))
 	if len(ids) == 0 {
@@ -412,7 +432,8 @@ func (s *Service) BatchGetByIDs(ctx context.Context, ids []int64) (map[int64]*mo
 				}
 				var u model.User
 				if unmarshalErr := json.Unmarshal(raw, &u); unmarshalErr == nil && u.ID == uniqueIDs[i] {
-					result[u.ID] = u.PublicCopy()
+					u.OriginCountry = normalizeCountryValue(u.OriginCountry)
+					result[u.ID] = s.PublicCopy(&u)
 				} else {
 					missingIDs = append(missingIDs, uniqueIDs[i])
 				}
@@ -425,8 +446,7 @@ func (s *Service) BatchGetByIDs(ctx context.Context, ids []int64) (map[int64]*mo
 	}
 
 	rows, err := s.db.Query(ctx, `
-		SELECT id, handle, display_name, bio, location, avatar_url, banner_url,
-		       follower_count, following_count, post_count, created_at, role, suspended_at
+		SELECT `+userSelectColumns+`
 		FROM users
 		WHERE id = ANY($1)
 	`, missingIDs)
@@ -437,17 +457,11 @@ func (s *Service) BatchGetByIDs(ctx context.Context, ids []int64) (map[int64]*mo
 
 	fetched := make([]*model.User, 0, len(missingIDs))
 	for rows.Next() {
-		u := &model.User{}
-		var dbRole string
-		if scanErr := rows.Scan(
-			&u.ID, &u.Handle, &u.DisplayName, &u.Bio, &u.Location,
-			&u.AvatarURL, &u.BannerURL, &u.FollowerCount, &u.FollowingCount,
-			&u.PostCount, &u.CreatedAt, &dbRole, &u.SuspendedAt,
-		); scanErr != nil {
+		u, scanErr := scanUser(rows)
+		if scanErr != nil {
 			return nil, fmt.Errorf("scan batch user: %w", scanErr)
 		}
-		u.Role = normalizeRole(dbRole)
-		result[u.ID] = u.PublicCopy()
+		result[u.ID] = s.PublicCopy(u)
 		fetched = append(fetched, u)
 	}
 	if err := rows.Err(); err != nil {
@@ -534,8 +548,7 @@ func (s *Service) BatchGetByHandles(ctx context.Context, handles []string) (map[
 	}
 
 	rows, err := s.db.Query(ctx, `
-		SELECT id, handle, display_name, bio, location, avatar_url, banner_url,
-		       follower_count, following_count, post_count, created_at, role, suspended_at
+		SELECT `+userSelectColumns+`
 		FROM users
 		WHERE handle_lower = ANY($1)
 	`, missingHandles)
@@ -546,17 +559,11 @@ func (s *Service) BatchGetByHandles(ctx context.Context, handles []string) (map[
 
 	fetched := make([]*model.User, 0, len(missingHandles))
 	for rows.Next() {
-		u := &model.User{}
-		var dbRole string
-		if scanErr := rows.Scan(
-			&u.ID, &u.Handle, &u.DisplayName, &u.Bio, &u.Location,
-			&u.AvatarURL, &u.BannerURL, &u.FollowerCount, &u.FollowingCount,
-			&u.PostCount, &u.CreatedAt, &dbRole, &u.SuspendedAt,
-		); scanErr != nil {
+		u, scanErr := scanUser(rows)
+		if scanErr != nil {
 			return nil, fmt.Errorf("scan batch handle user: %w", scanErr)
 		}
-		u.Role = normalizeRole(dbRole)
-		result[strings.ToLower(u.Handle)] = u.PublicCopy()
+		result[strings.ToLower(u.Handle)] = s.PublicCopy(u)
 		fetched = append(fetched, u)
 	}
 	if err := rows.Err(); err != nil {
@@ -649,27 +656,170 @@ func (s *Service) UpdateProfile(ctx context.Context, userID int64, patch Profile
 		UPDATE users
 		SET %s
 		WHERE id = $%d
-		RETURNING id, handle, display_name, bio, location, avatar_url, banner_url,
-		          follower_count, following_count, post_count, created_at, role, suspended_at
-	`, strings.Join(setClauses, ", "), argPos)
+		RETURNING %s
+	`, strings.Join(setClauses, ", "), argPos, userSelectColumns)
 
-	user := &model.User{}
-	var dbRole string
-	err := s.db.QueryRow(ctx, query, args...).Scan(
-		&user.ID, &user.Handle, &user.DisplayName, &user.Bio, &user.Location,
-		&user.AvatarURL, &user.BannerURL, &user.FollowerCount, &user.FollowingCount,
-		&user.PostCount, &user.CreatedAt, &dbRole, &user.SuspendedAt,
-	)
+	user, err := scanUser(s.db.QueryRow(ctx, query, args...))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, model.ErrNotFound("User not found")
 		}
 		return nil, fmt.Errorf("update profile: %w", err)
 	}
-	user.Role = normalizeRole(dbRole)
 
 	s.InvalidateUserCache(ctx, userID)
 	return user, nil
+}
+
+// SetOriginCountry records an uppercase 2-letter ISO-3166 alpha-2 origin country code
+// (or clears it when country is empty) and invalidates the cached profile.
+func (s *Service) SetOriginCountry(ctx context.Context, userID int64, country string) error {
+	if userID <= 0 {
+		return model.ErrNotFound("User not found")
+	}
+	code := strings.ToUpper(strings.TrimSpace(country))
+	var val any
+	if code != "" {
+		if !reCountryCode.MatchString(code) {
+			return model.ErrValidation("Origin country must be a 2-letter ISO country code")
+		}
+		val = code
+	}
+
+	tag, err := s.db.Exec(ctx, `UPDATE users SET origin_country = $1 WHERE id = $2`, val, userID)
+	if err != nil {
+		return fmt.Errorf("set origin country: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return model.ErrNotFound("User not found")
+	}
+
+	s.InvalidateUserCache(ctx, userID)
+	return nil
+}
+
+// UpdateAccountSettings updates privacy and retention settings (is_protected, dm_policy,
+// auto_delete_days) for userID and invalidates the Redis profile cache.
+func (s *Service) UpdateAccountSettings(ctx context.Context, userID int64, patch AccountSettingsPatch) (*model.User, error) {
+	if userID <= 0 {
+		return nil, model.ErrNotFound("User not found")
+	}
+
+	setClauses := make([]string, 0, 3)
+	args := make([]any, 0, 4)
+	argPos := 1
+
+	if patch.IsProtected != nil {
+		setClauses = append(setClauses, fmt.Sprintf("is_protected = $%d", argPos))
+		args = append(args, *patch.IsProtected)
+		argPos++
+	}
+
+	if patch.DMPolicy != nil {
+		policy := strings.ToLower(strings.TrimSpace(*patch.DMPolicy))
+		switch policy {
+		case model.DMPolicyEveryone, model.DMPolicyFollowing, model.DMPolicyNobody:
+		default:
+			return nil, model.ErrValidation("dm_policy must be 'everyone', 'following', or 'nobody'")
+		}
+		setClauses = append(setClauses, fmt.Sprintf("dm_policy = $%d", argPos))
+		args = append(args, policy)
+		argPos++
+	}
+
+	if patch.AutoDeleteDays != nil {
+		days := *patch.AutoDeleteDays
+		switch days {
+		case 0, 30, 90, 365:
+		default:
+			return nil, model.ErrValidation("auto_delete_days must be 0, 30, 90, or 365")
+		}
+		setClauses = append(setClauses, fmt.Sprintf("auto_delete_days = $%d", argPos))
+		args = append(args, days)
+		argPos++
+	}
+
+	if len(setClauses) == 0 {
+		return s.GetByID(ctx, userID)
+	}
+
+	args = append(args, userID)
+	query := fmt.Sprintf(`
+		UPDATE users
+		SET %s
+		WHERE id = $%d
+		RETURNING %s
+	`, strings.Join(setClauses, ", "), argPos, userSelectColumns)
+
+	user, err := scanUser(s.db.QueryRow(ctx, query, args...))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, model.ErrNotFound("User not found")
+		}
+		return nil, fmt.Errorf("update account settings: %w", err)
+	}
+
+	s.InvalidateUserCache(ctx, userID)
+	return user, nil
+}
+
+// PinPost pins an original (non-repost, non-deleted) post authored by userID to their profile.
+func (s *Service) PinPost(ctx context.Context, userID, postID int64) error {
+	if userID <= 0 {
+		return model.ErrNotFound("User not found")
+	}
+	if postID <= 0 {
+		return model.ErrNotFound("Post not found")
+	}
+
+	var authorID int64
+	var repostOfID *int64
+	err := s.db.QueryRow(ctx, `
+		SELECT author_id, repost_of_id
+		FROM posts
+		WHERE id = $1 AND deleted_at IS NULL
+	`, postID).Scan(&authorID, &repostOfID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return model.ErrNotFound("Post not found")
+		}
+		return fmt.Errorf("lookup post to pin: %w", err)
+	}
+	if authorID != userID {
+		return model.ErrForbidden("You can only pin your own posts")
+	}
+	if repostOfID != nil {
+		return model.ErrValidation("Cannot pin a repost")
+	}
+
+	tag, err := s.db.Exec(ctx, `UPDATE users SET pinned_post_id = $1 WHERE id = $2`, postID, userID)
+	if err != nil {
+		return fmt.Errorf("pin post: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return model.ErrNotFound("User not found")
+	}
+
+	s.InvalidateUserCache(ctx, userID)
+	return nil
+}
+
+// UnpinPost clears any pinned post from userID's profile and invalidates the user cache.
+func (s *Service) UnpinPost(ctx context.Context, userID int64) error {
+	if userID <= 0 {
+		return model.ErrNotFound("User not found")
+	}
+
+	tag, err := s.db.Exec(ctx, `UPDATE users SET pinned_post_id = NULL WHERE id = $1`, userID)
+	if err != nil {
+		return fmt.Errorf("unpin post: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return model.ErrNotFound("User not found")
+	}
+
+	s.InvalidateUserCache(ctx, userID)
+	return nil
 }
 
 // SetUserRole updates a user's internal authorization role ('user', 'moderator', or 'superadmin')
@@ -702,6 +852,69 @@ func (s *Service) InvalidateUserCache(ctx context.Context, userID int64) {
 		return
 	}
 	_ = s.rdb.Del(ctx, userCacheKey(userID)).Err()
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanUser(row rowScanner) (*model.User, error) {
+	u := &model.User{}
+	var dbRole string
+	var originCountry *string
+	err := row.Scan(
+		&u.ID, &u.Handle, &u.DisplayName, &u.Bio, &u.Location,
+		&u.AvatarURL, &u.BannerURL, &u.FollowerCount, &u.FollowingCount,
+		&u.PostCount, &u.CreatedAt, &dbRole, &u.SuspendedAt,
+		&originCountry, &u.IsProtected, &u.PinnedPostID, &u.DMPolicy, &u.AutoDeleteDays, &u.TOTPEnabled,
+	)
+	if err != nil {
+		return nil, err
+	}
+	u.Role = normalizeRole(dbRole)
+	if originCountry != nil {
+		u.OriginCountry = normalizeCountryValue(*originCountry)
+	}
+	return u, nil
+}
+
+func scanUserWithPasswordHash(row rowScanner) (*model.User, string, error) {
+	u := &model.User{}
+	var dbRole string
+	var originCountry *string
+	var passwordHash string
+	err := row.Scan(
+		&u.ID, &u.Handle, &u.DisplayName, &u.Bio, &u.Location,
+		&u.AvatarURL, &u.BannerURL, &u.FollowerCount, &u.FollowingCount,
+		&u.PostCount, &u.CreatedAt, &dbRole, &u.SuspendedAt,
+		&originCountry, &u.IsProtected, &u.PinnedPostID, &u.DMPolicy, &u.AutoDeleteDays, &u.TOTPEnabled,
+		&passwordHash,
+	)
+	if err != nil {
+		return nil, "", err
+	}
+	u.Role = normalizeRole(dbRole)
+	if originCountry != nil {
+		u.OriginCountry = normalizeCountryValue(*originCountry)
+	}
+	return u, passwordHash, nil
+}
+
+func normalizeCountryValue(v string) string {
+	return strings.ToUpper(strings.TrimSpace(v))
+}
+
+func (s *Service) applyCountryTagPolicy(u *model.User) *model.User {
+	if u == nil || s.ShowCountryTag() || u.OriginCountry == "" {
+		return u
+	}
+	cp := *u
+	if u.PinnedPostID != nil {
+		id := *u.PinnedPostID
+		cp.PinnedPostID = &id
+	}
+	cp.OriginCountry = ""
+	return &cp
 }
 
 func normalizeRole(role string) string {

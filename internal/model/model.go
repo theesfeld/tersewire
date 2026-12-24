@@ -43,23 +43,30 @@ const MaskedSecretSentinel = "********"
 // Intentionally omits website/URL, verified, badge, and premium fields.
 // Role is strictly internal authorization (omitted for normal users; never a public badge).
 type User struct {
-	ID             int64      `json:"id,string"`
-	Handle         string     `json:"handle"`
-	DisplayName    string     `json:"display_name"`
-	Bio            string     `json:"bio"`
-	Location       string     `json:"location"`
-	AvatarURL      string     `json:"avatar_url"`
-	BannerURL      string     `json:"banner_url"`
-	FollowerCount  int        `json:"follower_count"`
-	FollowingCount int        `json:"following_count"`
-	PostCount      int        `json:"post_count"`
-	CreatedAt      time.Time  `json:"created_at"`
-	Role           string     `json:"role,omitempty"`
-	SuspendedAt    *time.Time `json:"suspended_at,omitempty"`
-	IsFollowing    *bool      `json:"is_following,omitempty"`
-	IsFollowedBy   *bool      `json:"is_followed_by,omitempty"`
-	IsBlocking     *bool      `json:"is_blocking,omitempty"`
-	IsMuting       *bool      `json:"is_muting,omitempty"`
+	ID                   int64      `json:"id,string"`
+	Handle               string     `json:"handle"`
+	DisplayName          string     `json:"display_name"`
+	Bio                  string     `json:"bio"`
+	Location             string     `json:"location"`
+	AvatarURL            string     `json:"avatar_url"`
+	BannerURL            string     `json:"banner_url"`
+	FollowerCount        int        `json:"follower_count"`
+	FollowingCount       int        `json:"following_count"`
+	PostCount            int        `json:"post_count"`
+	CreatedAt            time.Time  `json:"created_at"`
+	OriginCountry        string     `json:"origin_country,omitempty"`
+	IsProtected          bool       `json:"is_protected"`
+	FollowRequestPending bool       `json:"follow_request_pending,omitempty"`
+	PinnedPostID         *int64     `json:"pinned_post_id,omitempty,string"`
+	DMPolicy             string     `json:"dm_policy,omitempty"`
+	AutoDeleteDays       int        `json:"auto_delete_days,omitempty"`
+	TOTPEnabled          bool       `json:"totp_enabled,omitempty"`
+	Role                 string     `json:"role,omitempty"`
+	SuspendedAt          *time.Time `json:"suspended_at,omitempty"`
+	IsFollowing          *bool      `json:"is_following,omitempty"`
+	IsFollowedBy         *bool      `json:"is_followed_by,omitempty"`
+	IsBlocking           *bool      `json:"is_blocking,omitempty"`
+	IsMuting             *bool      `json:"is_muting,omitempty"`
 }
 
 // IsSuperadmin reports whether the user holds the internal superadmin role.
@@ -82,15 +89,23 @@ func (u *User) IsSuspended() bool {
 	return u != nil && u.SuspendedAt != nil
 }
 
-// PublicCopy returns a shallow copy of u with internal role and suspension
-// metadata cleared for public timeline and profile responses.
+// PublicCopy returns a shallow copy of u with internal role, suspension, and private
+// account settings cleared for public timeline and profile responses.
+// Keeps IsProtected, PinnedPostID, and OriginCountry (populated only when enabled by superadmin).
 func (u *User) PublicCopy() *User {
 	if u == nil {
 		return nil
 	}
 	cp := *u
+	if u.PinnedPostID != nil {
+		id := *u.PinnedPostID
+		cp.PinnedPostID = &id
+	}
 	cp.Role = ""
 	cp.SuspendedAt = nil
+	cp.DMPolicy = ""
+	cp.AutoDeleteDays = 0
+	cp.TOTPEnabled = false
 	return &cp
 }
 
@@ -137,6 +152,10 @@ type Post struct {
 	Liked           bool         `json:"liked"`
 	Reposted        bool         `json:"reposted"`
 	Bookmarked      bool         `json:"bookmarked"`
+	EditedAt        *time.Time   `json:"edited_at,omitempty"`
+	EditCount       int          `json:"edit_count,omitempty"`
+	Poll            *Poll        `json:"poll,omitempty"`
+	IsPinned        bool         `json:"is_pinned,omitempty"`
 	CreatedAt       time.Time    `json:"created_at"`
 }
 
@@ -144,12 +163,13 @@ type Post struct {
 type NotificationType string
 
 const (
-	NotificationReply   NotificationType = "REPLY"
-	NotificationRepost  NotificationType = "REPOST"
-	NotificationQuote   NotificationType = "QUOTE"
-	NotificationLike    NotificationType = "LIKE"
-	NotificationMention NotificationType = "MENTION"
-	NotificationFollow  NotificationType = "FOLLOW"
+	NotificationReply         NotificationType = "REPLY"
+	NotificationRepost        NotificationType = "REPOST"
+	NotificationQuote         NotificationType = "QUOTE"
+	NotificationLike          NotificationType = "LIKE"
+	NotificationMention       NotificationType = "MENTION"
+	NotificationFollow        NotificationType = "FOLLOW"
+	NotificationFollowRequest NotificationType = "FOLLOW_REQUEST"
 )
 
 // Notification represents a single hydrated inbox notification.
@@ -238,6 +258,24 @@ type InstancePolicies struct {
 	SMTPPassword string `json:"smtp_password"`
 	SMTPFrom     string `json:"smtp_from"`
 	SMTPTLS      bool   `json:"smtp_tls"`
+
+	// Offline GeoIP & Country-of-Origin Metadata (default OFF, zero external services)
+	GeoBlockEnabled       bool     `json:"geo_block_enabled"`
+	GeoBlockMode          string   `json:"geo_block_mode"`
+	GeoBlockScope         string   `json:"geo_block_scope"`
+	GeoBlockCountries     []string `json:"geo_block_countries"`
+	GeoBlockTrustHeader   bool     `json:"geo_block_trust_header"`
+	ShowAccountCountryTag bool     `json:"show_account_country_tag"`
+
+	// v2 Feature Toggles
+	EnablePostEditing       bool `json:"enable_post_editing"`
+	PostEditWindowMin       int  `json:"post_edit_window_min"`
+	EnablePolls             bool `json:"enable_polls"`
+	Enable2FA               bool `json:"enable_2fa"`
+	RequireStaff2FA         bool `json:"require_staff_2fa"`
+	EnableProtectedAccounts bool `json:"enable_protected_accounts"`
+	EnableRSS               bool `json:"enable_rss"`
+	EnableDMs               bool `json:"enable_dms"`
 }
 
 // DefaultInstancePolicies returns the canonical defaults for InstancePolicies.
@@ -298,6 +336,20 @@ func DefaultInstancePolicies() InstancePolicies {
 		SMTPPassword:             "",
 		SMTPFrom:                 "",
 		SMTPTLS:                  true,
+		GeoBlockEnabled:          false,
+		GeoBlockMode:             GeoBlockModeBlocklist,
+		GeoBlockScope:            GeoBlockScopeAll,
+		GeoBlockCountries:        []string{},
+		GeoBlockTrustHeader:      false,
+		ShowAccountCountryTag:    false,
+		EnablePostEditing:        true,
+		PostEditWindowMin:        15,
+		EnablePolls:              true,
+		Enable2FA:                true,
+		RequireStaff2FA:          false,
+		EnableProtectedAccounts:  true,
+		EnableRSS:                true,
+		EnableDMs:                true,
 	}
 }
 
@@ -313,6 +365,7 @@ func (p InstancePolicies) MaskedCopy() InstancePolicies {
 	cp.DefaultFollowHandles = cloneStringsNonNil(p.DefaultFollowHandles)
 	cp.BlockedIPs = cloneStringsNonNil(p.BlockedIPs)
 	cp.AllowedIPs = cloneStringsNonNil(p.AllowedIPs)
+	cp.GeoBlockCountries = cloneStringsNonNil(p.GeoBlockCountries)
 	if cp.SMTPPassword != "" {
 		cp.SMTPPassword = MaskedSecretSentinel
 	}
@@ -385,37 +438,59 @@ type InstancePoliciesPatch struct {
 	SMTPPassword             *string   `json:"smtp_password,omitempty"`
 	SMTPFrom                 *string   `json:"smtp_from,omitempty"`
 	SMTPTLS                  *bool     `json:"smtp_tls,omitempty"`
+	GeoBlockEnabled          *bool     `json:"geo_block_enabled,omitempty"`
+	GeoBlockMode             *string   `json:"geo_block_mode,omitempty"`
+	GeoBlockScope            *string   `json:"geo_block_scope,omitempty"`
+	GeoBlockCountries        *[]string `json:"geo_block_countries,omitempty"`
+	GeoBlockTrustHeader      *bool     `json:"geo_block_trust_header,omitempty"`
+	ShowAccountCountryTag    *bool     `json:"show_account_country_tag,omitempty"`
+	EnablePostEditing        *bool     `json:"enable_post_editing,omitempty"`
+	PostEditWindowMin        *int      `json:"post_edit_window_min,omitempty"`
+	EnablePolls              *bool     `json:"enable_polls,omitempty"`
+	Enable2FA                *bool     `json:"enable_2fa,omitempty"`
+	RequireStaff2FA          *bool     `json:"require_staff_2fa,omitempty"`
+	EnableProtectedAccounts  *bool     `json:"enable_protected_accounts,omitempty"`
+	EnableRSS                *bool     `json:"enable_rss,omitempty"`
+	EnableDMs                *bool     `json:"enable_dms,omitempty"`
 }
 
 // ServerConfig exposes runtime capabilities and public policy invariants to clients.
 type ServerConfig struct {
-	Name                  string `json:"name"`
-	MaxPostChars          int    `json:"max_post_chars"`
-	MaxMediaPerPost       int    `json:"max_media_per_post"`
-	BioLinksAllowed       bool   `json:"bio_links_allowed"`
-	FeedOrder             string `json:"feed_order"`
-	SetupCompleted        bool   `json:"setup_completed"`
-	PublicURL             string `json:"public_url"`
-	PublicDomain          string `json:"public_domain"`
-	BasePath              string `json:"base_path"`
-	RegistrationMode      string `json:"registration_mode"`
-	DBMode                string `json:"db_mode"`
-	CacheMode             string `json:"cache_mode"`
-	TrustProxy            bool   `json:"trust_proxy"`
-	AutoTLS               bool   `json:"auto_tls"`
-	WelcomeHeadline       string `json:"welcome_headline"`
-	WelcomeSubheadline    string `json:"welcome_subheadline"`
-	InstanceDescription   string `json:"instance_description"`
-	DefaultTheme          string `json:"default_theme"`
-	DefaultAccent         string `json:"default_accent"`
-	AllowGuestBrowsing    bool   `json:"allow_guest_browsing"`
-	EnableGlobalLatestTab bool   `json:"enable_global_latest_tab"`
-	EnableViewCounters    bool   `json:"enable_view_counters"`
-	MaxBioChars           int    `json:"max_bio_chars"`
-	AllowPostLinks        bool   `json:"allow_post_links"`
-	ContactEmail          string `json:"contact_email"`
-	HasRules              bool   `json:"has_rules"`
-	BootstrapMode         bool   `json:"bootstrap_mode"`
+	Name                    string `json:"name"`
+	MaxPostChars            int    `json:"max_post_chars"`
+	MaxMediaPerPost         int    `json:"max_media_per_post"`
+	BioLinksAllowed         bool   `json:"bio_links_allowed"`
+	FeedOrder               string `json:"feed_order"`
+	SetupCompleted          bool   `json:"setup_completed"`
+	PublicURL               string `json:"public_url"`
+	PublicDomain            string `json:"public_domain"`
+	BasePath                string `json:"base_path"`
+	RegistrationMode        string `json:"registration_mode"`
+	DBMode                  string `json:"db_mode"`
+	CacheMode               string `json:"cache_mode"`
+	TrustProxy              bool   `json:"trust_proxy"`
+	AutoTLS                 bool   `json:"auto_tls"`
+	WelcomeHeadline         string `json:"welcome_headline"`
+	WelcomeSubheadline      string `json:"welcome_subheadline"`
+	InstanceDescription     string `json:"instance_description"`
+	DefaultTheme            string `json:"default_theme"`
+	DefaultAccent           string `json:"default_accent"`
+	AllowGuestBrowsing      bool   `json:"allow_guest_browsing"`
+	EnableGlobalLatestTab   bool   `json:"enable_global_latest_tab"`
+	EnableViewCounters      bool   `json:"enable_view_counters"`
+	MaxBioChars             int    `json:"max_bio_chars"`
+	AllowPostLinks          bool   `json:"allow_post_links"`
+	ContactEmail            string `json:"contact_email"`
+	HasRules                bool   `json:"has_rules"`
+	BootstrapMode           bool   `json:"bootstrap_mode"`
+	ShowAccountCountryTag   bool   `json:"show_account_country_tag"`
+	EnablePostEditing       bool   `json:"enable_post_editing"`
+	PostEditWindowMin       int    `json:"post_edit_window_min"`
+	EnablePolls             bool   `json:"enable_polls"`
+	Enable2FA               bool   `json:"enable_2fa"`
+	EnableProtectedAccounts bool   `json:"enable_protected_accounts"`
+	EnableRSS               bool   `json:"enable_rss"`
+	EnableDMs               bool   `json:"enable_dms"`
 }
 
 // InstanceSettings represents the singleton live runtime configuration persisted in PostgreSQL.

@@ -12,10 +12,11 @@ import (
 )
 
 type createPostRequest struct {
-	Body            string   `json:"body"`
-	MediaIDs        []string `json:"media_ids"`
-	InReplyToPostID *string  `json:"in_reply_to_post_id"`
-	QuoteOfID       *string  `json:"quote_of_id"`
+	Body            string                 `json:"body"`
+	MediaIDs        []string               `json:"media_ids"`
+	InReplyToPostID *string                `json:"in_reply_to_post_id"`
+	QuoteOfID       *string                `json:"quote_of_id"`
+	Poll            *model.CreatePollInput `json:"poll,omitempty"`
 }
 
 type postResponse struct {
@@ -60,6 +61,14 @@ func (g *gateway) handleCreatePost(w http.ResponseWriter, r *http.Request) {
 
 	input := tweetypie.CreatePostInput{
 		Body: req.Body,
+	}
+
+	if req.Poll != nil {
+		if g.svc.Instance != nil && !g.svc.Instance.Policies().EnablePolls {
+			writeError(w, model.ErrForbidden("Polls are disabled on this instance"))
+			return
+		}
+		input.Poll = req.Poll
 	}
 
 	if len(req.MediaIDs) > 0 {
@@ -321,7 +330,35 @@ func (g *gateway) handleListBookmarks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ids, nextCursor, hasMore, err := g.svc.Engagement.ListBookmarkPostIDs(r.Context(), viewer.ID, cursor, limit)
+	qParams := r.URL.Query()
+	folderIDRaw := strings.TrimSpace(qParams.Get("folder_id"))
+	searchQuery := strings.TrimSpace(qParams.Get("q"))
+
+	var (
+		ids        []int64
+		nextCursor int64
+		hasMore    bool
+	)
+
+	if g.svc.Power != nil && (folderIDRaw != "" || searchQuery != "") {
+		var folderIDPtr *int64
+		if folderIDRaw != "" {
+			if strings.EqualFold(folderIDRaw, "unfiled") || folderIDRaw == "0" {
+				zero := int64(0)
+				folderIDPtr = &zero
+			} else {
+				fid, parseErr := snowflake.ParseID(folderIDRaw)
+				if parseErr != nil {
+					writeError(w, model.ErrValidation("Invalid folder_id parameter"))
+					return
+				}
+				folderIDPtr = &fid
+			}
+		}
+		ids, nextCursor, hasMore, err = g.svc.Power.SearchBookmarkPostIDs(r.Context(), viewer.ID, folderIDPtr, searchQuery, cursor, limit)
+	} else {
+		ids, nextCursor, hasMore, err = g.svc.Engagement.ListBookmarkPostIDs(r.Context(), viewer.ID, cursor, limit)
+	}
 	if err != nil {
 		writeError(w, err)
 		return

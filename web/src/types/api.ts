@@ -16,6 +16,13 @@ export type ThemeMode = 'lights-out' | 'dim' | 'light';
 export type AccentColor = 'blue' | 'yellow' | 'pink' | 'purple' | 'orange' | 'green';
 export type FontSizeMode = 'compact' | 'default' | 'large';
 
+/** v2 Policy & Privacy Enums */
+export type DMPolicy = 'everyone' | 'following' | 'nobody';
+export type GeoBlockMode = 'blocklist' | 'allowlist';
+export type GeoBlockScope = 'all' | 'register' | 'write';
+export type MutedWordMatchMode = 'contains' | 'whole_word' | 'hashtag';
+export type MutedWordScope = 'timelines' | 'notifications' | 'both';
+
 export interface User {
   id: string;
   handle: string;
@@ -28,6 +35,14 @@ export interface User {
   following_count: number;
   post_count: number;
   created_at: string;
+  /** Plain muted monochrome metadata; populated ONLY when superadmin enables show_account_country_tag. */
+  origin_country?: string;
+  is_protected?: boolean;
+  follow_request_pending?: boolean;
+  pinned_post_id?: string | null;
+  dm_policy?: DMPolicy | string;
+  auto_delete_days?: number;
+  totp_enabled?: boolean;
   /** Strictly internal authorization role; NEVER rendered as a public badge. */
   role?: 'moderator' | 'superadmin';
   suspended_at?: string | null;
@@ -50,6 +65,35 @@ export interface PostEntities {
   mentions: string[];
   hashtags: string[];
   urls: string[];
+}
+
+export interface PostEdit {
+  id: string;
+  post_id: string;
+  previous_body: string;
+  edited_at: string;
+}
+
+export interface PollOption {
+  position: number;
+  label: string;
+  vote_count: number;
+  percent?: number;
+}
+
+export interface Poll {
+  post_id: string;
+  options: PollOption[];
+  total_votes: number;
+  viewer_vote?: number | null;
+  expires_at: string;
+  expired: boolean;
+  created_at: string;
+}
+
+export interface CreatePollInput {
+  options: string[];
+  duration_min: number;
 }
 
 export interface Post {
@@ -76,6 +120,10 @@ export interface Post {
   liked: boolean;
   reposted: boolean;
   bookmarked: boolean;
+  edited_at?: string | null;
+  edit_count?: number;
+  poll?: Poll | null;
+  is_pinned?: boolean;
   created_at: string;
 }
 
@@ -85,7 +133,8 @@ export type NotificationType =
   | 'REPLY'
   | 'QUOTE'
   | 'MENTION'
-  | 'FOLLOW';
+  | 'FOLLOW'
+  | 'FOLLOW_REQUEST';
 
 export interface Notification {
   id: string;
@@ -170,6 +219,24 @@ export interface InstancePolicies {
   smtp_password: string;
   smtp_from: string;
   smtp_tls: boolean;
+
+  // Offline GeoIP & Country-of-Origin Metadata (default OFF, zero external services)
+  geo_block_enabled: boolean;
+  geo_block_mode: GeoBlockMode | string;
+  geo_block_scope: GeoBlockScope | string;
+  geo_block_countries: string[];
+  geo_block_trust_header: boolean;
+  show_account_country_tag: boolean;
+
+  // v2 Feature Toggles
+  enable_post_editing: boolean;
+  post_edit_window_min: number;
+  enable_polls: boolean;
+  enable_2fa: boolean;
+  require_staff_2fa: boolean;
+  enable_protected_accounts: boolean;
+  enable_rss: boolean;
+  enable_dms: boolean;
 }
 
 export type InstancePoliciesPatch = Partial<InstancePolicies>;
@@ -202,6 +269,14 @@ export interface ServerConfig {
   contact_email: string;
   has_rules: boolean;
   bootstrap_mode: boolean;
+  show_account_country_tag: boolean;
+  enable_post_editing: boolean;
+  post_edit_window_min: number;
+  enable_polls: boolean;
+  enable_2fa: boolean;
+  enable_protected_accounts: boolean;
+  enable_rss: boolean;
+  enable_dms: boolean;
 }
 
 export interface RulesResponse {
@@ -463,6 +538,11 @@ export type APIErrorCode =
   | 'SETUP_COMPLETED'
   | 'INVALID_SETUP_TOKEN'
   | 'ACCOUNT_SUSPENDED'
+  | 'GEO_BLOCKED'
+  | 'EDIT_WINDOW_EXPIRED'
+  | 'POLL_CLOSED'
+  | 'DM_DISABLED'
+  | 'INVALID_TOTP'
   | string;
 
 export interface APIError {
@@ -473,10 +553,145 @@ export interface APIError {
 }
 
 export interface TimelineEvent {
-  type: 'new_post' | 'notification' | 'post_deleted' | string;
+  type: 'new_post' | 'notification' | 'post_deleted' | 'dm_message' | string;
   post_id?: string;
   author_id?: string;
   notification_id?: string;
+}
+
+/* ============================================================================
+ * Tersewire v2 Domain Models (Matches internal/model/v2.go & internal/geoip)
+ * ============================================================================ */
+
+export interface FollowRequest {
+  requester_id: string;
+  target_id: string;
+  requester?: User;
+  created_at: string;
+}
+
+export interface MutedWord {
+  id: string;
+  user_id: string;
+  phrase: string;
+  match_mode: MutedWordMatchMode | string;
+  scope: MutedWordScope | string;
+  expires_at?: string | null;
+  created_at: string;
+}
+
+export interface BookmarkFolder {
+  id: string;
+  user_id: string;
+  name: string;
+  item_count?: number;
+  created_at: string;
+}
+
+export interface PostDraft {
+  id: string;
+  author_id: string;
+  body: string;
+  media_ids: string[];
+  in_reply_to_post_id?: string | null;
+  quote_of_id?: string | null;
+  poll_options: string[];
+  poll_duration_min: number;
+  scheduled_at?: string | null;
+  published_post_id?: string | null;
+  updated_at: string;
+  created_at: string;
+}
+
+export interface UserList {
+  id: string;
+  owner_id: string;
+  owner?: User;
+  name: string;
+  description: string;
+  is_private: boolean;
+  member_count: number;
+  is_pinned?: boolean;
+  created_at: string;
+}
+
+export interface StarterPack {
+  id: string;
+  slug: string;
+  owner_id: string;
+  owner?: User;
+  name: string;
+  description: string;
+  member_count: number;
+  members?: User[];
+  created_at: string;
+}
+
+export interface DMConversation {
+  id: string;
+  user_a_id: string;
+  user_b_id: string;
+  other_user?: User;
+  last_message_id?: string | null;
+  last_message?: DMMessage | null;
+  last_message_at: string;
+  unread_count: number;
+  created_at: string;
+}
+
+export interface DMMessage {
+  id: string;
+  conversation_id: string;
+  sender_id: string;
+  sender?: User;
+  body: string;
+  created_at: string;
+}
+
+export interface TimelineMarker {
+  feed_key: string;
+  last_read_post_id: string;
+  updated_at: string;
+}
+
+export interface TOTPSetupResponse {
+  secret: string;
+  provisioning_uri: string;
+  qr_data_uri?: string;
+}
+
+export interface CountryInfo {
+  code: string;
+  name: string;
+}
+
+export interface GeoIPStatus {
+  loaded: boolean;
+  path?: string;
+  size_bytes?: number;
+  build_epoch?: number;
+  db_type?: string;
+  enabled: boolean;
+  mode: GeoBlockMode | string;
+  scope: GeoBlockScope | string;
+  countries_count: number;
+  trust_header: boolean;
+}
+
+export interface GeoIPTestResponse {
+  ip: string;
+  country_code: string;
+  country_name?: string;
+  source: string;
+  blocked: boolean;
+  reason?: string;
+}
+
+export interface LoginResponse {
+  user?: User;
+  token?: string;
+  requires_2fa?: boolean;
+  challenge_token?: string;
 }
 
 /* Request DTOs */
@@ -486,6 +701,7 @@ export interface CreatePostRequest {
   media_ids?: string[];
   in_reply_to_post_id?: string;
   quote_of_id?: string;
+  poll?: CreatePollInput;
 }
 
 export interface UpdateProfileRequest {
@@ -494,6 +710,47 @@ export interface UpdateProfileRequest {
   location?: string;
   avatar_url?: string;
   banner_url?: string;
+}
+
+export interface AccountSettingsPatch {
+  is_protected?: boolean;
+  dm_policy?: DMPolicy;
+  auto_delete_days?: number;
+}
+
+export interface AddMutedWordDTO {
+  phrase: string;
+  match_mode?: MutedWordMatchMode;
+  scope?: MutedWordScope;
+  duration_hours?: number;
+}
+
+export interface DraftDTO {
+  body: string;
+  media_ids?: string[];
+  in_reply_to_post_id?: string | null;
+  quote_of_id?: string | null;
+  poll_options?: string[];
+  poll_duration_min?: number;
+  scheduled_at?: string | null;
+}
+
+export interface CreateListDTO {
+  name: string;
+  description?: string;
+  is_private?: boolean;
+}
+
+export interface UpdateListDTO {
+  name?: string;
+  description?: string;
+  is_private?: boolean;
+}
+
+export interface CreateStarterPackDTO {
+  name: string;
+  description?: string;
+  member_handles?: string[];
 }
 
 export interface LoginRequest {

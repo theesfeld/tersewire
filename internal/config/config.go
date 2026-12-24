@@ -41,6 +41,7 @@ type Config struct {
 	StaticDir                string
 	RateLimitRPS             float64
 	TrustProxy               bool
+	GeoIPDBPath              string
 }
 
 // Load reads configuration from environment variables with sane self-hosted defaults.
@@ -69,6 +70,7 @@ func Load() (*Config, error) {
 		StaticDir:                "./web/dist",
 		RateLimitRPS:             100,
 		TrustProxy:               false,
+		GeoIPDBPath:              "",
 	}
 
 	var err error
@@ -185,6 +187,9 @@ func Load() (*Config, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid TRUST_PROXY %q: %w", v, err)
 		}
+	}
+	if v := envStr("GEOIP_DB_PATH"); v != "" {
+		cfg.GeoIPDBPath = filepath.Clean(v)
 	}
 
 	return cfg, nil

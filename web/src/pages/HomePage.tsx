@@ -11,6 +11,16 @@ import { LOAD_NEW_POSTS_EVENT } from '../hooks/useKeyboardShortcuts';
 import { useAppStore, type FeedKey } from '../store/useAppStore';
 import type { Post } from '../types/api';
 
+type HomeTab = FeedKey | `list:${string}`;
+
+function isListTab(tab: HomeTab): tab is `list:${string}` {
+  return tab.startsWith('list:');
+}
+
+function extractListId(tab: `list:${string}`): string {
+  return tab.slice(5);
+}
+
 function mergeUniqueIds(primary: string[], secondary: string[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -31,8 +41,10 @@ function mergeUniqueIds(primary: string[], secondary: string[]): string[] {
 
 /**
  * Home Timeline (`/home`)
- * - Two equal tabs ONLY: Following | Latest (strictly reverse-chronological; ZERO "For You" tab).
+ * - Strictly reverse-chronological tabs: Following | Latest (if enabled) | Pinned Lists.
+ * - ZERO "For You" / algorithmic ranking tab.
  * - Inline Composer below header when signed in.
+ * - Timeline Read-Position Marker (`You're caught up to here` divider + Jump to unread / Mark caught up pills).
  * - Live "Show N new posts" bar driven by SSE pendingNewPosts (never auto-jumps scroll).
  * - Infinite scroll via IntersectionObserver + "Load more" fallback with Snowflake cursor.
  */
@@ -42,13 +54,16 @@ export function HomePage() {
   const authChecked = useAppStore((s) => s.authChecked);
   const postsById = useAppStore((s) => s.posts);
   const pendingNewPosts = useAppStore((s) => s.pendingNewPosts);
+  const pinnedLists = useAppStore((s) => s.pinnedLists);
+  const fetchPinnedLists = useAppStore((s) => s.fetchPinnedLists);
   const upsertPosts = useAppStore((s) => s.upsertPosts);
   const clearPendingNewPosts = useAppStore((s) => s.clearPendingNewPosts);
   const openAuthModal = useAppStore((s) => s.openAuthModal);
+  const addToast = useAppStore((s) => s.addToast);
 
   const showLatestTab = config.enable_global_latest_tab !== false || !currentUser;
 
-  const [activeTab, setActiveTab] = useState<FeedKey>('latest');
+  const [activeTab, setActiveTab] = useState<HomeTab>('latest');
   const [userChoseTab, setUserChoseTab] = useState(false);
 
   const [postIds, setPostIds] = useState<string[]>([]);
@@ -59,18 +74,36 @@ export function HomePage() {
   const [loadingNew, setLoadingNew] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Timeline Read-Position Marker state
+  const [markerPostId, setMarkerPostId] = useState<string | null>(null);
+  const [savingMarker, setSavingMarker] = useState(false);
+
   const sentinelRef = useRef<HTMLDivElement>(null);
+  const markerDividerRef = useRef<HTMLDivElement>(null);
   const requestIdRef = useRef(0);
   const currentUserId = currentUser?.id ?? null;
   const followingCount = currentUser?.following_count ?? 0;
 
-  // Force Following tab if global Latest tab is disabled while signed in
+  // Refresh pinned lists whenever signed-in user changes
+  useEffect(() => {
+    if (!authChecked || !currentUserId) return;
+    void fetchPinnedLists();
+  }, [authChecked, currentUserId, fetchPinnedLists]);
+
+  // Force Following tab if global Latest tab is disabled while signed in, or if an active pinned list is removed
   useEffect(() => {
     if (!authChecked) return;
     if (!showLatestTab && activeTab === 'latest') {
       setActiveTab('following');
+      return;
     }
-  }, [authChecked, showLatestTab, activeTab]);
+    if (isListTab(activeTab)) {
+      const listId = extractListId(activeTab);
+      if (!currentUserId || (pinnedLists.length > 0 && !pinnedLists.some((l) => l.id === listId))) {
+        setActiveTab(showLatestTab ? 'latest' : 'following');
+      }
+    }
+  }, [authChecked, showLatestTab, activeTab, currentUserId, pinnedLists]);
 
   // Choose default tab once auth settles: Following if Latest disabled or signed in & following >= 1
   useEffect(() => {
@@ -88,16 +121,19 @@ export function HomePage() {
     if (!authChecked) return;
     if (prevUserIdRef.current !== undefined && prevUserIdRef.current !== currentUserId) {
       setUserChoseTab(false);
+      setMarkerPostId(null);
     }
     prevUserIdRef.current = currentUserId;
   }, [authChecked, currentUserId]);
 
   const fetchFeed = useCallback(
-    async (tab: FeedKey, mode: 'initial' | 'refresh' | 'more', cursor?: string) => {
-      if (tab === 'following' && !useAppStore.getState().currentUser) {
+    async (tab: HomeTab, mode: 'initial' | 'refresh' | 'more', cursor?: string) => {
+      const signedInUser = useAppStore.getState().currentUser;
+      if ((tab === 'following' || isListTab(tab)) && !signedInUser) {
         setPostIds([]);
         setNextCursor(undefined);
         setHasMore(false);
+        setMarkerPostId(null);
         setLoading(false);
         setLoadingMore(false);
         setLoadingNew(false);
@@ -117,10 +153,22 @@ export function HomePage() {
       }
 
       try {
-        const page =
+        const timelinePromise =
           tab === 'following'
-            ? await api.getFollowingTimeline(cursor, 20)
-            : await api.getLatestTimeline(cursor, 20);
+            ? api.getFollowingTimeline(cursor, 20)
+            : tab === 'latest'
+              ? api.getLatestTimeline(cursor, 20)
+              : api.getListTimeline(extractListId(tab), cursor, 20);
+
+        const markerPromise =
+          mode === 'initial' && signedInUser
+            ? api.getTimelineMarker(tab).catch(() => ({ marker: null }))
+            : null;
+
+        const [page, markerRes] = await Promise.all([
+          timelinePromise,
+          markerPromise ?? Promise.resolve(null),
+        ]);
 
         if (reqId !== requestIdRef.current) return;
 
@@ -132,10 +180,19 @@ export function HomePage() {
           setPostIds(incomingIds);
           setNextCursor(page.next_cursor);
           setHasMore(Boolean(page.has_more && page.next_cursor));
-          clearPendingNewPosts(tab);
+          if (markerRes) {
+            setMarkerPostId(markerRes.marker?.last_read_post_id ?? null);
+          } else if (!signedInUser) {
+            setMarkerPostId(null);
+          }
+          if (!isListTab(tab)) {
+            clearPendingNewPosts(tab);
+          }
         } else if (mode === 'refresh') {
           setPostIds((prev) => mergeUniqueIds(incomingIds, prev));
-          clearPendingNewPosts(tab);
+          if (!isListTab(tab)) {
+            clearPendingNewPosts(tab);
+          }
         } else {
           setPostIds((prev) => mergeUniqueIds(prev, incomingIds));
           setNextCursor(page.next_cursor);
@@ -168,8 +225,9 @@ export function HomePage() {
   // Optimistically prepend newly created top-level/quote posts (inline or modal)
   const prependPost = useCallback((post: Post) => {
     if (post.in_reply_to_post_id) return;
+    if (isListTab(activeTab)) return;
     setPostIds((prev) => mergeUniqueIds([post.id], prev));
-  }, []);
+  }, [activeTab]);
 
   useEffect(() => {
     function handlePostCreated(event: Event) {
@@ -217,11 +275,11 @@ export function HomePage() {
     return () => observer.disconnect();
   }, [activeTab, hasMore, loading, loadingMore, nextCursor, fetchFeed]);
 
-  function handleSelectTab(nextTab: FeedKey) {
+  function handleSelectTab(nextTab: HomeTab) {
     setUserChoseTab(true);
     if (nextTab === activeTab) {
       window.scrollTo({ top: 0, behavior: 'smooth' });
-      if (pendingNewPosts[nextTab] > 0) {
+      if (!isListTab(nextTab) && pendingNewPosts[nextTab] > 0) {
         void fetchFeed(nextTab, 'refresh');
       }
       return;
@@ -233,7 +291,29 @@ export function HomePage() {
     setPostIds((prev) => prev.filter((id) => id !== deletedId));
   }
 
-  const pendingCount = pendingNewPosts[activeTab];
+  async function handleMarkCaughtUp(postId: string) {
+    if (!currentUser || savingMarker) return;
+    setSavingMarker(true);
+    try {
+      const { marker } = await api.setTimelineMarker(activeTab, postId);
+      setMarkerPostId(marker?.last_read_post_id ?? postId);
+      addToast('Marked caught up');
+    } catch (err) {
+      addToast(isAPIError(err) ? err.message : 'Could not save read position', 'error');
+    } finally {
+      setSavingMarker(false);
+    }
+  }
+
+  function handleJumpToUnread() {
+    markerDividerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+
+  const pendingCount = isListTab(activeTab) ? 0 : pendingNewPosts[activeTab];
+  const activePinnedList = isListTab(activeTab)
+    ? pinnedLists.find((l) => l.id === extractListId(activeTab)) ?? null
+    : null;
+
   const visiblePosts: Post[] = [];
   for (const id of postIds) {
     const post = postsById[id];
@@ -242,13 +322,20 @@ export function HomePage() {
     }
   }
 
+  const topPostId = visiblePosts[0]?.id ?? null;
+  const markerIndex = markerPostId
+    ? visiblePosts.findIndex((p) => p.id === markerPostId)
+    : -1;
+  const hasUnreadAboveMarker = markerIndex > 0;
+  const isCaughtUpAtTop = Boolean(topPostId && markerPostId === topPostId);
+
   return (
     <div className="flex flex-1 flex-col">
-      {/* Sticky 53px Translucent Header: Following | Latest (or Following-only when Latest disabled) */}
+      {/* Sticky 53px Translucent Header: Following | Latest | Pinned Chronological Lists */}
       <div
         role="tablist"
         aria-label="Home timelines"
-        className="tw-sticky-header flex w-full items-stretch"
+        className="tw-sticky-header flex w-full items-stretch overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
         <button
           type="button"
@@ -256,7 +343,7 @@ export function HomePage() {
           aria-selected={activeTab === 'following'}
           title="Reverse-chronological · Newest first"
           onClick={() => handleSelectTab('following')}
-          className={`relative flex flex-1 items-center justify-center border-0 bg-transparent px-4 text-[15px] leading-5 transition-colors hover:bg-[var(--bg-hover)] ${
+          className={`relative flex shrink-0 flex-1 items-center justify-center whitespace-nowrap border-0 bg-transparent px-4 text-[15px] leading-5 transition-colors hover:bg-[var(--bg-hover)] ${
             activeTab === 'following'
               ? 'font-bold text-[var(--text-primary)]'
               : 'font-medium text-[var(--text-secondary)]'
@@ -278,7 +365,7 @@ export function HomePage() {
             aria-selected={activeTab === 'latest'}
             title="Reverse-chronological · Newest first"
             onClick={() => handleSelectTab('latest')}
-            className={`relative flex flex-1 items-center justify-center border-0 bg-transparent px-4 text-[15px] leading-5 transition-colors hover:bg-[var(--bg-hover)] ${
+            className={`relative flex shrink-0 flex-1 items-center justify-center whitespace-nowrap border-0 bg-transparent px-4 text-[15px] leading-5 transition-colors hover:bg-[var(--bg-hover)] ${
               activeTab === 'latest'
                 ? 'font-bold text-[var(--text-primary)]'
                 : 'font-medium text-[var(--text-secondary)]'
@@ -293,12 +380,75 @@ export function HomePage() {
             )}
           </button>
         )}
+
+        {currentUser &&
+          pinnedLists.map((list) => {
+            const tabKey: HomeTab = `list:${list.id}`;
+            const selected = activeTab === tabKey;
+            return (
+              <button
+                key={list.id}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                title={`Pinned list: ${list.name} · Reverse-chronological`}
+                onClick={() => handleSelectTab(tabKey)}
+                className={`relative flex shrink-0 flex-1 items-center justify-center whitespace-nowrap border-0 bg-transparent px-4 text-[15px] leading-5 transition-colors hover:bg-[var(--bg-hover)] ${
+                  selected
+                    ? 'font-bold text-[var(--text-primary)]'
+                    : 'font-medium text-[var(--text-secondary)]'
+                }`}
+              >
+                <span className="max-w-[140px] truncate">{list.name}</span>
+                {selected && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute bottom-0 h-[4px] min-w-[56px] rounded-full bg-[var(--accent)]"
+                  />
+                )}
+              </button>
+            );
+          })}
       </div>
 
       {/* Inline Composer below header when signed in (desktop/tablet; mobile uses FAB) */}
-      {currentUser && (
+      {currentUser && !isListTab(activeTab) && (
         <div className="border-b border-[var(--border-primary)] max-[687px]:hidden">
           <Composer mode="inline" onPosted={prependPost} />
+        </div>
+      )}
+
+      {/* Timeline Read-Position Micro-Pill Bar */}
+      {currentUser && !loading && visiblePosts.length > 0 && topPostId && (
+        <div className="flex items-center justify-between gap-2 border-b border-[var(--border-primary)] bg-[var(--bg-secondary)]/50 px-4 py-1.5 text-[12px] text-[var(--text-secondary)]">
+          <span className="truncate">
+            {hasUnreadAboveMarker
+              ? `${markerIndex} new ${markerIndex === 1 ? 'post' : 'posts'} since last read`
+              : isCaughtUpAtTop
+                ? 'Caught up to newest post'
+                : 'Reverse-chronological'}
+          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {hasUnreadAboveMarker && (
+              <button
+                type="button"
+                onClick={handleJumpToUnread}
+                className="inline-flex h-6 items-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-primary)] px-2.5 text-[12px] font-bold text-[var(--accent)] transition-colors hover:bg-[var(--accent-tint)]"
+              >
+                Jump to unread
+              </button>
+            )}
+            {!isCaughtUpAtTop && (
+              <button
+                type="button"
+                disabled={savingMarker}
+                onClick={() => void handleMarkCaughtUp(topPostId)}
+                className="inline-flex h-6 items-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-primary)] px-2.5 text-[12px] font-bold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+              >
+                {savingMarker ? 'Saving…' : 'Mark caught up'}
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -361,7 +511,23 @@ export function HomePage() {
           </button>
         </div>
       ) : visiblePosts.length === 0 ? (
-        activeTab === 'following' ? (
+        isListTab(activeTab) ? (
+          <div className="mx-auto flex max-w-[380px] flex-col items-start px-6 py-12">
+            <BrandMascot size={108} className="mb-5" />
+            <h1 className="m-0 text-[28px] font-extrabold leading-[34px] text-[var(--text-primary)]">
+              {activePinnedList ? `${activePinnedList.name} is quiet` : 'No posts in this list'}
+            </h1>
+            <p className="mb-0 mt-2 text-[15px] leading-5 text-[var(--text-secondary)]">
+              Posts from members of this chronological list will appear here newest first.
+            </p>
+            <Link
+              to={`/lists/${encodeURIComponent(extractListId(activeTab))}`}
+              className="mt-5 inline-flex h-[40px] items-center justify-center rounded-full border border-[var(--border-subtle)] px-5 text-[14px] font-bold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+            >
+              Manage list
+            </Link>
+          </div>
+        ) : activeTab === 'following' ? (
           <div className="mx-auto flex max-w-[380px] flex-col items-start px-6 py-12">
             <BrandMascot size={108} className="mb-5" />
             <h1 className="m-0 text-[31px] font-extrabold leading-[36px] text-[var(--text-primary)]">
@@ -402,9 +568,31 @@ export function HomePage() {
           </div>
         )
       ) : (
-        <section aria-label={activeTab === 'following' ? 'Following timeline' : 'Latest timeline'}>
+        <section
+          aria-label={
+            activeTab === 'following'
+              ? 'Following timeline'
+              : activeTab === 'latest'
+                ? 'Latest timeline'
+                : `${activePinnedList?.name ?? 'Pinned list'} timeline`
+          }
+        >
           {visiblePosts.map((post) => (
-            <PostCard key={post.id} post={post} onDeleted={handlePostDeleted} />
+            <div key={post.id}>
+              {markerPostId === post.id && (
+                <div
+                  ref={markerDividerRef}
+                  role="separator"
+                  aria-label="Read position marker"
+                  className="flex items-center gap-3 border-b border-[var(--border-primary)] bg-[var(--bg-secondary)]/60 px-4 py-2 text-[12px] font-semibold text-[var(--text-secondary)]"
+                >
+                  <span aria-hidden="true" className="h-px flex-1 bg-[var(--border-subtle)]" />
+                  <span>You&apos;re caught up to here</span>
+                  <span aria-hidden="true" className="h-px flex-1 bg-[var(--border-subtle)]" />
+                </div>
+              )}
+              <PostCard post={post} onDeleted={handlePostDeleted} />
+            </div>
           ))}
 
           {/* Infinite Scroll Sentinel + Load More Fallback */}

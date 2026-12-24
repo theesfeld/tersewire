@@ -33,6 +33,29 @@ type authResponse struct {
 	Token string      `json:"token"`
 }
 
+type twoFactorChallengeResponse struct {
+	Requires2FA    bool   `json:"requires_2fa"`
+	ChallengeToken string `json:"challenge_token"`
+}
+
+type verify2FARequest struct {
+	ChallengeToken string `json:"challenge_token"`
+	Code           string `json:"code"`
+}
+
+type confirm2FARequest struct {
+	Code string `json:"code"`
+}
+
+type confirm2FAResponse struct {
+	RecoveryCodes []string `json:"recovery_codes"`
+}
+
+type disable2FARequest struct {
+	Password string `json:"password"`
+	Code     string `json:"code"`
+}
+
 type userResponse struct {
 	User *model.User `json:"user"`
 }
@@ -107,31 +130,52 @@ func (g *gateway) serverConfig() model.ServerConfig {
 		autoTLS = g.svc.Config.AutoTLS
 	}
 	return model.ServerConfig{
-		Name:                  "Tersewire",
-		MaxPostChars:          maxChars,
-		MaxMediaPerPost:       maxMedia,
-		BioLinksAllowed:       false,
-		FeedOrder:             "reverse_chronological",
-		SetupCompleted:        true,
-		PublicURL:             publicURL,
-		PublicDomain:          publicDomain,
-		BasePath:              basePath,
-		RegistrationMode:      model.RegistrationOpen,
-		TrustProxy:            trustProxy,
-		AutoTLS:               autoTLS,
-		WelcomeHeadline:       defaults.WelcomeHeadline,
-		WelcomeSubheadline:    defaults.WelcomeSubheadline,
-		InstanceDescription:   defaults.InstanceDescription,
-		DefaultTheme:          defaults.DefaultTheme,
-		DefaultAccent:         defaults.DefaultAccent,
-		AllowGuestBrowsing:    defaults.AllowGuestBrowsing,
-		EnableGlobalLatestTab: defaults.EnableGlobalLatestTab,
-		EnableViewCounters:    defaults.EnableViewCounters,
-		MaxBioChars:           defaults.MaxBioChars,
-		AllowPostLinks:        defaults.AllowPostLinks,
-		ContactEmail:          defaults.ContactEmail,
-		HasRules:              false,
-		BootstrapMode:         false,
+		Name:                    "Tersewire",
+		MaxPostChars:            maxChars,
+		MaxMediaPerPost:         maxMedia,
+		BioLinksAllowed:         false,
+		FeedOrder:               "reverse_chronological",
+		SetupCompleted:          true,
+		PublicURL:               publicURL,
+		PublicDomain:            publicDomain,
+		BasePath:                basePath,
+		RegistrationMode:        model.RegistrationOpen,
+		TrustProxy:              trustProxy,
+		AutoTLS:                 autoTLS,
+		WelcomeHeadline:         defaults.WelcomeHeadline,
+		WelcomeSubheadline:      defaults.WelcomeSubheadline,
+		InstanceDescription:     defaults.InstanceDescription,
+		DefaultTheme:            defaults.DefaultTheme,
+		DefaultAccent:           defaults.DefaultAccent,
+		AllowGuestBrowsing:      defaults.AllowGuestBrowsing,
+		EnableGlobalLatestTab:   defaults.EnableGlobalLatestTab,
+		EnableViewCounters:      defaults.EnableViewCounters,
+		MaxBioChars:             defaults.MaxBioChars,
+		AllowPostLinks:          defaults.AllowPostLinks,
+		ContactEmail:            defaults.ContactEmail,
+		HasRules:                false,
+		BootstrapMode:           false,
+		ShowAccountCountryTag:   defaults.ShowAccountCountryTag,
+		EnablePostEditing:       defaults.EnablePostEditing,
+		PostEditWindowMin:       defaults.PostEditWindowMin,
+		EnablePolls:             defaults.EnablePolls,
+		Enable2FA:               defaults.Enable2FA,
+		EnableProtectedAccounts: defaults.EnableProtectedAccounts,
+		EnableRSS:               defaults.EnableRSS,
+		EnableDMs:               defaults.EnableDMs,
+	}
+}
+
+func (g *gateway) recordUserOriginCountry(ctx context.Context, r *http.Request, user *model.User) {
+	if g.svc.GeoIP == nil || g.svc.Gizmoduck == nil || user == nil {
+		return
+	}
+	trustGeoHeader := g.svc.Instance != nil && g.svc.Instance.Policies().GeoBlockTrustHeader
+	cc, _ := g.svc.GeoIP.ResolveRequestCountry(clientIP(r), r.Header, g.isTrustProxy(), trustGeoHeader)
+	if cc != "" {
+		if err := g.svc.Gizmoduck.SetOriginCountry(ctx, user.ID, cc); err == nil {
+			user.OriginCountry = cc
+		}
 	}
 }
 
@@ -181,6 +225,8 @@ func (g *gateway) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	g.recordUserOriginCountry(r.Context(), r, user)
+
 	// Best-effort onboarding auto-follows configured by superadmin.
 	if g.svc.Instance != nil && g.svc.Flock != nil {
 		for _, h := range g.svc.Instance.Policies().DefaultFollowHandles {
@@ -208,17 +254,118 @@ func (g *gateway) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, token, err := g.svc.Gizmoduck.Login(r.Context(), req.Identifier, req.Password)
+	user, token, challengeToken, requires2FA, err := g.svc.Gizmoduck.LoginWithChallenge(r.Context(), req.Identifier, req.Password)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
+
+	if requires2FA {
+		writeJSON(w, http.StatusOK, twoFactorChallengeResponse{
+			Requires2FA:    true,
+			ChallengeToken: challengeToken,
+		})
+		return
+	}
+
+	g.recordUserOriginCountry(r.Context(), r, user)
 
 	setSessionCookie(w, r, g.svc.Config, g.isTrustProxy(), token)
 	writeJSON(w, http.StatusOK, authResponse{
 		User:  user,
 		Token: token,
 	})
+}
+
+func (g *gateway) handleVerify2FA(w http.ResponseWriter, r *http.Request) {
+	var req verify2FARequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+
+	user, token, err := g.svc.Gizmoduck.Verify2FAChallenge(r.Context(), req.ChallengeToken, req.Code)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+
+	g.recordUserOriginCountry(r.Context(), r, user)
+
+	setSessionCookie(w, r, g.svc.Config, g.isTrustProxy(), token)
+	writeJSON(w, http.StatusOK, authResponse{
+		User:  user,
+		Token: token,
+	})
+}
+
+func (g *gateway) handleBegin2FASetup(w http.ResponseWriter, r *http.Request) {
+	viewer, ok := requireViewer(w, r)
+	if !ok {
+		return
+	}
+	if g.svc.Instance != nil && !g.svc.Instance.Policies().Enable2FA {
+		writeError(w, model.ErrForbidden("Two-factor authentication is disabled on this instance"))
+		return
+	}
+
+	issuer := g.serverConfig().Name
+	resp, err := g.svc.Gizmoduck.BeginTOTPSetup(r.Context(), viewer.ID, issuer)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (g *gateway) handleConfirm2FASetup(w http.ResponseWriter, r *http.Request) {
+	viewer, ok := requireViewer(w, r)
+	if !ok {
+		return
+	}
+	if g.svc.Instance != nil && !g.svc.Instance.Policies().Enable2FA {
+		writeError(w, model.ErrForbidden("Two-factor authentication is disabled on this instance"))
+		return
+	}
+
+	var req confirm2FARequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+
+	codes, err := g.svc.Gizmoduck.ConfirmTOTPSetup(r.Context(), viewer.ID, req.Code)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, confirm2FAResponse{RecoveryCodes: codes})
+}
+
+func (g *gateway) handleDisable2FA(w http.ResponseWriter, r *http.Request) {
+	viewer, ok := requireViewer(w, r)
+	if !ok {
+		return
+	}
+	if g.svc.Instance != nil && g.svc.Instance.Policies().RequireStaff2FA && viewer.IsStaff() {
+		writeError(w, model.ErrForbidden("Two-factor authentication is required for staff accounts"))
+		return
+	}
+
+	var req disable2FARequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+
+	if err := g.svc.Gizmoduck.DisableTOTP(r.Context(), viewer.ID, req.Password, req.Code); err != nil {
+		writeError(w, err)
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (g *gateway) handleLogout(w http.ResponseWriter, r *http.Request) {

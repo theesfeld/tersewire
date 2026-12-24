@@ -151,6 +151,18 @@ func normalizePoliciesSlices(p model.InstancePolicies) model.InstancePolicies {
 	if p.AllowedIPs == nil {
 		p.AllowedIPs = []string{}
 	}
+	if p.GeoBlockCountries == nil {
+		p.GeoBlockCountries = []string{}
+	}
+	if p.GeoBlockMode != model.GeoBlockModeBlocklist && p.GeoBlockMode != model.GeoBlockModeAllowlist {
+		p.GeoBlockMode = model.GeoBlockModeBlocklist
+	}
+	if p.GeoBlockScope != model.GeoBlockScopeAll && p.GeoBlockScope != model.GeoBlockScopeRegister && p.GeoBlockScope != model.GeoBlockScopeWrite {
+		p.GeoBlockScope = model.GeoBlockScopeAll
+	}
+	if p.PostEditWindowMin < 1 || p.PostEditWindowMin > 60 {
+		p.PostEditWindowMin = 15
+	}
 	if p.DefaultTheme == "" {
 		p.DefaultTheme = "lights-out"
 	}
@@ -575,6 +587,72 @@ func applyPoliciesPatch(cur model.InstancePolicies, patch *model.InstancePolicie
 		next.SMTPTLS = *patch.SMTPTLS
 	}
 
+	// Offline GeoIP & Country-of-Origin Metadata
+	if patch.GeoBlockEnabled != nil {
+		next.GeoBlockEnabled = *patch.GeoBlockEnabled
+	}
+	if patch.GeoBlockMode != nil {
+		v := strings.ToLower(strings.TrimSpace(*patch.GeoBlockMode))
+		switch v {
+		case model.GeoBlockModeBlocklist, model.GeoBlockModeAllowlist:
+			next.GeoBlockMode = v
+		default:
+			return next, model.ErrValidation("geo_block_mode must be 'blocklist' or 'allowlist'")
+		}
+	}
+	if patch.GeoBlockScope != nil {
+		v := strings.ToLower(strings.TrimSpace(*patch.GeoBlockScope))
+		switch v {
+		case model.GeoBlockScopeAll, model.GeoBlockScopeRegister, model.GeoBlockScopeWrite:
+			next.GeoBlockScope = v
+		default:
+			return next, model.ErrValidation("geo_block_scope must be 'all', 'register', or 'write'")
+		}
+	}
+	if patch.GeoBlockCountries != nil {
+		cleaned, err := normalizeCountryCodeList(*patch.GeoBlockCountries, "geo_block_countries")
+		if err != nil {
+			return next, err
+		}
+		next.GeoBlockCountries = cleaned
+	}
+	if patch.GeoBlockTrustHeader != nil {
+		next.GeoBlockTrustHeader = *patch.GeoBlockTrustHeader
+	}
+	if patch.ShowAccountCountryTag != nil {
+		next.ShowAccountCountryTag = *patch.ShowAccountCountryTag
+	}
+
+	// v2 Feature Toggles
+	if patch.EnablePostEditing != nil {
+		next.EnablePostEditing = *patch.EnablePostEditing
+	}
+	if patch.PostEditWindowMin != nil {
+		v := *patch.PostEditWindowMin
+		if v < 1 || v > 60 {
+			return next, model.ErrValidation("post_edit_window_min must be between 1 and 60")
+		}
+		next.PostEditWindowMin = v
+	}
+	if patch.EnablePolls != nil {
+		next.EnablePolls = *patch.EnablePolls
+	}
+	if patch.Enable2FA != nil {
+		next.Enable2FA = *patch.Enable2FA
+	}
+	if patch.RequireStaff2FA != nil {
+		next.RequireStaff2FA = *patch.RequireStaff2FA
+	}
+	if patch.EnableProtectedAccounts != nil {
+		next.EnableProtectedAccounts = *patch.EnableProtectedAccounts
+	}
+	if patch.EnableRSS != nil {
+		next.EnableRSS = *patch.EnableRSS
+	}
+	if patch.EnableDMs != nil {
+		next.EnableDMs = *patch.EnableDMs
+	}
+
 	return next, nil
 }
 
@@ -700,6 +778,29 @@ func normalizeCORSOrigins(items []string) ([]string, error) {
 	return out, nil
 }
 
+func normalizeCountryCodeList(items []string, field string) ([]string, error) {
+	if len(items) > maxListItems {
+		return nil, model.ErrValidation(fmt.Sprintf("%s may contain at most %d entries", field, maxListItems))
+	}
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, raw := range items {
+		v := strings.ToUpper(strings.TrimSpace(raw))
+		if v == "" {
+			continue
+		}
+		if len(v) != 2 || v[0] < 'A' || v[0] > 'Z' || v[1] < 'A' || v[1] > 'Z' {
+			return nil, model.ErrValidation(fmt.Sprintf("%s contains invalid ISO-3166 alpha-2 country code %q", field, raw))
+		}
+		if _, dup := seen[v]; dup {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	return out, nil
+}
+
 // Policies returns a snapshot of the live InstancePolicies (including unmasked secrets for internal use).
 func (s *Service) Policies() model.InstancePolicies {
 	s.mu.RLock()
@@ -753,6 +854,15 @@ func (s *Service) MinPasswordLength() int {
 		return 8
 	}
 	return p.MinPasswordLength
+}
+
+// PostEditWindowMin returns the live configured post edit window in minutes (1..60).
+func (s *Service) PostEditWindowMin() int {
+	p := s.Policies()
+	if p.PostEditWindowMin < 1 || p.PostEditWindowMin > 60 {
+		return 15
+	}
+	return p.PostEditWindowMin
 }
 
 // CheckHandleAllowed enforces live MinHandleLength and custom ReservedHandles policies.

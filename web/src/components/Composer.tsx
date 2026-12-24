@@ -25,7 +25,14 @@ import type { Media, Post } from '../types/api';
 import { Avatar } from './Avatar';
 import { CharacterRing } from './CharacterRing';
 import { EmojiPicker } from './EmojiPicker';
-import { AlertCircleIcon, CloseIcon, EmojiIcon, ImageIcon } from './Icons';
+import {
+  AlertCircleIcon,
+  CalendarIcon,
+  CloseIcon,
+  EmojiIcon,
+  ImageIcon,
+  PlusIcon,
+} from './Icons';
 import { MediaGrid } from './MediaGrid';
 import { PostRichText } from './RichText';
 
@@ -59,8 +66,50 @@ const ACCEPTED_MIME_TYPES = new Set([
 const ACCEPTED_FILE_EXTENSIONS = /\.(jpe?g|png|gif|webp)$/i;
 const MAX_ALT_TEXT_CHARS = 1000;
 const MAX_TEXTAREA_HEIGHT = 360;
+const MAX_POLL_OPTIONS = 4;
+const MAX_POLL_OPTION_CHARS = 50;
+
+const POLL_DURATION_OPTIONS: ReadonlyArray<{ label: string; minutes: number }> = [
+  { label: '1h', minutes: 60 },
+  { label: '6h', minutes: 360 },
+  { label: '24h', minutes: 1440 },
+  { label: '3d', minutes: 4320 },
+  { label: '7d', minutes: 10080 },
+];
 
 let draftCounter = 0;
+
+function PollBarsIcon({ size = 20 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect x="4" y="5" width="12" height="3" rx="1.5" stroke="currentColor" strokeWidth={1.8} />
+      <rect x="4" y="10.5" width="16" height="3" rx="1.5" stroke="currentColor" strokeWidth={1.8} />
+      <rect x="4" y="16" width="9" height="3" rx="1.5" stroke="currentColor" strokeWidth={1.8} />
+    </svg>
+  );
+}
+
+function DraftSaveIcon({ size = 20 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path
+        d="M5 4.5A1.5 1.5 0 0 1 6.5 3h8.88a1.5 1.5 0 0 1 1.06.44l2.62 2.62a1.5 1.5 0 0 1 .44 1.06V19.5a1.5 1.5 0 0 1-1.5 1.5h-11.5A1.5 1.5 0 0 1 5 19.5v-15Z"
+        stroke="currentColor"
+        strokeWidth={1.8}
+        strokeLinejoin="round"
+      />
+      <path d="M8.5 3v5.5h6.5V3" stroke="currentColor" strokeWidth={1.8} strokeLinejoin="round" />
+      <rect x="8.5" y="13.5" width="7" height="4.5" rx="0.75" stroke="currentColor" strokeWidth={1.8} />
+    </svg>
+  );
+}
+
+function defaultScheduleInputValue(): string {
+  const target = new Date(Date.now() + 60 * 60 * 1000);
+  target.setSeconds(0, 0);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${target.getFullYear()}-${pad(target.getMonth() + 1)}-${pad(target.getDate())}T${pad(target.getHours())}:${pad(target.getMinutes())}`;
+}
 
 function isSupportedImageFile(file: File): boolean {
   if (file.type && ACCEPTED_MIME_TYPES.has(file.type.toLowerCase())) {
@@ -74,7 +123,7 @@ function isSupportedImageFile(file: File): boolean {
  * - Reads max_post_chars (default 256) and max_media_per_post (default 4) from server config.
  * - Unicode grapheme counting via Intl.Segmenter + live overflow highlight mirror backdrop.
  * - Local media upload via picker, drag-and-drop, and clipboard paste with ALT text editor.
- * - Local EmojiPicker inserting at active caret position.
+ * - Local EmojiPicker, Native Poll Builder (2-4 options), Save Draft, and Schedule Post popover.
  * - Cmd/Ctrl + Enter submits; unauthenticated interaction opens login modal.
  */
 export function Composer({
@@ -95,15 +144,26 @@ export function Composer({
 
   const maxChars = config.max_post_chars > 0 ? config.max_post_chars : 256;
   const maxMedia = config.max_media_per_post > 0 ? config.max_media_per_post : 4;
+  const pollsEnabled = config.enable_polls !== false;
 
   const [body, setBody] = useState('');
   const [attachments, setAttachments] = useState<AttachmentDraft[]>([]);
   const [submitting, setSubmitting] = useState(false);
+  const [savingDraft, setSavingDraft] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
   const [emojiOpen, setEmojiOpen] = useState(false);
   const [emojiPlacement, setEmojiPlacement] = useState<'bottom' | 'top'>('bottom');
+
+  // Native Poll Builder state
+  const [pollOpen, setPollOpen] = useState(false);
+  const [pollOptions, setPollOptions] = useState<string[]>(['', '']);
+  const [pollDurationMin, setPollDurationMin] = useState<number>(1440);
+
+  // Schedule Post popover state
+  const [scheduleOpen, setScheduleOpen] = useState(false);
+  const [scheduleValue, setScheduleValue] = useState<string>(() => defaultScheduleInputValue());
 
   // ALT text mini-modal state
   const [editingAltId, setEditingAltId] = useState<string | null>(null);
@@ -113,6 +173,7 @@ export function Composer({
   const mirrorRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const emojiButtonRef = useRef<HTMLButtonElement>(null);
+  const schedulePopoverRef = useRef<HTMLDivElement>(null);
   const dragDepthRef = useRef(0);
   const selectionRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
   const activeDraftIdsRef = useRef<Set<string>>(new Set());
@@ -141,9 +202,27 @@ export function Composer({
     [attachments],
   );
 
+  const trimmedPollOptions = useMemo(
+    () => pollOptions.map((o) => o.trim()).filter((o) => o.length > 0),
+    [pollOptions],
+  );
+  const pollHasOverlongOption = useMemo(
+    () => pollOptions.some((o) => countGraphemes(o.trim()) > MAX_POLL_OPTION_CHARS),
+    [pollOptions],
+  );
+  const isPollValid =
+    !pollOpen || (trimmedPollOptions.length >= 2 && trimmedPollOptions.length <= MAX_POLL_OPTIONS && !pollHasOverlongOption);
+
   const hasContent =
     body.trim().length > 0 || readyMediaIds.length > 0 || Boolean(quoteOf);
-  const canSubmit = hasContent && !isOverLimit && !isUploading && !submitting;
+  const canSubmit =
+    hasContent && isPollValid && !isOverLimit && !isUploading && !submitting && !savingDraft;
+  const canSaveDraft =
+    (body.trim().length > 0 || readyMediaIds.length > 0) &&
+    !isOverLimit &&
+    !isUploading &&
+    !submitting &&
+    !savingDraft;
 
   // Track active draft IDs for safe async upload reconciliation
   useEffect(() => {
@@ -470,6 +549,51 @@ export function Composer({
     });
   }
 
+  function clearComposer() {
+    for (const draft of attachments) {
+      URL.revokeObjectURL(draft.previewUrl);
+      objectUrlsRef.current.delete(draft.previewUrl);
+    }
+    setBody('');
+    setAttachments([]);
+    setEditingAltId(null);
+    setPollOpen(false);
+    setPollOptions(['', '']);
+    setPollDurationMin(1440);
+    setScheduleOpen(false);
+    setScheduleValue(defaultScheduleInputValue());
+    setSubmitError(null);
+  }
+
+  // Outside-click & Escape dismissal for Schedule popover
+  useEffect(() => {
+    if (!scheduleOpen) return;
+
+    function handleMouseDown(event: MouseEvent) {
+      if (
+        schedulePopoverRef.current &&
+        !schedulePopoverRef.current.contains(event.target as Node)
+      ) {
+        setScheduleOpen(false);
+      }
+    }
+
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setScheduleOpen(false);
+      }
+    }
+
+    document.addEventListener('mousedown', handleMouseDown);
+    document.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown);
+      document.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [scheduleOpen]);
+
   async function submitPost() {
     if (!requireAuth()) return;
     if (!canSubmit) return;
@@ -477,6 +601,7 @@ export function Composer({
     setSubmitting(true);
     setSubmitError(null);
     setEmojiOpen(false);
+    setScheduleOpen(false);
 
     try {
       const { post } = await api.createPost({
@@ -484,6 +609,13 @@ export function Composer({
         media_ids: readyMediaIds.length > 0 ? readyMediaIds : undefined,
         in_reply_to_post_id: replyTo?.id,
         quote_of_id: quoteOf?.id,
+        poll:
+          pollOpen && pollsEnabled && trimmedPollOptions.length >= 2
+            ? {
+                options: trimmedPollOptions,
+                duration_min: pollDurationMin,
+              }
+            : undefined,
       });
 
       const storeState = useAppStore.getState();
@@ -514,15 +646,7 @@ export function Composer({
         });
       }
 
-      // Clear composer state and release blob URLs
-      for (const draft of attachments) {
-        URL.revokeObjectURL(draft.previewUrl);
-        objectUrlsRef.current.delete(draft.previewUrl);
-      }
-      setBody('');
-      setAttachments([]);
-      setEditingAltId(null);
-
+      clearComposer();
       addToast(isReply ? 'Reply sent' : 'Your post was sent');
       onPosted?.(post);
     } catch (err) {
@@ -538,6 +662,82 @@ export function Composer({
       }
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function handleSaveDraft() {
+    if (!requireAuth()) return;
+    if (!canSaveDraft) return;
+
+    setSavingDraft(true);
+    setSubmitError(null);
+    setEmojiOpen(false);
+    setScheduleOpen(false);
+
+    try {
+      await api.createDraft({
+        body,
+        media_ids: readyMediaIds.length > 0 ? readyMediaIds : undefined,
+        in_reply_to_post_id: replyTo?.id ?? null,
+        quote_of_id: quoteOf?.id ?? null,
+        poll_options: pollOpen && pollsEnabled ? trimmedPollOptions : undefined,
+        poll_duration_min: pollOpen && pollsEnabled ? pollDurationMin : undefined,
+      });
+      clearComposer();
+      addToast('Saved to drafts');
+    } catch (err) {
+      if (isAPIError(err) && err.status === 401) {
+        openAuthModal('login');
+      } else {
+        const message = isAPIError(err) ? err.message : 'Could not save draft';
+        setSubmitError(message);
+        addToast(message, 'error');
+      }
+    } finally {
+      setSavingDraft(false);
+    }
+  }
+
+  async function handleSchedulePost() {
+    if (!requireAuth()) return;
+    if (!canSaveDraft) return;
+    if (pollOpen && !isPollValid) {
+      setSubmitError('Please enter at least 2 valid poll choices (max 50 characters each).');
+      return;
+    }
+
+    const parsedDate = new Date(scheduleValue);
+    if (Number.isNaN(parsedDate.getTime()) || parsedDate.getTime() <= Date.now() + 30_000) {
+      setSubmitError('Choose a future date and time to schedule this post.');
+      return;
+    }
+
+    setSavingDraft(true);
+    setSubmitError(null);
+    setEmojiOpen(false);
+
+    try {
+      await api.createDraft({
+        body,
+        media_ids: readyMediaIds.length > 0 ? readyMediaIds : undefined,
+        in_reply_to_post_id: replyTo?.id ?? null,
+        quote_of_id: quoteOf?.id ?? null,
+        poll_options: pollOpen && pollsEnabled ? trimmedPollOptions : undefined,
+        poll_duration_min: pollOpen && pollsEnabled ? pollDurationMin : undefined,
+        scheduled_at: parsedDate.toISOString(),
+      });
+      clearComposer();
+      addToast('Post scheduled');
+    } catch (err) {
+      if (isAPIError(err) && err.status === 401) {
+        openAuthModal('login');
+      } else {
+        const message = isAPIError(err) ? err.message : 'Could not schedule post';
+        setSubmitError(message);
+        addToast(message, 'error');
+      }
+    } finally {
+      setSavingDraft(false);
     }
   }
 
@@ -871,9 +1071,119 @@ export function Composer({
               </div>
             )}
 
+            {/* Native Poll Builder (2-4 options, max 50 chars each, duration picker) */}
+            {pollOpen && pollsEnabled && (
+              <div
+                onClick={(event) => event.stopPropagation()}
+                className="mt-3 overflow-hidden rounded-[16px] border border-[var(--border-primary)] bg-[var(--bg-secondary)]"
+              >
+                <div className="flex flex-col gap-2.5 p-3">
+                  {pollOptions.map((opt, idx) => {
+                    const optLen = countGraphemes(opt.trim());
+                    const optOver = optLen > MAX_POLL_OPTION_CHARS;
+                    return (
+                      <div key={idx} className="flex items-center gap-2">
+                        <div
+                          className={`flex flex-1 items-center rounded-[8px] border bg-[var(--bg-primary)] px-3 py-1.5 ${
+                            optOver
+                              ? 'border-[var(--danger)]'
+                              : 'border-[var(--border-subtle)] focus-within:border-[var(--accent)]'
+                          }`}
+                        >
+                          <input
+                            type="text"
+                            value={opt}
+                            maxLength={60}
+                            onChange={(event) => {
+                              const next = [...pollOptions];
+                              next[idx] = event.target.value;
+                              setPollOptions(next);
+                              if (submitError) setSubmitError(null);
+                            }}
+                            placeholder={`Choice ${idx + 1}${idx >= 2 ? ' (optional)' : ''}`}
+                            aria-label={`Poll choice ${idx + 1}`}
+                            className="w-full min-w-0 border-0 bg-transparent text-[14px] leading-5 text-[var(--text-primary)] outline-none placeholder:text-[var(--text-secondary)]"
+                          />
+                          <span
+                            className={`tw-nums ml-2 shrink-0 text-[12px] ${
+                              optOver ? 'font-bold text-[var(--danger)]' : 'text-[var(--text-secondary)]'
+                            }`}
+                          >
+                            {optLen}/{MAX_POLL_OPTION_CHARS}
+                          </span>
+                        </div>
+
+                        {pollOptions.length > 2 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPollOptions((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                            aria-label={`Remove choice ${idx + 1}`}
+                            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border-0 bg-transparent text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                          >
+                            <CloseIcon size={16} />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+
+                  {pollOptions.length < MAX_POLL_OPTIONS && (
+                    <button
+                      type="button"
+                      onClick={() => setPollOptions((prev) => [...prev, ''])}
+                      className="inline-flex h-8 w-fit items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-transparent px-3 text-[13px] font-bold text-[var(--accent)] transition-colors hover:bg-[var(--accent-tint)]"
+                    >
+                      <PlusIcon size={14} />
+                      <span>Add choice</span>
+                    </button>
+                  )}
+
+                  {/* Duration Picker */}
+                  <div className="mt-1 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-primary)] pt-2.5">
+                    <span className="text-[13px] font-medium text-[var(--text-secondary)]">
+                      Poll length
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Poll duration">
+                      {POLL_DURATION_OPTIONS.map((dur) => {
+                        const selected = pollDurationMin === dur.minutes;
+                        return (
+                          <button
+                            key={dur.minutes}
+                            type="button"
+                            onClick={() => setPollDurationMin(dur.minutes)}
+                            className={`h-7 rounded-full border px-2.5 text-[12px] font-bold transition-colors ${
+                              selected
+                                ? 'border-[var(--accent)] bg-[var(--accent-tint)] text-[var(--accent)]'
+                                : 'border-[var(--border-subtle)] bg-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                            }`}
+                          >
+                            {dur.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPollOpen(false);
+                    setPollOptions(['', '']);
+                    setPollDurationMin(1440);
+                  }}
+                  className="flex h-10 w-full items-center justify-center border-0 border-t border-[var(--border-primary)] bg-transparent text-[14px] font-semibold text-[var(--danger)] transition-colors hover:bg-[var(--danger-tint)]"
+                >
+                  Remove poll
+                </button>
+              </div>
+            )}
+
             {/* Bottom Toolbar & Submit Row */}
             <div className="mt-3 flex items-center justify-between border-t border-[var(--border-primary)] pt-3">
-              {/* Left Toolbar: Media + Emoji */}
+              {/* Left Toolbar: Media + Poll + Emoji + Schedule + Save Draft */}
               <div className="relative -ml-2 flex items-center gap-1">
                 <input
                   ref={fileInputRef}
@@ -903,12 +1213,34 @@ export function Composer({
                   <ImageIcon size={20} />
                 </button>
 
+                {pollsEnabled && (
+                  <button
+                    type="button"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      if (!requireAuth()) return;
+                      setEmojiOpen(false);
+                      setScheduleOpen(false);
+                      setPollOpen((prev) => !prev);
+                    }}
+                    aria-pressed={pollOpen}
+                    aria-label="Add poll"
+                    title="Poll"
+                    className={`flex h-[34px] w-[34px] items-center justify-center rounded-full text-[var(--accent)] transition-colors hover:bg-[var(--accent-tint)] ${
+                      pollOpen ? 'bg-[var(--accent-tint)]' : ''
+                    }`}
+                  >
+                    <PollBarsIcon size={20} />
+                  </button>
+                )}
+
                 <button
                   ref={emojiButtonRef}
                   type="button"
                   onMouseDown={(event) => event.stopPropagation()}
                   onClick={(event) => {
                     event.stopPropagation();
+                    setScheduleOpen(false);
                     handleToggleEmojiPicker();
                   }}
                   aria-haspopup="dialog"
@@ -918,6 +1250,87 @@ export function Composer({
                   className="flex h-[34px] w-[34px] items-center justify-center rounded-full text-[var(--accent)] transition-colors hover:bg-[var(--accent-tint)]"
                 >
                   <EmojiIcon size={20} />
+                </button>
+
+                {/* Schedule Post Popover */}
+                <div ref={schedulePopoverRef} className="relative">
+                  <button
+                    type="button"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      if (!requireAuth()) return;
+                      setEmojiOpen(false);
+                      setScheduleValue((prev) => prev || defaultScheduleInputValue());
+                      setScheduleOpen((prev) => !prev);
+                    }}
+                    aria-haspopup="dialog"
+                    aria-expanded={scheduleOpen}
+                    aria-label="Schedule post"
+                    title="Schedule post"
+                    className={`flex h-[34px] w-[34px] items-center justify-center rounded-full text-[var(--accent)] transition-colors hover:bg-[var(--accent-tint)] ${
+                      scheduleOpen ? 'bg-[var(--accent-tint)]' : ''
+                    }`}
+                  >
+                    <CalendarIcon size={19} />
+                  </button>
+
+                  {scheduleOpen && (
+                    <div
+                      role="dialog"
+                      aria-label="Schedule post"
+                      onClick={(event) => event.stopPropagation()}
+                      className="tw-popover tw-fade-in absolute left-0 top-full z-[var(--z-popover)] mt-2 w-[272px] p-3.5"
+                    >
+                      <div className="mb-2 text-[14px] font-bold text-[var(--text-primary)]">
+                        Schedule post
+                      </div>
+                      <label
+                        htmlFor="tw-schedule-datetime"
+                        className="mb-1 block text-[12px] text-[var(--text-secondary)]"
+                      >
+                        Publish date &amp; time
+                      </label>
+                      <input
+                        id="tw-schedule-datetime"
+                        type="datetime-local"
+                        value={scheduleValue}
+                        onChange={(event) => setScheduleValue(event.target.value)}
+                        className="w-full rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-primary)] px-2.5 py-1.5 text-[13px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                      />
+                      <div className="mt-3 flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setScheduleOpen(false)}
+                          className="h-8 rounded-full border border-[var(--border-subtle)] bg-transparent px-3 text-[13px] font-bold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!canSaveDraft || savingDraft}
+                          onClick={() => void handleSchedulePost()}
+                          className="h-8 rounded-full border-0 bg-[var(--accent)] px-3.5 text-[13px] font-bold text-[var(--accent-text-on)] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {savingDraft ? 'Saving…' : 'Schedule'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Save Draft */}
+                <button
+                  type="button"
+                  disabled={!canSaveDraft}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    void handleSaveDraft();
+                  }}
+                  aria-label="Save draft"
+                  title="Save draft"
+                  className="flex h-[34px] w-[34px] items-center justify-center rounded-full text-[var(--accent)] transition-colors hover:bg-[var(--accent-tint)] disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <DraftSaveIcon size={19} />
                 </button>
 
                 {emojiOpen && (

@@ -29,6 +29,8 @@ type cachedPost struct {
 	LikeCount       int                `json:"like_count"`
 	BookmarkCount   int                `json:"bookmark_count"`
 	ViewCount       int64              `json:"view_count"`
+	EditedAt        *time.Time         `json:"edited_at,omitempty"`
+	EditCount       int                `json:"edit_count,omitempty"`
 	CreatedAt       time.Time          `json:"created_at"`
 }
 
@@ -44,6 +46,11 @@ func (c *cachedPost) toModelPost() *model.Post {
 	urls := c.Entities.URLs
 	if urls == nil {
 		urls = []string{}
+	}
+	var editedAt *time.Time
+	if c.EditedAt != nil {
+		t := *c.EditedAt
+		editedAt = &t
 	}
 	return &model.Post{
 		ID:       c.ID,
@@ -66,6 +73,8 @@ func (c *cachedPost) toModelPost() *model.Post {
 		LikeCount:       c.LikeCount,
 		BookmarkCount:   c.BookmarkCount,
 		ViewCount:       c.ViewCount,
+		EditedAt:        editedAt,
+		EditCount:       c.EditCount,
 		CreatedAt:       c.CreatedAt,
 	}
 }
@@ -228,18 +237,80 @@ func (s *Service) HydratePosts(ctx context.Context, postIDs []int64, viewerID *i
 		}
 	}
 
-	// 2. Batch hydrate Authors and in_reply_to_handle.
+	// 2. Batch hydrate Authors and in_reply_to_handle, enforce protected-account visibility,
+	//    and apply ShowCountryTag policy to hydrated authors.
 	if s.users != nil && len(allUserIDs) > 0 {
 		userMap, err := s.users.BatchGetByIDs(ctx, allUserIDs)
 		if err != nil {
 			return nil, fmt.Errorf("batch hydrate authors: %w", err)
 		}
+
+		// Collect protected authors other than the viewer themselves.
+		var protectedAuthorIDs []int64
+		for _, uid := range allUserIDs {
+			u := userMap[uid]
+			if u != nil && u.IsProtected {
+				if viewerID == nil || *viewerID != uid {
+					protectedAuthorIDs = append(protectedAuthorIDs, uid)
+				}
+			}
+		}
+
+		if len(protectedAuthorIDs) > 0 {
+			allowed := make(map[int64]bool)
+			if viewerID != nil && s.graph != nil {
+				if fc, ok := s.graph.(followingMapChecker); ok {
+					allowed, err = fc.GetFollowingMap(ctx, *viewerID, protectedAuthorIDs)
+					if err != nil {
+						return nil, fmt.Errorf("check protected author follows: %w", err)
+					}
+				}
+			}
+			hiddenAuthors := make(map[int64]struct{}, len(protectedAuthorIDs))
+			for _, uid := range protectedAuthorIDs {
+				if !allowed[uid] {
+					hiddenAuthors[uid] = struct{}{}
+				}
+			}
+			if len(hiddenAuthors) > 0 {
+				for id, p := range allPosts {
+					if _, hidden := hiddenAuthors[p.AuthorID]; hidden {
+						delete(allPosts, id)
+						delete(topRaw, id)
+					}
+				}
+				// Drop bare reposts whose underlying target was hidden.
+				for id, raw := range topRaw {
+					if raw.RepostOfID != nil {
+						if _, ok := allPosts[*raw.RepostOfID]; !ok {
+							delete(topRaw, id)
+							delete(allPosts, id)
+						}
+					}
+				}
+				if len(topRaw) == 0 {
+					return result, nil
+				}
+				allPostIDs = allPostIDs[:0]
+				for id := range allPosts {
+					allPostIDs = append(allPostIDs, id)
+				}
+			}
+		}
+
+		showCountry := s.showCountryTag()
 		for _, p := range allPosts {
-			if u, ok := userMap[p.AuthorID]; ok {
-				p.Author = u
+			if u, ok := userMap[p.AuthorID]; ok && u != nil {
+				if !showCountry && u.OriginCountry != "" {
+					cp := *u
+					cp.OriginCountry = ""
+					p.Author = &cp
+				} else {
+					p.Author = u
+				}
 			}
 			if p.InReplyToUserID != nil {
-				if u, ok := userMap[*p.InReplyToUserID]; ok {
+				if u, ok := userMap[*p.InReplyToUserID]; ok && u != nil {
 					p.InReplyToHandle = u.Handle
 				}
 			}
@@ -261,14 +332,27 @@ func (s *Service) HydratePosts(ctx context.Context, postIDs []int64, viewerID *i
 		}
 	}
 
-	// 4. Batch hydrate viewer engagement flags (liked, reposted, bookmarked) in one pgx.Batch.
+	// 4. Batch hydrate native Polls (options + total_votes + viewer_vote + expired) in ONE SQL query.
+	if len(allPostIDs) > 0 {
+		pollMap, err := s.fetchPolls(ctx, allPostIDs, viewerID)
+		if err != nil {
+			return nil, err
+		}
+		for id, poll := range pollMap {
+			if p, ok := allPosts[id]; ok {
+				p.Poll = poll
+			}
+		}
+	}
+
+	// 5. Batch hydrate viewer engagement flags (liked, reposted, bookmarked) in one pgx.Batch.
 	if viewerID != nil && len(allPostIDs) > 0 {
 		if err := s.overlayViewerFlags(ctx, *viewerID, allPostIDs, allPosts); err != nil {
 			return nil, err
 		}
 	}
 
-	// 5. Assemble final top-level results with depth-1 embedded repost_of / quote_of copies.
+	// 6. Assemble final top-level results with depth-1 embedded repost_of / quote_of copies.
 	for id := range topRaw {
 		base := allPosts[id]
 		if base == nil {
@@ -374,6 +458,7 @@ func (s *Service) fetchRawPosts(ctx context.Context, ids []int64) (map[int64]*ca
 		       in_reply_to_post_id, in_reply_to_user_id, conversation_id,
 		       repost_of_id, quote_of_id,
 		       reply_count, repost_count, quote_count, like_count, bookmark_count, view_count,
+		       edited_at, edit_count,
 		       created_at
 		FROM posts
 		WHERE id = ANY($1::bigint[]) AND deleted_at IS NULL
@@ -392,6 +477,7 @@ func (s *Service) fetchRawPosts(ctx context.Context, ids []int64) (map[int64]*ca
 			&cp.InReplyToPostID, &cp.InReplyToUserID, &cp.ConversationID,
 			&cp.RepostOfID, &cp.QuoteOfID,
 			&cp.ReplyCount, &cp.RepostCount, &cp.QuoteCount, &cp.LikeCount, &cp.BookmarkCount, &cp.ViewCount,
+			&cp.EditedAt, &cp.EditCount,
 			&cp.CreatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan post row: %w", err)

@@ -1,0 +1,363 @@
+package power
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/theesfeld/tersewire/internal/model"
+)
+
+const (
+	defaultSchedulerInterval = 15 * time.Second
+	maxScheduledBatchPerRun  = 100
+)
+
+// DraftInput holds the payload for creating or updating a post draft or scheduled post.
+type DraftInput struct {
+	Body            string     `json:"body"`
+	MediaIDs        []string   `json:"media_ids"`
+	InReplyToPostID *int64     `json:"in_reply_to_post_id,omitempty,string"`
+	QuoteOfID       *int64     `json:"quote_of_id,omitempty,string"`
+	PollOptions     []string   `json:"poll_options"`
+	PollDurationMin int        `json:"poll_duration_min"`
+	ScheduledAt     *time.Time `json:"scheduled_at,omitempty"`
+}
+
+func validateAndMarshalDraftInput(in DraftInput) (mediaJSON, pollJSON []byte, scheduledAt *time.Time, err error) {
+	mediaIDs := in.MediaIDs
+	if mediaIDs == nil {
+		mediaIDs = []string{}
+	}
+	if len(mediaIDs) > 4 {
+		return nil, nil, nil, model.ErrValidation("Draft cannot attach more than 4 media items")
+	}
+
+	pollOpts := make([]string, 0, len(in.PollOptions))
+	for _, opt := range in.PollOptions {
+		t := strings.TrimSpace(opt)
+		if t != "" {
+			pollOpts = append(pollOpts, t)
+		}
+	}
+	if len(pollOpts) != 0 && (len(pollOpts) < 2 || len(pollOpts) > 4) {
+		return nil, nil, nil, model.ErrValidation("Poll must have between 2 and 4 non-empty options")
+	}
+	if in.PollDurationMin < 0 {
+		return nil, nil, nil, model.ErrValidation("poll_duration_min cannot be negative")
+	}
+
+	if strings.TrimSpace(in.Body) == "" && len(mediaIDs) == 0 && in.QuoteOfID == nil && len(pollOpts) == 0 {
+		return nil, nil, nil, model.ErrValidation("Draft must contain text, media, poll options, or a quote")
+	}
+
+	if in.ScheduledAt != nil {
+		if in.ScheduledAt.IsZero() {
+			return nil, nil, nil, model.ErrValidation("scheduled_at must be a valid timestamp")
+		}
+		t := in.ScheduledAt.UTC()
+		scheduledAt = &t
+	}
+
+	mediaJSON, err = json.Marshal(mediaIDs)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("marshal draft media_ids: %w", err)
+	}
+	pollJSON, err = json.Marshal(pollOpts)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("marshal draft poll_options: %w", err)
+	}
+	return mediaJSON, pollJSON, scheduledAt, nil
+}
+
+func scanDraft(row pgx.Row) (*model.PostDraft, error) {
+	var (
+		d         model.PostDraft
+		mediaRaw  []byte
+		pollRaw   []byte
+	)
+	if err := row.Scan(
+		&d.ID,
+		&d.AuthorID,
+		&d.Body,
+		&mediaRaw,
+		&d.InReplyToPostID,
+		&d.QuoteOfID,
+		&pollRaw,
+		&d.PollDurationMin,
+		&d.ScheduledAt,
+		&d.PublishedPostID,
+		&d.UpdatedAt,
+		&d.CreatedAt,
+	); err != nil {
+		return nil, err
+	}
+	if len(mediaRaw) > 0 {
+		if err := json.Unmarshal(mediaRaw, &d.MediaIDs); err != nil {
+			return nil, fmt.Errorf("unmarshal draft media_ids: %w", err)
+		}
+	}
+	if d.MediaIDs == nil {
+		d.MediaIDs = []string{}
+	}
+	if len(pollRaw) > 0 {
+		if err := json.Unmarshal(pollRaw, &d.PollOptions); err != nil {
+			return nil, fmt.Errorf("unmarshal draft poll_options: %w", err)
+		}
+	}
+	if d.PollOptions == nil {
+		d.PollOptions = []string{}
+	}
+	return &d, nil
+}
+
+// CreateDraft persists a new unpublished draft or future-scheduled post for authorID.
+func (s *Service) CreateDraft(ctx context.Context, authorID int64, in DraftInput) (*model.PostDraft, error) {
+	mediaJSON, pollJSON, scheduledAt, err := validateAndMarshalDraftInput(in)
+	if err != nil {
+		return nil, err
+	}
+
+	id, err := s.nextID()
+	if err != nil {
+		return nil, fmt.Errorf("generate draft id: %w", err)
+	}
+
+	row := s.db.QueryRow(ctx, `
+		INSERT INTO post_drafts (
+			id, author_id, body, media_ids, in_reply_to_post_id, quote_of_id,
+			poll_options, poll_duration_min, scheduled_at
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		RETURNING id, author_id, body, media_ids, in_reply_to_post_id, quote_of_id,
+		          poll_options, poll_duration_min, scheduled_at, published_post_id,
+		          updated_at, created_at
+	`, id, authorID, in.Body, mediaJSON, in.InReplyToPostID, in.QuoteOfID, pollJSON, in.PollDurationMin, scheduledAt)
+
+	d, err := scanDraft(row)
+	if err != nil {
+		if isPgErrCode(err, pgForeignKeyViolation) {
+			return nil, model.ErrNotFound("Author not found")
+		}
+		return nil, fmt.Errorf("create draft: %w", err)
+	}
+	return d, nil
+}
+
+// UpdateDraft updates an unpublished draft owned by authorID.
+func (s *Service) UpdateDraft(ctx context.Context, authorID, draftID int64, in DraftInput) (*model.PostDraft, error) {
+	mediaJSON, pollJSON, scheduledAt, err := validateAndMarshalDraftInput(in)
+	if err != nil {
+		return nil, err
+	}
+
+	row := s.db.QueryRow(ctx, `
+		UPDATE post_drafts
+		SET body                = $1,
+		    media_ids           = $2,
+		    in_reply_to_post_id = $3,
+		    quote_of_id         = $4,
+		    poll_options        = $5,
+		    poll_duration_min   = $6,
+		    scheduled_at        = $7,
+		    updated_at          = NOW()
+		WHERE id = $8
+		  AND author_id = $9
+		  AND published_post_id IS NULL
+		RETURNING id, author_id, body, media_ids, in_reply_to_post_id, quote_of_id,
+		          poll_options, poll_duration_min, scheduled_at, published_post_id,
+		          updated_at, created_at
+	`, in.Body, mediaJSON, in.InReplyToPostID, in.QuoteOfID, pollJSON, in.PollDurationMin, scheduledAt, draftID, authorID)
+
+	d, err := scanDraft(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, model.ErrNotFound("Draft not found or already published")
+		}
+		return nil, fmt.Errorf("update draft: %w", err)
+	}
+	return d, nil
+}
+
+// DeleteDraft deletes an unpublished draft owned by authorID.
+func (s *Service) DeleteDraft(ctx context.Context, authorID, draftID int64) error {
+	tag, err := s.db.Exec(ctx, `
+		DELETE FROM post_drafts
+		WHERE id = $1
+		  AND author_id = $2
+		  AND published_post_id IS NULL
+	`, draftID, authorID)
+	if err != nil {
+		return fmt.Errorf("delete draft: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return model.ErrNotFound("Draft not found")
+	}
+	return nil
+}
+
+// ListDrafts returns all unpublished drafts and pending scheduled posts for authorID,
+// ordered by most recently updated first.
+func (s *Service) ListDrafts(ctx context.Context, authorID int64) ([]model.PostDraft, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT id, author_id, body, media_ids, in_reply_to_post_id, quote_of_id,
+		       poll_options, poll_duration_min, scheduled_at, published_post_id,
+		       updated_at, created_at
+		FROM post_drafts
+		WHERE author_id = $1
+		  AND published_post_id IS NULL
+		ORDER BY updated_at DESC, id DESC
+	`, authorID)
+	if err != nil {
+		return nil, fmt.Errorf("list drafts: %w", err)
+	}
+	defer rows.Close()
+
+	drafts := make([]model.PostDraft, 0)
+	for rows.Next() {
+		d, err := scanDraft(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan draft: %w", err)
+		}
+		drafts = append(drafts, *d)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate drafts: %w", err)
+	}
+	return drafts, nil
+}
+
+// PublishDueScheduled safely claims due scheduled drafts (scheduled_at <= NOW() AND published_post_id IS NULL)
+// using FOR UPDATE SKIP LOCKED so concurrent callers never double-publish, invokes publishFn,
+// and marks published_post_id atomically.
+func (s *Service) PublishDueScheduled(ctx context.Context, publishFn func(ctx context.Context, d model.PostDraft) (int64, error)) (int, error) {
+	if publishFn == nil {
+		return 0, model.ErrValidation("publishFn is required")
+	}
+
+	published := 0
+	var errs []error
+	skippedIDs := make([]int64, 0)
+
+	for i := 0; i < maxScheduledBatchPerRun; i++ {
+		if ctx.Err() != nil {
+			errs = append(errs, ctx.Err())
+			break
+		}
+
+		claimed, ok, err := s.claimAndPublishOne(ctx, skippedIDs, publishFn)
+		if !ok {
+			if err != nil {
+				errs = append(errs, err)
+			}
+			break
+		}
+		if err != nil {
+			skippedIDs = append(skippedIDs, claimed)
+			errs = append(errs, err)
+			continue
+		}
+		published++
+	}
+
+	return published, errors.Join(errs...)
+}
+
+func (s *Service) claimAndPublishOne(ctx context.Context, skippedIDs []int64, publishFn func(ctx context.Context, d model.PostDraft) (int64, error)) (draftID int64, found bool, err error) {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return 0, false, fmt.Errorf("begin scheduled publish tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var row pgx.Row
+	if len(skippedIDs) == 0 {
+		row = tx.QueryRow(ctx, `
+			SELECT id, author_id, body, media_ids, in_reply_to_post_id, quote_of_id,
+			       poll_options, poll_duration_min, scheduled_at, published_post_id,
+			       updated_at, created_at
+			FROM post_drafts
+			WHERE scheduled_at IS NOT NULL
+			  AND scheduled_at <= NOW()
+			  AND published_post_id IS NULL
+			ORDER BY scheduled_at ASC, id ASC
+			LIMIT 1
+			FOR UPDATE SKIP LOCKED
+		`)
+	} else {
+		row = tx.QueryRow(ctx, `
+			SELECT id, author_id, body, media_ids, in_reply_to_post_id, quote_of_id,
+			       poll_options, poll_duration_min, scheduled_at, published_post_id,
+			       updated_at, created_at
+			FROM post_drafts
+			WHERE scheduled_at IS NOT NULL
+			  AND scheduled_at <= NOW()
+			  AND published_post_id IS NULL
+			  AND NOT (id = ANY($1::bigint[]))
+			ORDER BY scheduled_at ASC, id ASC
+			LIMIT 1
+			FOR UPDATE SKIP LOCKED
+		`, skippedIDs)
+	}
+
+	draft, err := scanDraft(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, false, nil
+		}
+		return 0, false, fmt.Errorf("claim due scheduled draft: %w", err)
+	}
+
+	postID, err := publishFn(ctx, *draft)
+	if err != nil {
+		return draft.ID, true, fmt.Errorf("publish scheduled draft %d: %w", draft.ID, err)
+	}
+	if postID <= 0 {
+		return draft.ID, true, fmt.Errorf("publish scheduled draft %d: publishFn returned invalid post ID %d", draft.ID, postID)
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE post_drafts
+		SET published_post_id = $1,
+		    updated_at        = NOW()
+		WHERE id = $2
+	`, postID, draft.ID); err != nil {
+		return draft.ID, true, fmt.Errorf("mark scheduled draft %d published: %w", draft.ID, err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return draft.ID, true, fmt.Errorf("commit scheduled draft %d: %w", draft.ID, err)
+	}
+
+	return draft.ID, true, nil
+}
+
+// StartScheduler starts a background goroutine that periodically calls PublishDueScheduled
+// until ctx is canceled. The returned channel is closed once the worker exits cleanly.
+func (s *Service) StartScheduler(ctx context.Context, interval time.Duration, publishFn func(ctx context.Context, d model.PostDraft) (int64, error)) <-chan struct{} {
+	if interval <= 0 {
+		interval = defaultSchedulerInterval
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_, _ = s.PublishDueScheduled(ctx, publishFn)
+			}
+		}
+	}()
+	return done
+}

@@ -1,0 +1,64 @@
+package power
+
+import (
+	"errors"
+	"strings"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/theesfeld/tersewire/internal/snowflake"
+)
+
+const (
+	pgUniqueViolation     = "23505"
+	pgForeignKeyViolation = "23503"
+
+	defaultPageLimit = 20
+	maxPageLimit     = 50
+
+	maxPinnedLists = 5
+)
+
+// Service provides Tersewire v2 power-user features backed strictly by local PostgreSQL 16
+// with zero external services, zero algorithmic ranking, and strict reverse-chronological ordering.
+type Service struct {
+	db *pgxpool.Pool
+	sf *snowflake.Generator
+}
+
+// New constructs a power-features Service.
+func New(db *pgxpool.Pool, sf *snowflake.Generator) *Service {
+	return &Service{
+		db: db,
+		sf: sf,
+	}
+}
+
+func (s *Service) nextID() (int64, error) {
+	if s.sf == nil {
+		return 0, errors.New("power: snowflake generator is not configured")
+	}
+	return s.sf.NextID()
+}
+
+func isPgErrCode(err error, code string) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == code
+}
+
+func clampLimit(limit, def, maxVal int) int {
+	if limit <= 0 {
+		return def
+	}
+	if limit > maxVal {
+		return maxVal
+	}
+	return limit
+}
+
+// escapeLike escapes PostgreSQL ILIKE wildcards (%, _, \) using backslash as the ESCAPE character.
+func escapeLike(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
+}

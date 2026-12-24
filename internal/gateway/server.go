@@ -20,14 +20,18 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/theesfeld/tersewire/internal/config"
+	"github.com/theesfeld/tersewire/internal/dm"
 	"github.com/theesfeld/tersewire/internal/earlybird"
 	"github.com/theesfeld/tersewire/internal/engagement"
 	"github.com/theesfeld/tersewire/internal/flock"
+	"github.com/theesfeld/tersewire/internal/geoip"
 	"github.com/theesfeld/tersewire/internal/gizmoduck"
 	"github.com/theesfeld/tersewire/internal/instance"
 	"github.com/theesfeld/tersewire/internal/media"
 	"github.com/theesfeld/tersewire/internal/model"
 	"github.com/theesfeld/tersewire/internal/notifications"
+	"github.com/theesfeld/tersewire/internal/power"
+	"github.com/theesfeld/tersewire/internal/rss"
 	"github.com/theesfeld/tersewire/internal/seed"
 	"github.com/theesfeld/tersewire/internal/timeline"
 	"github.com/theesfeld/tersewire/internal/tweetypie"
@@ -48,6 +52,10 @@ type Services struct {
 	Engagement    *engagement.Service
 	Timeline      *timeline.Service
 	Earlybird     *earlybird.Service
+	GeoIP         *geoip.Service
+	Power         *power.Service
+	DM            *dm.Service
+	RSS           *rss.Service
 }
 
 type gateway struct {
@@ -62,7 +70,7 @@ func (g *gateway) isTrustProxy() bool {
 }
 
 // New constructs the full Tersewire HTTP handler (REST /api/v1/*, GraphQL /graphql,
-// SSE /api/v1/stream, local media /media/*, and static/embedded SPA fallback).
+// SSE /api/v1/stream, RSS 2.0 feeds, local media /media/*, and static/embedded SPA fallback).
 func New(svc Services) http.Handler {
 	rps := 100.0
 	if svc.Config != nil && svc.Config.RateLimitRPS > 0 {
@@ -87,6 +95,7 @@ func New(svc Services) http.Handler {
 	r.Use(securityHeadersMiddleware)
 	r.Use(gzipMiddleware)
 	r.Use(g.optionalAuthMiddleware)
+	r.Use(g.geoBlockMiddleware)
 	r.Use(g.rateLimitMiddleware)
 
 	// REST API v1
@@ -135,21 +144,40 @@ func New(svc Services) http.Handler {
 				sa.Post("/maintenance/prune-sessions", g.handleAdminPruneSessions)
 				sa.Get("/export-config", g.handleAdminExportConfig)
 				sa.Get("/audit-logs", g.handleAdminListAuditLogs)
+
+				// Offline GeoIP management
+				sa.Get("/geoip/status", g.handleAdminGeoIPStatus)
+				sa.Post("/geoip/upload", g.handleAdminGeoIPUpload)
+				sa.Post("/geoip/test", g.handleAdminGeoIPTest)
 			})
 		})
 
-		// Auth (Gizmoduck)
+		// Auth & TOTP 2FA (Gizmoduck)
 		api.Post("/auth/register", g.handleRegister)
 		api.Post("/auth/login", g.handleLogin)
 		api.Post("/auth/logout", g.handleLogout)
 		api.Get("/auth/me", g.handleMe)
+		api.Post("/auth/2fa/verify", g.handleVerify2FA)
+		api.Post("/auth/2fa/setup", g.handleBegin2FASetup)
+		api.Post("/auth/2fa/confirm", g.handleConfirm2FASetup)
+		api.Post("/auth/2fa/disable", g.handleDisable2FA)
 
-		// Current user profile & safety lists
+		// Current user profile, settings, export, muted words & safety lists
 		api.Patch("/users/me", g.handleUpdateMe)
+		api.Patch("/users/me/settings", g.handleUpdateMySettings)
 		api.Get("/users/me/muted", g.handleMyMuted)
 		api.Get("/users/me/blocked", g.handleMyBlocked)
 		api.Get("/me/muted", g.handleMyMuted)
 		api.Get("/me/blocked", g.handleMyBlocked)
+		api.Get("/me/export", g.handleAccountExport)
+		api.Get("/me/muted-words", g.handleListMutedWords)
+		api.Post("/me/muted-words", g.handleAddMutedWord)
+		api.Delete("/me/muted-words/{id}", g.handleDeleteMutedWord)
+
+		// Protected account follow requests
+		api.Get("/follow-requests", g.handleListFollowRequests)
+		api.Post("/follow-requests/{handle}/approve", g.handleApproveFollowRequest)
+		api.Delete("/follow-requests/{handle}", g.handleDeclineFollowRequest)
 
 		// Public user profiles, posts, and social graph (Flock)
 		api.Get("/users/{handle}", g.handleGetUser)
@@ -163,11 +191,16 @@ func New(svc Services) http.Handler {
 		api.Post("/users/{handle}/mute", g.handleMute)
 		api.Delete("/users/{handle}/mute", g.handleUnmute)
 
-		// Posts (Tweetypie) & Engagement
+		// Posts (Tweetypie), Edits, Polls, Pinning & Engagement
 		api.Post("/posts", g.handleCreatePost)
 		api.Post("/posts/views", g.handleRecordViews)
 		api.Get("/posts/{id}", g.handleGetPost)
+		api.Patch("/posts/{id}", g.handleEditPost)
 		api.Delete("/posts/{id}", g.handleDeletePost)
+		api.Get("/posts/{id}/history", g.handlePostEditHistory)
+		api.Post("/posts/{id}/poll/vote", g.handleVotePoll)
+		api.Post("/posts/{id}/pin", g.handlePinPost)
+		api.Delete("/posts/{id}/pin", g.handleUnpinPost)
 		api.Post("/posts/{id}/like", g.handleLikePost)
 		api.Delete("/posts/{id}/like", g.handleUnlikePost)
 		api.Post("/posts/{id}/repost", g.handleRepost)
@@ -175,13 +208,53 @@ func New(svc Services) http.Handler {
 		api.Post("/posts/{id}/bookmark", g.handleBookmark)
 		api.Delete("/posts/{id}/bookmark", g.handleUnbookmark)
 
-		// Bookmarks
+		// Bookmarks & Bookmark Folders
 		api.Get("/bookmarks", g.handleListBookmarks)
 		api.Delete("/bookmarks", g.handleClearBookmarks)
+		api.Patch("/bookmarks/{post_id}", g.handleAssignBookmarkFolder)
+		api.Get("/bookmark-folders", g.handleListBookmarkFolders)
+		api.Post("/bookmark-folders", g.handleCreateBookmarkFolder)
+		api.Patch("/bookmark-folders/{id}", g.handleRenameBookmarkFolder)
+		api.Delete("/bookmark-folders/{id}", g.handleDeleteBookmarkFolder)
 
-		// Timelines (strictly reverse-chronological)
+		// Drafts & Scheduled Posts
+		api.Get("/drafts", g.handleListDrafts)
+		api.Post("/drafts", g.handleCreateDraft)
+		api.Patch("/drafts/{id}", g.handleUpdateDraft)
+		api.Delete("/drafts/{id}", g.handleDeleteDraft)
+
+		// Chronological Lists & Pinned Lists
+		api.Get("/lists", g.handleListLists)
+		api.Post("/lists", g.handleCreateList)
+		api.Get("/lists/pinned", g.handleListPinnedLists)
+		api.Get("/lists/{id}", g.handleGetList)
+		api.Patch("/lists/{id}", g.handleUpdateList)
+		api.Delete("/lists/{id}", g.handleDeleteList)
+		api.Post("/lists/{id}/members/{handle}", g.handleAddListMember)
+		api.Delete("/lists/{id}/members/{handle}", g.handleRemoveListMember)
+		api.Post("/lists/{id}/pin", g.handlePinList)
+		api.Delete("/lists/{id}/pin", g.handleUnpinList)
+		api.Get("/lists/{id}/timeline", g.handleListTimeline)
+
+		// Starter Packs
+		api.Get("/starter-packs", g.handleListStarterPacks)
+		api.Post("/starter-packs", g.handleCreateStarterPack)
+		api.Get("/starter-packs/{slug}", g.handleGetStarterPack)
+		api.Post("/starter-packs/{slug}/follow-all", g.handleFollowAllStarterPack)
+		api.Delete("/starter-packs/{id}", g.handleDeleteStarterPack)
+
+		// Timelines & Read-Position Markers (strictly reverse-chronological)
 		api.Get("/timelines/following", g.handleFollowingTimeline)
 		api.Get("/timelines/latest", g.handleLatestTimeline)
+		api.Get("/timelines/marker", g.handleGetTimelineMarker)
+		api.Put("/timelines/marker", g.handlePutTimelineMarker)
+
+		// Private 1:1 Direct Messages
+		api.Get("/dms", g.handleListDMConversations)
+		api.Post("/dms/with/{handle}", g.handleOpenDMWith)
+		api.Get("/dms/{conv_id}/messages", g.handleListDMMessages)
+		api.Post("/dms/{conv_id}/messages", g.handleSendDMMessage)
+		api.Post("/dms/{conv_id}/read", g.handleMarkDMRead)
 
 		// Search & Active Tags (Earlybird)
 		api.Get("/search", g.handleSearch)
@@ -207,6 +280,12 @@ func New(svc Services) http.Handler {
 	r.HandleFunc("/api/*", func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, model.ErrNotFound("API endpoint not found"))
 	})
+
+	// Native RSS 2.0 XML Feeds
+	r.Get("/rss/users/{handle}.xml", g.handleRSSUserFeed)
+	r.Get("/rss/tags/{tag}.xml", g.handleRSSTagFeed)
+	r.Get("/rss/lists/{id}.xml", g.handleRSSListFeed)
+	r.Get("/{handle}.rss", g.handleRSSUserFeed)
 
 	// GraphQL BFF
 	r.Post("/graphql", g.handleGraphQL)
@@ -546,6 +625,8 @@ func isCompressibleContentType(ct string) bool {
 		return false
 	}
 	return strings.HasPrefix(ct, "application/json") ||
+		strings.HasPrefix(ct, "application/rss+xml") ||
+		strings.HasPrefix(ct, "application/xml") ||
 		strings.HasPrefix(ct, "text/") ||
 		strings.HasPrefix(ct, "application/javascript") ||
 		strings.HasPrefix(ct, "image/svg+xml")

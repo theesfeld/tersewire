@@ -78,6 +78,12 @@ function formatBackendError(err: unknown, fallback: string): string {
     if (err.code === 'ACCOUNT_SUSPENDED') {
       return err.message || 'This account has been suspended.';
     }
+    if (err.code === 'INVALID_TOTP') {
+      return err.message || 'Invalid authenticator or recovery code. Please try again.';
+    }
+    if (err.code === 'GEO_BLOCKED') {
+      return err.message || 'Access from your region is not permitted on this instance.';
+    }
     return err.message || fallback;
   }
   if (err instanceof Error && err.message) {
@@ -98,13 +104,15 @@ function readInviteFromURL(): string {
 
 /**
  * Clean X-style Authentication Modal (600px max-width) with Log in & Create account tabs,
- * live validation, invite-only / closed registration handling, and 1-click Demo accounts sign-in.
+ * live validation, TOTP 2FA verification step, invite-only / closed registration handling,
+ * and 1-click Demo accounts sign-in.
  */
 export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp }: AuthModalProps) {
   const config = useAppStore((s) => s.config);
   const storeAuthModal = useAppStore((s) => s.authModal);
   const storeCloseAuthModal = useAppStore((s) => s.closeAuthModal);
   const login = useAppStore((s) => s.login);
+  const login2FA = useAppStore((s) => s.login2FA);
   const register = useAppStore((s) => s.register);
   const addToast = useAppStore((s) => s.addToast);
 
@@ -121,6 +129,10 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
   const [identifier, setIdentifier] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [showLoginPassword, setShowLoginPassword] = useState(false);
+
+  // 2FA challenge step state
+  const [twoFAChallengeToken, setTwoFAChallengeToken] = useState<string | null>(null);
+  const [twoFACode, setTwoFACode] = useState('');
 
   // Create account state
   const [displayName, setDisplayName] = useState('');
@@ -150,6 +162,8 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
       setTab(initialMode);
       setErrorMessage(null);
       setDemoLoadingHandle(null);
+      setTwoFAChallengeToken(null);
+      setTwoFACode('');
       const urlInvite = readInviteFromURL();
       if (urlInvite) {
         setInviteCode(urlInvite);
@@ -227,6 +241,9 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
   const canSubmitLogin =
     identifier.trim().length > 0 && loginPassword.length > 0 && !submitting;
 
+  const canSubmit2FA =
+    Boolean(twoFAChallengeToken) && twoFACode.trim().length >= 6 && !submitting;
+
   const canSubmitSignup =
     registrationMode !== 'closed' &&
     nameLen >= 1 &&
@@ -245,11 +262,39 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
     setErrorMessage(null);
     setSubmitting(true);
     try {
-      const user = await login(identifier.trim(), loginPassword);
-      addToast(`Signed in as @${user.handle}`);
+      const result = await login(identifier.trim(), loginPassword);
+      if (result.requires2FA && result.challengeToken) {
+        setTwoFAChallengeToken(result.challengeToken);
+        setTwoFACode('');
+        return;
+      }
+      if (result.user) {
+        addToast(`Signed in as @${result.user.handle}`);
+      }
       onClose();
     } catch (err) {
       setErrorMessage(formatBackendError(err, 'Could not sign in. Please try again.'));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handle2FASubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!canSubmit2FA || !twoFAChallengeToken) return;
+
+    setErrorMessage(null);
+    setSubmitting(true);
+    try {
+      const user = await login2FA(twoFAChallengeToken, twoFACode.trim());
+      setTwoFAChallengeToken(null);
+      setTwoFACode('');
+      addToast(`Signed in as @${user.handle}`);
+      onClose();
+    } catch (err) {
+      setErrorMessage(
+        formatBackendError(err, 'Invalid verification code. Please check and try again.'),
+      );
     } finally {
       setSubmitting(false);
     }
@@ -264,8 +309,15 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
     setSubmitting(true);
     setDemoLoadingHandle(demoHandle);
     try {
-      const user = await login(demoHandle, DEMO_PASSWORD);
-      addToast(`Signed in as @${user.handle}`);
+      const result = await login(demoHandle, DEMO_PASSWORD);
+      if (result.requires2FA && result.challengeToken) {
+        setTwoFAChallengeToken(result.challengeToken);
+        setTwoFACode('');
+        return;
+      }
+      if (result.user) {
+        addToast(`Signed in as @${result.user.handle}`);
+      }
       onClose();
     } catch (err) {
       setErrorMessage(
@@ -312,6 +364,8 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
 
   function switchTab(next: 'login' | 'signup') {
     setTab(next);
+    setTwoFAChallengeToken(null);
+    setTwoFACode('');
     setErrorMessage(null);
   }
 
@@ -345,46 +399,48 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
           <div aria-hidden="true" />
         </div>
 
-        {/* Mode Tabs */}
-        <div
-          role="tablist"
-          aria-label="Authentication mode"
-          className="flex shrink-0 border-b border-[var(--border-primary)]"
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'login'}
-            onClick={() => switchTab('login')}
-            className={`relative flex h-[48px] flex-1 items-center justify-center border-0 bg-transparent text-[15px] leading-5 transition-colors hover:bg-[var(--bg-hover)] ${
-              tab === 'login'
-                ? 'font-bold text-[var(--text-primary)]'
-                : 'font-medium text-[var(--text-secondary)]'
-            }`}
+        {/* Mode Tabs (hidden during 2FA challenge step) */}
+        {!twoFAChallengeToken && (
+          <div
+            role="tablist"
+            aria-label="Authentication mode"
+            className="flex shrink-0 border-b border-[var(--border-primary)]"
           >
-            <span>Log in</span>
-            {tab === 'login' && (
-              <span className="absolute bottom-0 h-[4px] w-[64px] rounded-full bg-[var(--accent)]" />
-            )}
-          </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'login'}
+              onClick={() => switchTab('login')}
+              className={`relative flex h-[48px] flex-1 items-center justify-center border-0 bg-transparent text-[15px] leading-5 transition-colors hover:bg-[var(--bg-hover)] ${
+                tab === 'login'
+                  ? 'font-bold text-[var(--text-primary)]'
+                  : 'font-medium text-[var(--text-secondary)]'
+              }`}
+            >
+              <span>Log in</span>
+              {tab === 'login' && (
+                <span className="absolute bottom-0 h-[4px] w-[64px] rounded-full bg-[var(--accent)]" />
+              )}
+            </button>
 
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'signup'}
-            onClick={() => switchTab('signup')}
-            className={`relative flex h-[48px] flex-1 items-center justify-center border-0 bg-transparent text-[15px] leading-5 transition-colors hover:bg-[var(--bg-hover)] ${
-              tab === 'signup'
-                ? 'font-bold text-[var(--text-primary)]'
-                : 'font-medium text-[var(--text-secondary)]'
-            }`}
-          >
-            <span>Create account</span>
-            {tab === 'signup' && (
-              <span className="absolute bottom-0 h-[4px] w-[112px] rounded-full bg-[var(--accent)]" />
-            )}
-          </button>
-        </div>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'signup'}
+              onClick={() => switchTab('signup')}
+              className={`relative flex h-[48px] flex-1 items-center justify-center border-0 bg-transparent text-[15px] leading-5 transition-colors hover:bg-[var(--bg-hover)] ${
+                tab === 'signup'
+                  ? 'font-bold text-[var(--text-primary)]'
+                  : 'font-medium text-[var(--text-secondary)]'
+              }`}
+            >
+              <span>Create account</span>
+              {tab === 'signup' && (
+                <span className="absolute bottom-0 h-[4px] w-[112px] rounded-full bg-[var(--accent)]" />
+              )}
+            </button>
+          </div>
+        )}
 
         {/* Body */}
         <div className="overflow-y-auto px-6 py-6 sm:px-14">
@@ -392,7 +448,11 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
             id={titleId}
             className="mb-5 mt-0 text-[26px] font-extrabold leading-8 text-[var(--text-primary)]"
           >
-            {tab === 'login' ? `Sign in to ${instanceName}` : 'Create your account'}
+            {twoFAChallengeToken
+              ? 'Two-factor authentication'
+              : tab === 'login'
+                ? `Sign in to ${instanceName}`
+                : 'Create your account'}
           </h2>
 
           {errorMessage && (
@@ -405,7 +465,59 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
             </div>
           )}
 
-          {tab === 'login' ? (
+          {twoFAChallengeToken ? (
+            <form onSubmit={handle2FASubmit} noValidate className="flex flex-col gap-4">
+              <p className="m-0 text-[15px] leading-5 text-[var(--text-secondary)]">
+                Enter the 6-digit code from your authenticator app, or an 8-character recovery code.
+              </p>
+
+              <div className="rounded-[4px] border border-[var(--border-subtle)] bg-transparent px-3 py-2 focus-within:border-[var(--accent)]">
+                <label
+                  htmlFor="tw-login-2fa-code"
+                  className="block text-[12px] leading-4 text-[var(--text-secondary)]"
+                >
+                  Authenticator or recovery code
+                </label>
+                <input
+                  id="tw-login-2fa-code"
+                  type="text"
+                  inputMode="text"
+                  autoComplete="one-time-code"
+                  autoFocus
+                  spellCheck={false}
+                  maxLength={16}
+                  value={twoFACode}
+                  onChange={(event) => {
+                    setTwoFACode(event.target.value);
+                    if (errorMessage) setErrorMessage(null);
+                  }}
+                  placeholder="123456 or XXXX-XXXX"
+                  className="mt-1 w-full border-0 bg-transparent font-mono text-[20px] tracking-[0.14em] leading-7 text-[var(--text-primary)] outline-none placeholder:font-sans placeholder:text-[15px] placeholder:tracking-normal placeholder:text-[var(--text-secondary)]/60"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={!canSubmit2FA}
+                className="mt-2 h-[44px] w-full rounded-full border-0 bg-[var(--btn-inverted-bg)] text-[15px] font-bold text-[var(--btn-inverted-text)] transition-colors hover:bg-[var(--btn-inverted-hover)] disabled:pointer-events-none disabled:opacity-50"
+              >
+                {submitting ? 'Verifying…' : 'Verify and sign in'}
+              </button>
+
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => {
+                  setTwoFAChallengeToken(null);
+                  setTwoFACode('');
+                  setErrorMessage(null);
+                }}
+                className="h-[40px] w-full rounded-full border border-[var(--border-subtle)] bg-transparent text-[14px] font-bold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+              >
+                Back to sign in
+              </button>
+            </form>
+          ) : tab === 'login' ? (
             <form onSubmit={handleLoginSubmit} noValidate className="flex flex-col gap-4">
               {/* Identifier */}
               <div className="rounded-[4px] border border-[var(--border-subtle)] bg-transparent px-3 py-2 focus-within:border-[var(--accent)]">

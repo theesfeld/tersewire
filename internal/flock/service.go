@@ -172,6 +172,12 @@ func (s *Service) Follow(ctx context.Context, sourceID, targetID int64) (bool, e
 		}
 	}
 
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM follow_requests WHERE requester_id = $1 AND target_id = $2
+	`, sourceID, targetID); err != nil {
+		return false, fmt.Errorf("clear pending follow request on follow: %w", err)
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return false, fmt.Errorf("commit follow tx: %w", err)
 	}
@@ -304,6 +310,15 @@ func (s *Service) Block(ctx context.Context, sourceID, targetID int64) error {
 		`, sourceID); err != nil {
 			return fmt.Errorf("decrement source follower_count on block: %w", err)
 		}
+	}
+
+	// Remove pending follow requests in both directions.
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM follow_requests
+		WHERE (requester_id = $1 AND target_id = $2)
+		   OR (requester_id = $2 AND target_id = $1)
+	`, sourceID, targetID); err != nil {
+		return fmt.Errorf("remove follow requests on block: %w", err)
 	}
 
 	// Upsert BLOCK edge source -> target.
@@ -647,8 +662,8 @@ func (s *Service) listForwardEdgeIDs(ctx context.Context, userID int64, edgeType
 }
 
 // AnnotateUsers bulk-populates viewer-relative relationship flags (IsFollowing,
-// IsFollowedBy, IsBlocking, IsMuting) on all non-self users in a single SQL query.
-// Leaves flags nil when viewerID is nil or when viewing self.
+// IsFollowedBy, IsBlocking, IsMuting, FollowRequestPending) on all non-self users
+// in a single SQL query. Leaves pointer flags nil when viewerID is nil or when viewing self.
 func (s *Service) AnnotateUsers(ctx context.Context, viewerID *int64, users []*model.User) error {
 	if viewerID == nil || *viewerID <= 0 || len(users) == 0 {
 		return nil
@@ -684,6 +699,11 @@ func (s *Service) AnnotateUsers(ctx context.Context, viewerID *int64, users []*m
 		  AND source_id = ANY($2)
 		  AND edge_type = $3
 		  AND state = $6
+		UNION ALL
+		SELECT 'FOLLOW_REQUEST' AS edge_type, target_id AS other_id, TRUE AS is_forward
+		FROM follow_requests
+		WHERE requester_id = $1
+		  AND target_id = ANY($2)
 	`, vid, targetIDs, string(model.EdgeFollow), string(model.EdgeBlock), string(model.EdgeMute), model.EdgeStateNormal)
 	if err != nil {
 		return fmt.Errorf("annotate users query: %w", err)
@@ -694,6 +714,7 @@ func (s *Service) AnnotateUsers(ctx context.Context, viewerID *int64, users []*m
 	followedBy := make(map[int64]bool, len(targetIDs))
 	blocking := make(map[int64]bool, len(targetIDs))
 	muting := make(map[int64]bool, len(targetIDs))
+	pendingReq := make(map[int64]bool, len(targetIDs))
 
 	for rows.Next() {
 		var edgeType string
@@ -704,6 +725,10 @@ func (s *Service) AnnotateUsers(ctx context.Context, viewerID *int64, users []*m
 		}
 		if !isForward {
 			followedBy[otherID] = true
+			continue
+		}
+		if edgeType == "FOLLOW_REQUEST" {
+			pendingReq[otherID] = true
 			continue
 		}
 		switch model.FlockEdgeType(edgeType) {
@@ -727,6 +752,7 @@ func (s *Service) AnnotateUsers(ctx context.Context, viewerID *int64, users []*m
 		u.IsFollowedBy = model.BoolPtr(followedBy[u.ID])
 		u.IsBlocking = model.BoolPtr(blocking[u.ID])
 		u.IsMuting = model.BoolPtr(muting[u.ID])
+		u.FollowRequestPending = pendingReq[u.ID]
 	}
 
 	return nil

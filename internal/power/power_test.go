@@ -1,0 +1,1081 @@
+package power_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/theesfeld/tersewire/internal/model"
+	"github.com/theesfeld/tersewire/internal/power"
+	"github.com/theesfeld/tersewire/internal/snowflake"
+	"github.com/theesfeld/tersewire/internal/storage"
+)
+
+type testEnv struct {
+	ctx    context.Context
+	pool   *pgxpool.Pool
+	sf     *snowflake.Generator
+	svc    *power.Service
+	schema string
+}
+
+func setupPowerEnv(t *testing.T) *testEnv {
+	t.Helper()
+
+	dbURL := os.Getenv("DATABASE_URL")
+	if dbURL == "" {
+		dbURL = "postgres://tersewire:tersewire@localhost:5432/tersewire?sslmode=disable"
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+
+	adminPool, err := storage.NewPostgresPool(ctx, dbURL)
+	if err != nil {
+		t.Fatalf("connect admin postgres: %v", err)
+	}
+
+	schema := fmt.Sprintf("test_power_%d", time.Now().UnixNano())
+	if _, err := adminPool.Exec(ctx, fmt.Sprintf("CREATE SCHEMA %s", schema)); err != nil {
+		adminPool.Close()
+		t.Fatalf("create isolated schema %s: %v", schema, err)
+	}
+	_, _ = adminPool.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS pg_trgm`)
+	adminPool.Close()
+
+	poolCfg, err := pgxpool.ParseConfig(dbURL)
+	if err != nil {
+		t.Fatalf("parse db url: %v", err)
+	}
+	if poolCfg.ConnConfig.RuntimeParams == nil {
+		poolCfg.ConnConfig.RuntimeParams = map[string]string{}
+	}
+	poolCfg.ConnConfig.RuntimeParams["search_path"] = schema + ",public"
+	poolCfg.MaxConns = 15
+
+	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
+	if err != nil {
+		t.Fatalf("open isolated pool: %v", err)
+	}
+
+	if err := storage.RunMigrations(ctx, pool); err != nil {
+		pool.Close()
+		t.Fatalf("RunMigrations in %s: %v", schema, err)
+	}
+
+	sf, err := snowflake.New(1, 7)
+	if err != nil {
+		pool.Close()
+		t.Fatalf("snowflake.New: %v", err)
+	}
+
+	t.Cleanup(func() {
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cleanCancel()
+		_, _ = pool.Exec(cleanCtx, fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", schema))
+		pool.Close()
+	})
+
+	return &testEnv{
+		ctx:    ctx,
+		pool:   pool,
+		sf:     sf,
+		svc:    power.New(pool, sf),
+		schema: schema,
+	}
+}
+
+func (e *testEnv) createUser(t *testing.T, handle string, opts ...func(*userOpts)) int64 {
+	t.Helper()
+	o := userOpts{
+		displayName:    handle,
+		dmPolicy:       model.DMPolicyEveryone,
+		autoDeleteDays: 0,
+	}
+	for _, fn := range opts {
+		fn(&o)
+	}
+	id := e.sf.MustNextID()
+	lower := strings.ToLower(handle)
+	_, err := e.pool.Exec(e.ctx, `
+		INSERT INTO users (
+			id, handle, handle_lower, email, password_hash, display_name, bio,
+			origin_country, is_protected, dm_policy, auto_delete_days, totp_enabled,
+			suspended_at
+		)
+		VALUES ($1, $2, $3, $4, 'hash', $5, $6, $7, $8, $9, $10, $11, $12)
+	`, id, handle, lower, lower+"@example.com", o.displayName, o.bio,
+		o.originCountry, o.isProtected, o.dmPolicy, o.autoDeleteDays, o.totpEnabled, o.suspendedAt)
+	if err != nil {
+		t.Fatalf("createUser(%s): %v", handle, err)
+	}
+	return id
+}
+
+type userOpts struct {
+	displayName    string
+	bio            string
+	originCountry  *string
+	isProtected    bool
+	dmPolicy       string
+	autoDeleteDays int
+	totpEnabled    bool
+	suspendedAt    *time.Time
+}
+
+func (e *testEnv) createPost(t *testing.T, authorID int64, body string, createdAt ...time.Time) int64 {
+	t.Helper()
+	id := e.sf.MustNextID()
+	ts := time.Now().UTC()
+	if len(createdAt) > 0 {
+		ts = createdAt[0].UTC()
+	}
+	_, err := e.pool.Exec(e.ctx, `
+		INSERT INTO posts (id, author_id, body, conversation_id, created_at)
+		VALUES ($1, $2, $3, $1, $4)
+	`, id, authorID, body, ts)
+	if err != nil {
+		t.Fatalf("createPost: %v", err)
+	}
+	_, err = e.pool.Exec(e.ctx, `UPDATE users SET post_count = post_count + 1 WHERE id = $1`, authorID)
+	if err != nil {
+		t.Fatalf("increment post_count: %v", err)
+	}
+	return id
+}
+
+func (e *testEnv) addFlockEdge(t *testing.T, src, dst int64, edgeType model.FlockEdgeType, state int16) {
+	t.Helper()
+	pos := e.sf.MustNextID()
+	_, err := e.pool.Exec(e.ctx, `
+		INSERT INTO flock_edges (source_id, destination_id, edge_type, state, position)
+		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (source_id, edge_type, destination_id)
+		DO UPDATE SET state = EXCLUDED.state, position = EXCLUDED.position
+	`, src, dst, string(edgeType), state, pos)
+	if err != nil {
+		t.Fatalf("addFlockEdge(%s): %v", edgeType, err)
+	}
+}
+
+func (e *testEnv) addBookmark(t *testing.T, userID, postID int64) {
+	t.Helper()
+	_, err := e.pool.Exec(e.ctx, `INSERT INTO bookmarks (user_id, post_id) VALUES ($1, $2)`, userID, postID)
+	if err != nil {
+		t.Fatalf("addBookmark: %v", err)
+	}
+}
+
+func isAppErr(err error, status int, code model.ErrorCode) bool {
+	var ae *model.AppError
+	return errors.As(err, &ae) && ae.Status == status && ae.Code == code
+}
+
+func TestMutedWordsCRUDAndFiltering(t *testing.T) {
+	env := setupPowerEnv(t)
+	alice := env.createUser(t, "alice_mw")
+	bob := env.createUser(t, "bob_mw")
+
+	// Validation checks.
+	if _, err := env.svc.AddMutedWord(env.ctx, alice, "   ", "contains", "both", 0); !isAppErr(err, http.StatusUnprocessableEntity, model.ErrCodeValidationError) {
+		t.Fatalf("expected validation error for empty phrase, got %v", err)
+	}
+	if _, err := env.svc.AddMutedWord(env.ctx, alice, strings.Repeat("a", 101), "contains", "both", 0); !isAppErr(err, http.StatusUnprocessableEntity, model.ErrCodeValidationError) {
+		t.Fatalf("expected validation error for >100 char phrase, got %v", err)
+	}
+	if _, err := env.svc.AddMutedWord(env.ctx, alice, "spoiler", "regex", "both", 0); !isAppErr(err, http.StatusUnprocessableEntity, model.ErrCodeValidationError) {
+		t.Fatalf("expected validation error for bad matchMode, got %v", err)
+	}
+	if _, err := env.svc.AddMutedWord(env.ctx, alice, "spoiler", "contains", "dms", 0); !isAppErr(err, http.StatusUnprocessableEntity, model.ErrCodeValidationError) {
+		t.Fatalf("expected validation error for bad scope, got %v", err)
+	}
+	if _, err := env.svc.AddMutedWord(env.ctx, alice, "spoiler", "contains", "both", -1); !isAppErr(err, http.StatusUnprocessableEntity, model.ErrCodeValidationError) {
+		t.Fatalf("expected validation error for negative durationHours, got %v", err)
+	}
+
+	// Add rules across all modes and scopes.
+	mwContains, err := env.svc.AddMutedWord(env.ctx, alice, "Spoiler", model.MutedWordMatchContains, model.MutedWordScopeBoth, 0)
+	if err != nil {
+		t.Fatalf("AddMutedWord contains: %v", err)
+	}
+	if mwContains.ExpiresAt != nil {
+		t.Fatalf("expected nil ExpiresAt for durationHours=0, got %v", mwContains.ExpiresAt)
+	}
+
+	mwWhole, err := env.svc.AddMutedWord(env.ctx, alice, "cat", model.MutedWordMatchWholeWord, model.MutedWordScopeTimelines, 24)
+	if err != nil {
+		t.Fatalf("AddMutedWord whole_word: %v", err)
+	}
+	if mwWhole.ExpiresAt == nil || !mwWhole.ExpiresAt.After(time.Now().UTC().Add(23*time.Hour)) {
+		t.Fatalf("expected ~24h ExpiresAt, got %v", mwWhole.ExpiresAt)
+	}
+
+	mwTag, err := env.svc.AddMutedWord(env.ctx, alice, "#politics", model.MutedWordMatchHashtag, model.MutedWordScopeNotifications, 0)
+	if err != nil {
+		t.Fatalf("AddMutedWord hashtag: %v", err)
+	}
+
+	mwExpired, err := env.svc.AddMutedWord(env.ctx, alice, "oldnews", model.MutedWordMatchContains, model.MutedWordScopeBoth, 1)
+	if err != nil {
+		t.Fatalf("AddMutedWord expired candidate: %v", err)
+	}
+	// Backdate expiration in DB.
+	if _, err := env.pool.Exec(env.ctx, `UPDATE user_muted_words SET expires_at = NOW() - interval '5 minutes' WHERE id = $1`, mwExpired.ID); err != nil {
+		t.Fatalf("expire muted word: %v", err)
+	}
+
+	// ListMutedWords should return only active (3) rules.
+	listed, err := env.svc.ListMutedWords(env.ctx, alice)
+	if err != nil {
+		t.Fatalf("ListMutedWords: %v", err)
+	}
+	if len(listed) != 3 {
+		t.Fatalf("expected 3 active muted words, got %d: %+v", len(listed), listed)
+	}
+
+	posts := []model.Post{
+		{ID: 10, AuthorID: alice, Body: "My own SPOILER about a cat #politics"}, // viewer's own post: NEVER hidden
+		{ID: 9, AuthorID: bob, Body: "Big spoiler alert!"},                      // hidden by contains (both)
+		{ID: 8, AuthorID: bob, Body: "Look at my cat!"},                         // hidden by whole_word (timelines)
+		{ID: 7, AuthorID: bob, Body: "Category scatter cat_food bobcat"},        // NOT matched by whole_word "cat"
+		{ID: 6, AuthorID: bob, Body: "Check #Politics now"},                     // hidden only in notifications/both
+		{ID: 5, AuthorID: bob, Body: "Talking about politics without hash"},     // NOT matched by hashtag
+		{ID: 4, AuthorID: bob, Body: "Harmless comment", QuoteOf: &model.Post{ID: 99, AuthorID: bob, Body: "Quoted SPOILER inside"}}, // hidden via QuoteOf
+		{ID: 3, AuthorID: bob, Body: "This has oldnews which expired"},          // kept (rule expired)
+		{ID: 2, AuthorID: bob, Body: "Clean post", Entities: model.PostEntities{Hashtags: []string{"politics"}}}, // matched by Entities.Hashtags in notifications
+	}
+
+	// Filter with timelines scope: hides ID 9 (both), ID 8 (timelines), ID 4 (quote both).
+	// Keeps ID 10 (own), 7 (non-whole-word), 6 (notifications-only), 5, 3 (expired), 2 (notifications-only).
+	tlFiltered, err := env.svc.FilterPosts(env.ctx, alice, posts, model.MutedWordScopeTimelines)
+	if err != nil {
+		t.Fatalf("FilterPosts timelines: %v", err)
+	}
+	wantTL := []int64{10, 7, 6, 5, 3, 2}
+	if len(tlFiltered) != len(wantTL) {
+		t.Fatalf("timelines filtered count = %d, want %d; got %+v", len(tlFiltered), len(wantTL), postIDsOf(tlFiltered))
+	}
+	for i, id := range wantTL {
+		if tlFiltered[i].ID != id {
+			t.Fatalf("timelines[%d] = %d, want %d (all: %v)", i, tlFiltered[i].ID, id, postIDsOf(tlFiltered))
+		}
+	}
+
+	// Filter with notifications scope: hides ID 9 (both), ID 6 (#politics), ID 4 (quote both), ID 2 (entity hashtag).
+	// Keeps ID 10 (own), 8 (timelines-only), 7, 5 (no hash), 3 (expired).
+	notifFiltered, err := env.svc.FilterPosts(env.ctx, alice, posts, model.MutedWordScopeNotifications)
+	if err != nil {
+		t.Fatalf("FilterPosts notifications: %v", err)
+	}
+	wantNotif := []int64{10, 8, 7, 5, 3}
+	if len(notifFiltered) != len(wantNotif) {
+		t.Fatalf("notifications filtered count = %d, want %d; got %v", len(notifFiltered), len(wantNotif), postIDsOf(notifFiltered))
+	}
+	for i, id := range wantNotif {
+		if notifFiltered[i].ID != id {
+			t.Fatalf("notifications[%d] = %d, want %d", i, notifFiltered[i].ID, id)
+		}
+	}
+
+	// DeleteMutedWord ownership enforcement.
+	if err := env.svc.DeleteMutedWord(env.ctx, bob, mwTag.ID); !isAppErr(err, http.StatusNotFound, model.ErrCodeNotFound) {
+		t.Fatalf("expected 404 deleting another user's muted word, got %v", err)
+	}
+	if err := env.svc.DeleteMutedWord(env.ctx, alice, mwTag.ID); err != nil {
+		t.Fatalf("DeleteMutedWord: %v", err)
+	}
+	listed, err = env.svc.ListMutedWords(env.ctx, alice)
+	if err != nil || len(listed) != 2 {
+		t.Fatalf("expected 2 muted words after delete, got %d (err=%v)", len(listed), err)
+	}
+}
+
+func postIDsOf(posts []model.Post) []int64 {
+	out := make([]int64, len(posts))
+	for i, p := range posts {
+		out[i] = p.ID
+	}
+	return out
+}
+
+func TestBookmarkFoldersAndSearch(t *testing.T) {
+	env := setupPowerEnv(t)
+	alice := env.createUser(t, "alice_bm")
+	bob := env.createUser(t, "bob_bm")
+
+	fTech, err := env.svc.CreateBookmarkFolder(env.ctx, alice, "Tech Reads")
+	if err != nil {
+		t.Fatalf("CreateBookmarkFolder Tech: %v", err)
+	}
+	fRecipes, err := env.svc.CreateBookmarkFolder(env.ctx, alice, "Recipes")
+	if err != nil {
+		t.Fatalf("CreateBookmarkFolder Recipes: %v", err)
+	}
+	bobFolder, err := env.svc.CreateBookmarkFolder(env.ctx, bob, "Bob Secret")
+	if err != nil {
+		t.Fatalf("CreateBookmarkFolder Bob: %v", err)
+	}
+
+	// Duplicate folder name for same user -> 409 Conflict.
+	if _, err := env.svc.CreateBookmarkFolder(env.ctx, alice, "Tech Reads"); !isAppErr(err, http.StatusConflict, model.ErrCodeConflict) {
+		t.Fatalf("expected 409 conflict for duplicate folder, got %v", err)
+	}
+
+	// Rename folder.
+	fTech, err = env.svc.RenameBookmarkFolder(env.ctx, alice, fTech.ID, "Engineering")
+	if err != nil || fTech.Name != "Engineering" {
+		t.Fatalf("RenameBookmarkFolder: %+v, err=%v", fTech, err)
+	}
+
+	p1 := env.createPost(t, bob, "PostgreSQL 16 indexing internals and vacuum tuning")
+	p2 := env.createPost(t, bob, "She runs fast marathons every Sunday morning")
+	p3 := env.createPost(t, bob, "100% self-hosted Go services with zero cloud dependencies")
+	p4 := env.createPost(t, bob, "Soft deleted post should not appear")
+	env.addBookmark(t, alice, p1)
+	env.addBookmark(t, alice, p2)
+	env.addBookmark(t, alice, p3)
+	env.addBookmark(t, alice, p4)
+
+	// Assign folders.
+	if err := env.svc.AssignBookmarkFolder(env.ctx, alice, p1, &fTech.ID); err != nil {
+		t.Fatalf("AssignBookmarkFolder p1: %v", err)
+	}
+	if err := env.svc.AssignBookmarkFolder(env.ctx, alice, p3, &fTech.ID); err != nil {
+		t.Fatalf("AssignBookmarkFolder p3: %v", err)
+	}
+	if err := env.svc.AssignBookmarkFolder(env.ctx, alice, p4, &fTech.ID); err != nil {
+		t.Fatalf("AssignBookmarkFolder p4: %v", err)
+	}
+	// Soft-delete p4; count should ignore it.
+	if _, err := env.pool.Exec(env.ctx, `UPDATE posts SET deleted_at = NOW() WHERE id = $1`, p4); err != nil {
+		t.Fatalf("soft-delete p4: %v", err)
+	}
+
+	// Assigning to Bob's folder must fail with 403.
+	if err := env.svc.AssignBookmarkFolder(env.ctx, alice, p2, &bobFolder.ID); !isAppErr(err, http.StatusForbidden, model.ErrCodeForbidden) {
+		t.Fatalf("expected 403 assigning another user's folder, got %v", err)
+	}
+
+	// ListBookmarkFolders returns single-query counts: Engineering=2 (p1, p3; p4 deleted), Recipes=0.
+	folders, err := env.svc.ListBookmarkFolders(env.ctx, alice)
+	if err != nil {
+		t.Fatalf("ListBookmarkFolders: %v", err)
+	}
+	if len(folders) != 2 {
+		t.Fatalf("expected 2 folders, got %d", len(folders))
+	}
+	counts := map[int64]int{}
+	for _, f := range folders {
+		counts[f.ID] = f.ItemCount
+	}
+	if counts[fTech.ID] != 2 || counts[fRecipes.ID] != 0 {
+		t.Fatalf("unexpected folder item counts: %+v", counts)
+	}
+
+	// Search all bookmarks with cursor pagination (strictly p.id DESC: p3, p2, p1).
+	page1, nextCur, hasMore, err := env.svc.SearchBookmarkPostIDs(env.ctx, alice, nil, "", 0, 2)
+	if err != nil {
+		t.Fatalf("SearchBookmarkPostIDs page1: %v", err)
+	}
+	if !hasMore || len(page1) != 2 || page1[0] != p3 || page1[1] != p2 || nextCur != p2 {
+		t.Fatalf("page1 mismatch: ids=%v nextCur=%d hasMore=%v (want [%d %d])", page1, nextCur, hasMore, p3, p2)
+	}
+	page2, nextCur2, hasMore2, err := env.svc.SearchBookmarkPostIDs(env.ctx, alice, nil, "", nextCur, 2)
+	if err != nil {
+		t.Fatalf("SearchBookmarkPostIDs page2: %v", err)
+	}
+	if hasMore2 || nextCur2 != 0 || len(page2) != 1 || page2[0] != p1 {
+		t.Fatalf("page2 mismatch: ids=%v nextCur=%d hasMore=%v (want [%d])", page2, nextCur2, hasMore2, p1)
+	}
+
+	// Search by folder + stemmed tsvector / ILIKE.
+	engIDs, _, _, err := env.svc.SearchBookmarkPostIDs(env.ctx, alice, &fTech.ID, "100%", 0, 10)
+	if err != nil || len(engIDs) != 1 || engIDs[0] != p3 {
+		t.Fatalf("expected literal 100%% search to match p3 only, got %v (err=%v)", engIDs, err)
+	}
+	// Stemmed tsvector match ("running" -> "runs").
+	stemIDs, _, _, err := env.svc.SearchBookmarkPostIDs(env.ctx, alice, nil, "running", 0, 10)
+	if err != nil || len(stemIDs) != 1 || stemIDs[0] != p2 {
+		t.Fatalf("expected tsvector stem match for 'running' -> p2, got %v (err=%v)", stemIDs, err)
+	}
+	// Unfiled filter (folderID = 0 -> p2 only).
+	zero := int64(0)
+	unfiledIDs, _, _, err := env.svc.SearchBookmarkPostIDs(env.ctx, alice, &zero, "", 0, 10)
+	if err != nil || len(unfiledIDs) != 1 || unfiledIDs[0] != p2 {
+		t.Fatalf("expected unfiled bookmarks [p2], got %v (err=%v)", unfiledIDs, err)
+	}
+	// Searching Bob's folder must return 403.
+	if _, _, _, err := env.svc.SearchBookmarkPostIDs(env.ctx, alice, &bobFolder.ID, "", 0, 10); !isAppErr(err, http.StatusForbidden, model.ErrCodeForbidden) {
+		t.Fatalf("expected 403 searching bob's folder, got %v", err)
+	}
+
+	// Delete folder unassigns bookmarks without deleting them.
+	if err := env.svc.DeleteBookmarkFolder(env.ctx, alice, fTech.ID); err != nil {
+		t.Fatalf("DeleteBookmarkFolder: %v", err)
+	}
+	allAfterDel, _, _, err := env.svc.SearchBookmarkPostIDs(env.ctx, alice, nil, "", 0, 10)
+	if err != nil || len(allAfterDel) != 3 {
+		t.Fatalf("expected all 3 bookmarks preserved after folder deletion, got %v (err=%v)", allAfterDel, err)
+	}
+}
+
+func TestDraftsAndScheduledPublishing(t *testing.T) {
+	env := setupPowerEnv(t)
+	alice := env.createUser(t, "alice_draft")
+	bob := env.createUser(t, "bob_draft")
+
+	// Empty draft rejected.
+	if _, err := env.svc.CreateDraft(env.ctx, alice, power.DraftInput{}); !isAppErr(err, http.StatusUnprocessableEntity, model.ErrCodeValidationError) {
+		t.Fatalf("expected validation error for empty draft, got %v", err)
+	}
+	// 1 poll option rejected.
+	if _, err := env.svc.CreateDraft(env.ctx, alice, power.DraftInput{Body: "poll", PollOptions: []string{"Only one"}}); !isAppErr(err, http.StatusUnprocessableEntity, model.ErrCodeValidationError) {
+		t.Fatalf("expected validation error for 1 poll option, got %v", err)
+	}
+
+	// Plain draft + update.
+	dPlain, err := env.svc.CreateDraft(env.ctx, alice, power.DraftInput{
+		Body:        "Work in progress",
+		MediaIDs:    []string{"12345"},
+		PollOptions: []string{"Yes", "No"},
+		PollDurationMin: 60,
+	})
+	if err != nil {
+		t.Fatalf("CreateDraft plain: %v", err)
+	}
+	dPlain, err = env.svc.UpdateDraft(env.ctx, alice, dPlain.ID, power.DraftInput{
+		Body: "Updated draft body",
+	})
+	if err != nil || dPlain.Body != "Updated draft body" {
+		t.Fatalf("UpdateDraft: %+v, err=%v", dPlain, err)
+	}
+	// Bob cannot update or delete Alice's draft.
+	if _, err := env.svc.UpdateDraft(env.ctx, bob, dPlain.ID, power.DraftInput{Body: "hijack"}); !isAppErr(err, http.StatusNotFound, model.ErrCodeNotFound) {
+		t.Fatalf("expected 404 when bob updates alice draft, got %v", err)
+	}
+	if err := env.svc.DeleteDraft(env.ctx, bob, dPlain.ID); !isAppErr(err, http.StatusNotFound, model.ErrCodeNotFound) {
+		t.Fatalf("expected 404 when bob deletes alice draft, got %v", err)
+	}
+
+	// Future scheduled draft (must NOT publish yet).
+	future := time.Now().UTC().Add(2 * time.Hour)
+	dFuture, err := env.svc.CreateDraft(env.ctx, alice, power.DraftInput{
+		Body:        "Future post",
+		ScheduledAt: &future,
+	})
+	if err != nil {
+		t.Fatalf("CreateDraft future: %v", err)
+	}
+
+	// Due scheduled drafts: create 5 due drafts and publish concurrently from 4 workers to verify SKIP LOCKED!
+	past := time.Now().UTC().Add(-1 * time.Minute)
+	dueIDs := make(map[int64]bool)
+	for i := 0; i < 5; i++ {
+		d, err := env.svc.CreateDraft(env.ctx, alice, power.DraftInput{
+			Body:        fmt.Sprintf("Scheduled post #%d", i),
+			ScheduledAt: &past,
+		})
+		if err != nil {
+			t.Fatalf("CreateDraft due #%d: %v", i, err)
+		}
+		dueIDs[d.ID] = true
+	}
+
+	var (
+		pubMu        sync.Mutex
+		publishedMap = map[int64]int{}
+		totalPub     atomic.Int64
+	)
+	publishFn := func(_ context.Context, d model.PostDraft) (int64, error) {
+		time.Sleep(15 * time.Millisecond) // maximize overlap across goroutines
+		pubMu.Lock()
+		publishedMap[d.ID]++
+		pubMu.Unlock()
+		return env.sf.MustNextID(), nil
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			n, err := env.svc.PublishDueScheduled(env.ctx, publishFn)
+			if err != nil {
+				t.Errorf("concurrent PublishDueScheduled err: %v", err)
+			}
+			totalPub.Add(int64(n))
+		}()
+	}
+	wg.Wait()
+
+	if totalPub.Load() != 5 {
+		t.Fatalf("expected exactly 5 total published across concurrent workers, got %d", totalPub.Load())
+	}
+	for id := range dueIDs {
+		if publishedMap[id] != 1 {
+			t.Fatalf("draft %d published %d times, want exactly 1", id, publishedMap[id])
+		}
+	}
+
+	// ListDrafts should only show dPlain and dFuture (all 5 due drafts are now published).
+	remaining, err := env.svc.ListDrafts(env.ctx, alice)
+	if err != nil {
+		t.Fatalf("ListDrafts: %v", err)
+	}
+	if len(remaining) != 2 {
+		t.Fatalf("expected 2 remaining unpublished drafts, got %d", len(remaining))
+	}
+	if remaining[0].ID != dFuture.ID && remaining[1].ID != dFuture.ID {
+		t.Fatalf("expected future draft %d in remaining drafts", dFuture.ID)
+	}
+
+	// Failing publishFn on one draft must not block another due draft.
+	dFail, err := env.svc.CreateDraft(env.ctx, alice, power.DraftInput{Body: "FAIL_ME", ScheduledAt: &past})
+	if err != nil {
+		t.Fatalf("CreateDraft fail: %v", err)
+	}
+	dOK, err := env.svc.CreateDraft(env.ctx, alice, power.DraftInput{Body: "SUCCEED_ME", ScheduledAt: &past})
+	if err != nil {
+		t.Fatalf("CreateDraft ok: %v", err)
+	}
+	nPub, pubErr := env.svc.PublishDueScheduled(env.ctx, func(_ context.Context, d model.PostDraft) (int64, error) {
+		if d.Body == "FAIL_ME" {
+			return 0, errors.New("simulated error")
+		}
+		return env.sf.MustNextID(), nil
+	})
+	if pubErr == nil {
+		t.Fatalf("expected error from failing draft")
+	}
+	if nPub != 1 {
+		t.Fatalf("expected 1 succeeding draft published despite 1 failure, got %d", nPub)
+	}
+	// Clean up dFail so scheduler test starts clean.
+	if err := env.svc.DeleteDraft(env.ctx, alice, dFail.ID); err != nil {
+		t.Fatalf("DeleteDraft dFail: %v", err)
+	}
+	_ = dOK
+
+	// Test StartScheduler background worker and clean cancellation.
+	dSched, err := env.svc.CreateDraft(env.ctx, alice, power.DraftInput{Body: "Background scheduled", ScheduledAt: &past})
+	if err != nil {
+		t.Fatalf("CreateDraft bg: %v", err)
+	}
+	schedCtx, schedCancel := context.WithCancel(env.ctx)
+	var bgDone atomic.Bool
+	doneCh := env.svc.StartScheduler(schedCtx, 25*time.Millisecond, func(_ context.Context, d model.PostDraft) (int64, error) {
+		if d.ID == dSched.ID {
+			bgDone.Store(true)
+		}
+		return env.sf.MustNextID(), nil
+	})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !bgDone.Load() && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	schedCancel()
+	select {
+	case <-doneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("StartScheduler did not exit promptly after cancel")
+	}
+	if !bgDone.Load() {
+		t.Fatalf("StartScheduler did not publish due draft %d", dSched.ID)
+	}
+}
+
+func TestListsPinningAndListTimeline(t *testing.T) {
+	env := setupPowerEnv(t)
+	alice := env.createUser(t, "alice_list")
+	bob := env.createUser(t, "bob_list")
+	carol := env.createUser(t, "carol_prot", func(o *userOpts) { o.isProtected = true })
+	dave := env.createUser(t, "dave_blk")
+	suspTime := time.Now().UTC()
+	eve := env.createUser(t, "eve_susp", func(o *userOpts) { o.suspendedAt = &suspTime })
+
+	pubList, err := env.svc.CreateList(env.ctx, alice, "Core Devs", "Go and PG engineers", false)
+	if err != nil {
+		t.Fatalf("CreateList public: %v", err)
+	}
+	privList, err := env.svc.CreateList(env.ctx, alice, "Private Watch", "Secret list", true)
+	if err != nil {
+		t.Fatalf("CreateList private: %v", err)
+	}
+
+	// Private visibility enforcement.
+	if _, err := env.svc.GetList(env.ctx, privList.ID, nil); !isAppErr(err, http.StatusForbidden, model.ErrCodeForbidden) {
+		t.Fatalf("expected 403 for guest viewing private list, got %v", err)
+	}
+	if _, err := env.svc.GetList(env.ctx, privList.ID, &bob); !isAppErr(err, http.StatusForbidden, model.ErrCodeForbidden) {
+		t.Fatalf("expected 403 for bob viewing alice's private list, got %v", err)
+	}
+	if got, err := env.svc.GetList(env.ctx, privList.ID, &alice); err != nil || got.ID != privList.ID {
+		t.Fatalf("owner GetList private failed: %+v, err=%v", got, err)
+	}
+
+	// Bob cannot update or delete Alice's list.
+	if _, err := env.svc.UpdateList(env.ctx, bob, pubList.ID, "Hijack", "", false); !isAppErr(err, http.StatusForbidden, model.ErrCodeForbidden) {
+		t.Fatalf("expected 403 for non-owner UpdateList, got %v", err)
+	}
+	if err := env.svc.DeleteList(env.ctx, bob, pubList.ID); !isAppErr(err, http.StatusForbidden, model.ErrCodeForbidden) {
+		t.Fatalf("expected 403 for non-owner DeleteList, got %v", err)
+	}
+
+	// Add/remove members + atomic member_count + idempotency.
+	for _, uid := range []int64{bob, carol, dave, eve} {
+		if err := env.svc.AddListMember(env.ctx, alice, pubList.ID, uid); err != nil {
+			t.Fatalf("AddListMember %d: %v", uid, err)
+		}
+	}
+	// Duplicate add must NOT double-increment member_count.
+	if err := env.svc.AddListMember(env.ctx, alice, pubList.ID, bob); err != nil {
+		t.Fatalf("duplicate AddListMember: %v", err)
+	}
+	gotPub, err := env.svc.GetList(env.ctx, pubList.ID, &alice)
+	if err != nil || gotPub.MemberCount != 4 {
+		t.Fatalf("expected member_count=4, got %+v (err=%v)", gotPub, err)
+	}
+
+	members, err := env.svc.ListMemberIDs(env.ctx, pubList.ID, &bob)
+	if err != nil || len(members) != 4 {
+		t.Fatalf("expected 4 member IDs, got %v (err=%v)", members, err)
+	}
+
+	// Create posts across members to test timeline filtering.
+	pBob1 := env.createPost(t, bob, "Bob post 1")
+	pCarol := env.createPost(t, carol, "Carol protected post")
+	pDave := env.createPost(t, dave, "Dave blocked post")
+	_ = env.createPost(t, eve, "Eve suspended post")
+	pBobDel := env.createPost(t, bob, "Bob deleted post")
+	pBob2 := env.createPost(t, bob, "Bob post 2")
+	if _, err := env.pool.Exec(env.ctx, `UPDATE posts SET deleted_at = NOW() WHERE id = $1`, pBobDel); err != nil {
+		t.Fatalf("soft-delete pBobDel: %v", err)
+	}
+
+	// Dave blocks Alice (reverse block direction!).
+	env.addFlockEdge(t, dave, alice, model.EdgeBlock, model.EdgeStateNormal)
+
+	// Guest sees only live, non-suspended, non-protected posts: [pBob2, pDave, pBob1].
+	guestIDs, _, _, err := env.svc.GetListTimelinePostIDs(env.ctx, pubList.ID, nil, 0, 10)
+	if err != nil {
+		t.Fatalf("GetListTimelinePostIDs guest: %v", err)
+	}
+	wantGuest := []int64{pBob2, pDave, pBob1}
+	if !equalInt64Slice(guestIDs, wantGuest) {
+		t.Fatalf("guest timeline = %v, want %v", guestIDs, wantGuest)
+	}
+
+	// Alice (blocked by Dave, not following protected Carol) sees only [pBob2, pBob1].
+	aliceIDs, _, _, err := env.svc.GetListTimelinePostIDs(env.ctx, pubList.ID, &alice, 0, 10)
+	if err != nil {
+		t.Fatalf("GetListTimelinePostIDs alice before follow: %v", err)
+	}
+	wantAliceBefore := []int64{pBob2, pBob1}
+	if !equalInt64Slice(aliceIDs, wantAliceBefore) {
+		t.Fatalf("alice timeline before follow = %v, want %v", aliceIDs, wantAliceBefore)
+	}
+
+	// Once Alice follows protected Carol, Carol's post appears strictly in Snowflake ID DESC order!
+	env.addFlockEdge(t, alice, carol, model.EdgeFollow, model.EdgeStateNormal)
+	aliceIDsAfter, nextCur, hasMore, err := env.svc.GetListTimelinePostIDs(env.ctx, pubList.ID, &alice, 0, 2)
+	if err != nil {
+		t.Fatalf("GetListTimelinePostIDs alice after follow page1: %v", err)
+	}
+	if !hasMore || !equalInt64Slice(aliceIDsAfter, []int64{pBob2, pCarol}) || nextCur != pCarol {
+		t.Fatalf("alice page1 = %v nextCur=%d hasMore=%v, want [%d %d]", aliceIDsAfter, nextCur, hasMore, pBob2, pCarol)
+	}
+	alicePage2, _, hasMore2, err := env.svc.GetListTimelinePostIDs(env.ctx, pubList.ID, &alice, nextCur, 2)
+	if err != nil || hasMore2 || !equalInt64Slice(alicePage2, []int64{pBob1}) {
+		t.Fatalf("alice page2 = %v hasMore=%v err=%v, want [%d]", alicePage2, hasMore2, err, pBob1)
+	}
+
+	// RemoveListMember atomically decrements member_count.
+	if err := env.svc.RemoveListMember(env.ctx, alice, pubList.ID, eve); err != nil {
+		t.Fatalf("RemoveListMember: %v", err)
+	}
+	gotPub, err = env.svc.GetList(env.ctx, pubList.ID, &alice)
+	if err != nil || gotPub.MemberCount != 3 {
+		t.Fatalf("expected member_count=3 after remove, got %+v (err=%v)", gotPub, err)
+	}
+
+	// Pinning: Bob cannot pin Alice's private list.
+	if err := env.svc.PinList(env.ctx, bob, privList.ID); !isAppErr(err, http.StatusForbidden, model.ErrCodeForbidden) {
+		t.Fatalf("expected 403 pinning another user's private list, got %v", err)
+	}
+	// Bob pins Alice's public list; ListUserLists annotates IsPinned for Bob and hides private list.
+	if err := env.svc.PinList(env.ctx, bob, pubList.ID); err != nil {
+		t.Fatalf("Bob PinList public: %v", err)
+	}
+	bobViewLists, err := env.svc.ListUserLists(env.ctx, alice, &bob)
+	if err != nil || len(bobViewLists) != 1 || !bobViewLists[0].IsPinned {
+		t.Fatalf("expected Bob to see 1 public pinned list, got %+v (err=%v)", bobViewLists, err)
+	}
+
+	// Alice pins 5 lists -> 6th pin rejected!
+	extraLists := make([]*model.UserList, 0, 6)
+	extraLists = append(extraLists, pubList, privList)
+	for i := 0; i < 4; i++ {
+		l, err := env.svc.CreateList(env.ctx, alice, fmt.Sprintf("Extra %d", i), "", false)
+		if err != nil {
+			t.Fatalf("CreateList extra %d: %v", i, err)
+		}
+		extraLists = append(extraLists, l)
+	}
+	for i := 0; i < 5; i++ {
+		if err := env.svc.PinList(env.ctx, alice, extraLists[i].ID); err != nil {
+			t.Fatalf("PinList #%d: %v", i, err)
+		}
+	}
+	// Re-pinning an already pinned list is idempotent even at cap 5.
+	if err := env.svc.PinList(env.ctx, alice, extraLists[0].ID); err != nil {
+		t.Fatalf("idempotent re-pin at cap: %v", err)
+	}
+	// 6th distinct list must fail with 422.
+	if err := env.svc.PinList(env.ctx, alice, extraLists[5].ID); !isAppErr(err, http.StatusUnprocessableEntity, model.ErrCodeValidationError) {
+		t.Fatalf("expected 422 on 6th pinned list, got %v", err)
+	}
+
+	pinned, err := env.svc.ListPinnedLists(env.ctx, alice)
+	if err != nil || len(pinned) != 5 {
+		t.Fatalf("expected 5 pinned lists, got %d (err=%v)", len(pinned), err)
+	}
+
+	// Making pubList private prunes Bob's pin on pubList.
+	if _, err := env.svc.UpdateList(env.ctx, alice, pubList.ID, "Core Devs Private", "Now private", true); err != nil {
+		t.Fatalf("UpdateList to private: %v", err)
+	}
+	bobPinned, err := env.svc.ListPinnedLists(env.ctx, bob)
+	if err != nil || len(bobPinned) != 0 {
+		t.Fatalf("expected Bob's pin pruned after list became private, got %+v (err=%v)", bobPinned, err)
+	}
+
+	// Unpinning allows pinning the 6th list.
+	if err := env.svc.UnpinList(env.ctx, alice, extraLists[4].ID); err != nil {
+		t.Fatalf("UnpinList: %v", err)
+	}
+	if err := env.svc.PinList(env.ctx, alice, extraLists[5].ID); err != nil {
+		t.Fatalf("PinList after unpin: %v", err)
+	}
+
+	// DeleteList cleans up.
+	if err := env.svc.DeleteList(env.ctx, alice, extraLists[5].ID); err != nil {
+		t.Fatalf("DeleteList: %v", err)
+	}
+}
+
+func TestStarterPacks(t *testing.T) {
+	env := setupPowerEnv(t)
+	alice := env.createUser(t, "alice_sp")
+	bob := env.createUser(t, "bob_sp")
+	carol := env.createUser(t, "carol_sp")
+
+	// First pack gets clean slug "go-systems".
+	p1, err := env.svc.CreateStarterPack(env.ctx, alice, "Go & Systems!", "Low-level builders", []int64{bob, bob, carol})
+	if err != nil {
+		t.Fatalf("CreateStarterPack p1: %v", err)
+	}
+	if p1.Slug != "go-systems" {
+		t.Fatalf("expected slug 'go-systems', got %q", p1.Slug)
+	}
+	if p1.MemberCount != 2 {
+		t.Fatalf("expected deduplicated member_count=2, got %d", p1.MemberCount)
+	}
+
+	// Second pack with same name gets unique collision-free slug.
+	p2, err := env.svc.CreateStarterPack(env.ctx, bob, "Go & Systems!", "Another bundle", nil)
+	if err != nil {
+		t.Fatalf("CreateStarterPack p2 collision: %v", err)
+	}
+	if p2.Slug == p1.Slug || !strings.HasPrefix(p2.Slug, "go-systems-") {
+		t.Fatalf("expected suffixed unique slug for p2, got %q", p2.Slug)
+	}
+
+	// GetStarterPack by slug.
+	gotPack, memberIDs, err := env.svc.GetStarterPack(env.ctx, p1.Slug)
+	if err != nil {
+		t.Fatalf("GetStarterPack: %v", err)
+	}
+	if gotPack.ID != p1.ID || len(memberIDs) != 2 {
+		t.Fatalf("GetStarterPack mismatch: pack=%+v members=%v", gotPack, memberIDs)
+	}
+
+	// ListStarterPacks returns newest first (p2, p1).
+	packs, err := env.svc.ListStarterPacks(env.ctx, 10)
+	if err != nil || len(packs) != 2 || packs[0].ID != p2.ID || packs[1].ID != p1.ID {
+		t.Fatalf("ListStarterPacks order mismatch: %+v (err=%v)", packs, err)
+	}
+
+	// Non-owner cannot add/remove/delete.
+	if err := env.svc.AddStarterPackMember(env.ctx, bob, p1.ID, alice); !isAppErr(err, http.StatusForbidden, model.ErrCodeForbidden) {
+		t.Fatalf("expected 403 for non-owner AddStarterPackMember, got %v", err)
+	}
+	if err := env.svc.AddStarterPackMember(env.ctx, alice, p1.ID, alice); err != nil {
+		t.Fatalf("AddStarterPackMember: %v", err)
+	}
+	if err := env.svc.RemoveStarterPackMember(env.ctx, alice, p1.ID, carol); err != nil {
+		t.Fatalf("RemoveStarterPackMember: %v", err)
+	}
+	gotPack, memberIDs, err = env.svc.GetStarterPack(env.ctx, p1.Slug)
+	if err != nil || gotPack.MemberCount != 2 || len(memberIDs) != 2 {
+		t.Fatalf("after add+remove expected member_count=2, got pack=%+v members=%v (err=%v)", gotPack, memberIDs, err)
+	}
+
+	if err := env.svc.DeleteStarterPack(env.ctx, bob, p1.ID); !isAppErr(err, http.StatusForbidden, model.ErrCodeForbidden) {
+		t.Fatalf("expected 403 for non-owner DeleteStarterPack, got %v", err)
+	}
+	if err := env.svc.DeleteStarterPack(env.ctx, alice, p1.ID); err != nil {
+		t.Fatalf("DeleteStarterPack: %v", err)
+	}
+	if _, _, err := env.svc.GetStarterPack(env.ctx, p1.Slug); !isAppErr(err, http.StatusNotFound, model.ErrCodeNotFound) {
+		t.Fatalf("expected 404 after delete, got %v", err)
+	}
+}
+
+func TestTimelineMarkers(t *testing.T) {
+	env := setupPowerEnv(t)
+	alice := env.createUser(t, "alice_mk")
+
+	// Missing marker returns (nil, nil).
+	m, err := env.svc.GetMarker(env.ctx, alice, "following")
+	if err != nil || m != nil {
+		t.Fatalf("expected (nil, nil) for unset marker, got (%+v, %v)", m, err)
+	}
+
+	// Invalid feed keys rejected.
+	for _, bad := range []string{"", "home", "list:", "list:abc", "list:-5", "list:0", "list:0123", strings.Repeat("a", 33)} {
+		if _, err := env.svc.UpsertMarker(env.ctx, alice, bad, 100); !isAppErr(err, http.StatusUnprocessableEntity, model.ErrCodeValidationError) {
+			t.Fatalf("expected validation error for feedKey %q, got %v", bad, err)
+		}
+	}
+	if _, err := env.svc.UpsertMarker(env.ctx, alice, "latest", 0); !isAppErr(err, http.StatusUnprocessableEntity, model.ErrCodeValidationError) {
+		t.Fatalf("expected validation error for postID=0, got %v", err)
+	}
+
+	// Upsert following, latest, and list:<id>.
+	m1, err := env.svc.UpsertMarker(env.ctx, alice, "FOLLOWING", 1001)
+	if err != nil || m1.FeedKey != "following" || m1.LastReadPostID != 1001 {
+		t.Fatalf("UpsertMarker following: %+v, err=%v", m1, err)
+	}
+	m2, err := env.svc.UpsertMarker(env.ctx, alice, "following", 2002)
+	if err != nil || m2.LastReadPostID != 2002 {
+		t.Fatalf("UpsertMarker update: %+v, err=%v", m2, err)
+	}
+	got, err := env.svc.GetMarker(env.ctx, alice, "following")
+	if err != nil || got == nil || got.LastReadPostID != 2002 {
+		t.Fatalf("GetMarker after update: %+v, err=%v", got, err)
+	}
+
+	mList, err := env.svc.UpsertMarker(env.ctx, alice, "list:987654321", 5555)
+	if err != nil || mList.FeedKey != "list:987654321" || mList.LastReadPostID != 5555 {
+		t.Fatalf("UpsertMarker list:<id>: %+v, err=%v", mList, err)
+	}
+}
+
+func TestAccountExportAndAutoDelete(t *testing.T) {
+	env := setupPowerEnv(t)
+	us := "US"
+	alice := env.createUser(t, "alice_exp", func(o *userOpts) {
+		o.bio = "Export bio"
+		o.originCountry = &us
+		o.isProtected = true
+		o.dmPolicy = model.DMPolicyFollowing
+		o.autoDeleteDays = 30
+		o.totpEnabled = true
+	})
+	bob := env.createUser(t, "bob_exp", func(o *userOpts) {
+		o.autoDeleteDays = 0
+	})
+
+	// Set custom instance name.
+	if _, err := env.pool.Exec(env.ctx, `UPDATE instance_settings SET instance_name = 'Tersewire HQ' WHERE id = 1`); err != nil {
+		t.Fatalf("update instance_name: %v", err)
+	}
+
+	now := time.Now().UTC()
+	pOldPinned := env.createPost(t, alice, "Pinned old post (60d)", now.Add(-60*24*time.Hour))
+	pOld1 := env.createPost(t, alice, "Old post 1 (45d)", now.Add(-45*24*time.Hour))
+	pOld2 := env.createPost(t, alice, "Old post 2 (90d)", now.Add(-90*24*time.Hour))
+	pRecent := env.createPost(t, alice, "Recent post (2d)", now.Add(-2*24*time.Hour))
+	pBobOld := env.createPost(t, bob, "Bob 400d old post", now.Add(-400*24*time.Hour))
+
+	// Pin pOldPinned on Alice.
+	if _, err := env.pool.Exec(env.ctx, `UPDATE users SET pinned_post_id = $1 WHERE id = $2`, pOldPinned, alice); err != nil {
+		t.Fatalf("set pinned_post_id: %v", err)
+	}
+
+	// Attach media to pRecent.
+	mediaID := env.sf.MustNextID()
+	if _, err := env.pool.Exec(env.ctx, `
+		INSERT INTO media (id, owner_id, storage_key, mime_type, width, height, size_bytes, alt_text)
+		VALUES ($1, $2, 'photo.jpg', 'image/jpeg', 800, 600, 12345, 'A test photo')
+	`, mediaID, alice); err != nil {
+		t.Fatalf("insert media: %v", err)
+	}
+	if _, err := env.pool.Exec(env.ctx, `
+		INSERT INTO post_media (post_id, media_id, position) VALUES ($1, $2, 0)
+	`, pRecent, mediaID); err != nil {
+		t.Fatalf("insert post_media: %v", err)
+	}
+
+	// Social graph, likes, bookmarks, folder, list, muted word.
+	env.addFlockEdge(t, alice, bob, model.EdgeFollow, model.EdgeStateNormal)
+	env.addFlockEdge(t, bob, alice, model.EdgeFollow, model.EdgeStateNormal)
+	if _, err := env.pool.Exec(env.ctx, `INSERT INTO likes (user_id, post_id) VALUES ($1, $2)`, alice, pRecent); err != nil {
+		t.Fatalf("insert like: %v", err)
+	}
+	env.addBookmark(t, alice, pBobOld)
+	folder, err := env.svc.CreateBookmarkFolder(env.ctx, alice, "Saved")
+	if err != nil {
+		t.Fatalf("CreateBookmarkFolder: %v", err)
+	}
+	if err := env.svc.AssignBookmarkFolder(env.ctx, alice, pBobOld, &folder.ID); err != nil {
+		t.Fatalf("AssignBookmarkFolder: %v", err)
+	}
+	if _, err := env.svc.CreateList(env.ctx, alice, "My Friends", "Close circle", true); err != nil {
+		t.Fatalf("CreateList: %v", err)
+	}
+	if _, err := env.svc.AddMutedWord(env.ctx, alice, "spoilers", model.MutedWordMatchContains, model.MutedWordScopeBoth, 0); err != nil {
+		t.Fatalf("AddMutedWord: %v", err)
+	}
+
+	// Export account data and verify full fidelity & JSON serialization.
+	exp, err := env.svc.ExportAccountData(env.ctx, alice)
+	if err != nil {
+		t.Fatalf("ExportAccountData: %v", err)
+	}
+	if exp.Instance != "Tersewire HQ" {
+		t.Fatalf("expected Instance 'Tersewire HQ', got %q", exp.Instance)
+	}
+	if exp.User == nil || exp.User.Handle != "alice_exp" || exp.User.OriginCountry != "US" || !exp.User.IsProtected || exp.User.AutoDeleteDays != 30 || !exp.User.TOTPEnabled {
+		t.Fatalf("unexpected exported user: %+v", exp.User)
+	}
+	if len(exp.Posts) != 4 {
+		t.Fatalf("expected 4 live authored posts, got %d", len(exp.Posts))
+	}
+	// Check media & flags on exported posts.
+	foundPinned, foundMediaLiked := false, false
+	for _, p := range exp.Posts {
+		if p.ID == pOldPinned && p.IsPinned {
+			foundPinned = true
+		}
+		if p.ID == pRecent && p.Liked && len(p.Media) == 1 && p.Media[0].URL == "/media/photo.jpg" {
+			foundMediaLiked = true
+		}
+	}
+	if !foundPinned || !foundMediaLiked {
+		t.Fatalf("expected pinned=%v and media+liked=%v on exported posts", foundPinned, foundMediaLiked)
+	}
+	if len(exp.Following) != 1 || exp.Following[0] != "bob_exp" {
+		t.Fatalf("unexpected following export: %v", exp.Following)
+	}
+	if len(exp.Followers) != 1 || exp.Followers[0] != "bob_exp" {
+		t.Fatalf("unexpected followers export: %v", exp.Followers)
+	}
+	if len(exp.Bookmarks) != 1 || exp.Bookmarks[0].ID != pBobOld || !exp.Bookmarks[0].Bookmarked {
+		t.Fatalf("unexpected bookmarks export: %+v", exp.Bookmarks)
+	}
+	if len(exp.BookmarkFolders) != 1 || exp.BookmarkFolders[0].ItemCount != 1 {
+		t.Fatalf("unexpected bookmark folders export: %+v", exp.BookmarkFolders)
+	}
+	if len(exp.Lists) != 1 || len(exp.MutedWords) != 1 {
+		t.Fatalf("unexpected lists/muted_words counts: %d/%d", len(exp.Lists), len(exp.MutedWords))
+	}
+	rawJSON, err := json.Marshal(exp)
+	if err != nil || strings.Contains(string(rawJSON), "password_hash") || strings.Contains(string(rawJSON), "totp_secret") {
+		t.Fatalf("export JSON marshal failed or leaked secret: err=%v", err)
+	}
+
+	// Nonexistent user export -> 404.
+	if _, err := env.svc.ExportAccountData(env.ctx, 999999999); !isAppErr(err, http.StatusNotFound, model.ErrCodeNotFound) {
+		t.Fatalf("expected 404 for unknown user export, got %v", err)
+	}
+
+	// RunAutoDelete: should soft-delete pOld1 and pOld2 ONLY (preserving pOldPinned, pRecent, and pBobOld).
+	deleted, err := env.svc.RunAutoDelete(env.ctx)
+	if err != nil {
+		t.Fatalf("RunAutoDelete: %v", err)
+	}
+	if deleted != 2 {
+		t.Fatalf("expected 2 auto-deleted posts, got %d", deleted)
+	}
+
+	// Verify DB state: pOld1 & pOld2 deleted; pOldPinned, pRecent, pBobOld live.
+	var liveCount int
+	if err := env.pool.QueryRow(env.ctx, `SELECT COUNT(*) FROM posts WHERE author_id = $1 AND deleted_at IS NULL`, alice).Scan(&liveCount); err != nil {
+		t.Fatalf("count alice live posts: %v", err)
+	}
+	if liveCount != 2 {
+		t.Fatalf("expected 2 live posts for alice (pinned + recent), got %d", liveCount)
+	}
+	var pinnedDeletedAt *time.Time
+	if err := env.pool.QueryRow(env.ctx, `SELECT deleted_at FROM posts WHERE id = $1`, pOldPinned).Scan(&pinnedDeletedAt); err != nil || pinnedDeletedAt != nil {
+		t.Fatalf("pinned post must NEVER be auto-deleted: deleted_at=%v err=%v", pinnedDeletedAt, err)
+	}
+	var old1DeletedAt, old2DeletedAt *time.Time
+	_ = env.pool.QueryRow(env.ctx, `SELECT deleted_at FROM posts WHERE id = $1`, pOld1).Scan(&old1DeletedAt)
+	_ = env.pool.QueryRow(env.ctx, `SELECT deleted_at FROM posts WHERE id = $1`, pOld2).Scan(&old2DeletedAt)
+	if old1DeletedAt == nil || old2DeletedAt == nil {
+		t.Fatalf("expected old unpinned posts soft-deleted: old1=%v old2=%v", old1DeletedAt, old2DeletedAt)
+	}
+
+	// Verify users.post_count decremented from 4 -> 2 for Alice, unchanged (1) for Bob.
+	var alicePostCount, bobPostCount int
+	_ = env.pool.QueryRow(env.ctx, `SELECT post_count FROM users WHERE id = $1`, alice).Scan(&alicePostCount)
+	_ = env.pool.QueryRow(env.ctx, `SELECT post_count FROM users WHERE id = $1`, bob).Scan(&bobPostCount)
+	if alicePostCount != 2 || bobPostCount != 1 {
+		t.Fatalf("unexpected post_counts after auto-delete: alice=%d (want 2), bob=%d (want 1)", alicePostCount, bobPostCount)
+	}
+
+	// Second RunAutoDelete is idempotent (0 deleted).
+	deleted2, err := env.svc.RunAutoDelete(env.ctx)
+	if err != nil || deleted2 != 0 {
+		t.Fatalf("expected 0 on second RunAutoDelete, got %d (err=%v)", deleted2, err)
+	}
+
+	// StartAutoDeleteWorker picks up a newly inserted old post and exits cleanly on cancel.
+	pOld3 := env.createPost(t, alice, "Old post 3 for worker", now.Add(-40*24*time.Hour))
+	workerCtx, workerCancel := context.WithCancel(env.ctx)
+	doneCh := env.svc.StartAutoDeleteWorker(workerCtx, 25*time.Millisecond)
+
+	deadline := time.Now().Add(2 * time.Second)
+	var old3DeletedAt *time.Time
+	for time.Now().Before(deadline) {
+		_ = env.pool.QueryRow(env.ctx, `SELECT deleted_at FROM posts WHERE id = $1`, pOld3).Scan(&old3DeletedAt)
+		if old3DeletedAt != nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	workerCancel()
+	select {
+	case <-doneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("StartAutoDeleteWorker did not exit promptly after cancel")
+	}
+	if old3DeletedAt == nil {
+		t.Fatalf("StartAutoDeleteWorker did not soft-delete eligible post %d", pOld3)
+	}
+}
+
+func equalInt64Slice(a, b []int64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}

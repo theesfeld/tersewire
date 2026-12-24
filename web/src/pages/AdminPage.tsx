@@ -5,6 +5,7 @@ import { ArrowLeftIcon } from '../components/Icons';
 import { AccountsSection } from '../components/admin/AccountsSection';
 import { AdminErrorBanner } from '../components/admin/AdminPrimitives';
 import { ContentMediaSection } from '../components/admin/ContentMediaSection';
+import { GeoIPFeaturesSection } from '../components/admin/GeoIPFeaturesSection';
 import { IdentitySection } from '../components/admin/IdentitySection';
 import { ModerationQueueSection } from '../components/admin/ModerationQueueSection';
 import { NetworkSection } from '../components/admin/NetworkSection';
@@ -24,6 +25,7 @@ type AdminTab =
   | 'registration'
   | 'timeline'
   | 'security'
+  | 'geoip'
   | 'moderation'
   | 'accounts'
   | 'smtp-audit';
@@ -36,18 +38,39 @@ const ALL_ADMIN_TABS: ReadonlyArray<{ id: AdminTab; label: string; staffAllowed?
   { id: 'registration', label: 'Registration' },
   { id: 'timeline', label: 'Timeline' },
   { id: 'security', label: 'Security' },
+  { id: 'geoip', label: 'GeoIP & Features' },
   { id: 'moderation', label: 'Moderation', staffAllowed: true },
   { id: 'accounts', label: 'Accounts' },
   { id: 'smtp-audit', label: 'SMTP & Audit' },
 ];
+
+function GlobeTabIcon({ size = 15 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      className="shrink-0"
+    >
+      <circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth={1.9} />
+      <path
+        d="M3.5 9h17M3.5 15h17M12 3a13.5 13.5 0 0 1 0 18M12 3a13.5 13.5 0 0 0 0 18"
+        stroke="currentColor"
+        strokeWidth={1.65}
+      />
+    </svg>
+  );
+}
 
 function isValidAdminTab(raw: string | null): raw is AdminTab {
   return Boolean(raw && ALL_ADMIN_TABS.some((t) => t.id === raw));
 }
 
 /**
- * 10-Section Superadmin Control Panel & Moderation Console (`/admin`).
- * - Accessible to `superadmin` (all 10 sections) and `moderator` (Moderation Queue only).
+ * 11-Section Superadmin Control Panel & Moderation Console (`/admin`).
+ * - Accessible to `superadmin` (all 11 sections) and `moderator` (Moderation Queue only).
  * - Strictly operational telemetry (zero user reach/engagement analytics, zero public badges).
  */
 export function AdminPage() {
@@ -231,6 +254,7 @@ export function AdminPage() {
       activeTab === 'registration' ||
       activeTab === 'timeline' ||
       activeTab === 'security' ||
+      activeTab === 'geoip' ||
       activeTab === 'smtp-audit');
 
   return (
@@ -255,7 +279,7 @@ export function AdminPage() {
         </div>
       </div>
 
-      {/* Horizontal Scrollable 10-Section Tab Bar */}
+      {/* Horizontal Scrollable 11-Section Tab Bar */}
       <nav
         aria-label="Administration sections"
         className="border-b border-[var(--border-primary)] bg-[var(--bg-primary)]"
@@ -280,6 +304,7 @@ export function AdminPage() {
                     : 'font-medium text-[var(--text-secondary)]'
                 }`}
               >
+                {item.id === 'geoip' && <GlobeTabIcon size={15} />}
                 <span>{item.label}</span>
                 {showReportBadge && (
                   <span className="tw-nums rounded-full bg-[var(--danger)] px-1.5 py-0.5 text-[10px] font-extrabold leading-none text-white">
@@ -351,6 +376,14 @@ export function AdminPage() {
 
           {activeTab === 'security' && isSuperadmin && settings && (
             <SecurityRateLimitsSection settings={settings} onSaved={handleSettingsSaved} />
+          )}
+
+          {activeTab === 'geoip' && isSuperadmin && settings && (
+            <GeoIPFeaturesSection
+              settings={settings}
+              config={config}
+              onSaved={handleSettingsSaved}
+            />
           )}
 
           {activeTab === 'moderation' && (

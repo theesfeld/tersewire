@@ -713,3 +713,241 @@ export function MoonIcon({ size = 18, ...props }: IconProps) {
     </svg>
   );
 }
+
+/* ============================================================================
+ * Tersewire v2 Navigation & Feature Icons (Pure Local Inline SVGs)
+ * ============================================================================ */
+
+export function MessagesIcon({ size = 26, active = false, ...props }: IconProps) {
+  if (active) {
+    return (
+      <svg {...baseProps(size, props)}>
+        <path
+          d="M3.75 5.25A2.25 2.25 0 0 1 6 3h12a2.25 2.25 0 0 1 2.25 2.25v.68l-8.25 5.5-8.25-5.5v-.68Z"
+          fill="currentColor"
+        />
+        <path
+          d="M3.75 8.18v10.57A2.25 2.25 0 0 0 6 21h12a2.25 2.25 0 0 0 2.25-2.25V8.18l-7.7 5.13a1 1 0 0 1-1.1 0l-7.7-5.13Z"
+          fill="currentColor"
+        />
+      </svg>
+    );
+  }
+  return (
+    <svg {...baseProps(size, props)}>
+      <rect
+        x="3.25"
+        y="4.5"
+        width="17.5"
+        height="15"
+        rx="2.25"
+        stroke="currentColor"
+        strokeWidth={1.9}
+      />
+      <path
+        d="m4 6.5 8 5.5 8-5.5"
+        stroke="currentColor"
+        strokeWidth={1.9}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+export function ListsIcon({ size = 26, active = false, ...props }: IconProps) {
+  if (active) {
+    return (
+      <svg {...baseProps(size, props)}>
+        <path
+          fillRule="evenodd"
+          clipRule="evenodd"
+          d="M5.75 3A2.75 2.75 0 0 0 3 5.75v12.5A2.75 2.75 0 0 0 5.75 21h12.5A2.75 2.75 0 0 0 21 18.25V5.75A2.75 2.75 0 0 0 18.25 3H5.75ZM7 8a1 1 0 0 1 1-1h8a1 1 0 1 1 0 2H8a1 1 0 0 1-1-1Zm0 4a1 1 0 0 1 1-1h8a1 1 0 1 1 0 2H8a1 1 0 0 1-1-1Zm1 3a1 1 0 1 0 0 2h5a1 1 0 1 0 0-2H8Z"
+          fill="currentColor"
+        />
+      </svg>
+    );
+  }
+  return (
+    <svg {...baseProps(size, props)}>
+      <rect
+        x="3.75"
+        y="3.75"
+        width="16.5"
+        height="16.5"
+        rx="2.5"
+        stroke="currentColor"
+        strokeWidth={1.9}
+      />
+      <path
+        d="M8 8.5h8M8 12h8M8 15.5h5"
+        stroke="currentColor"
+        strokeWidth={1.9}
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+export function StarterPacksIcon({ size = 26, active = false, ...props }: IconProps) {
+  if (active) {
+    return (
+      <svg {...baseProps(size, props)}>
+        <circle cx="9.25" cy="7.75" r="3.5" fill="currentColor" />
+        <path
+          d="M2.5 19.25c0-3.25 2.95-5.75 6.75-5.75s6.75 2.5 6.75 5.75c0 .55-.45 1-1 1H3.5c-.55 0-1-.45-1-1Z"
+          fill="currentColor"
+        />
+        <circle cx="16.5" cy="8.75" r="2.75" fill="currentColor" />
+        <path
+          d="M16.25 13.75c2.95.15 5.25 2.2 5.25 5 0 .55-.45 1-1 1h-3.1c.07-.32.1-.66.1-1 0-1.97-.76-3.71-2.01-4.96.25-.03.5-.04.76-.04Z"
+          fill="currentColor"
+        />
+      </svg>
+    );
+  }
+  return (
+    <svg {...baseProps(size, props)}>
+      <circle cx="9" cy="8" r="3.25" stroke="currentColor" strokeWidth={1.9} />
+      <path
+        d="M3 19.5c0-3.1 2.7-5.5 6-5.5s6 2.4 6 5.5"
+        stroke="currentColor"
+        strokeWidth={1.9}
+        strokeLinecap="round"
+      />
+      <circle cx="16.5" cy="9" r="2.5" stroke="currentColor" strokeWidth={1.8} />
+      <path
+        d="M16.75 14.25c2.5.25 4.25 2.1 4.25 4.75"
+        stroke="currentColor"
+        strokeWidth={1.8}
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+export function DraftsIcon({ size = 26, active = false, ...props }: IconProps) {
+  if (active) {
+    return (
+      <svg {...baseProps(size, props)}>
+        <path
+          fillRule="evenodd"
+          clipRule="evenodd"
+          d="M6.25 2.5A2.25 2.25 0 0 0 4 4.75v14.5A2.25 2.25 0 0 0 6.25 21.5h11.5A2.25 2.25 0 0 0 20 19.25V8.62a1.5 1.5 0 0 0-.44-1.06l-4.62-4.62a1.5 1.5 0 0 0-1.06-.44H6.25ZM8 10.5a1 1 0 0 1 1-1h6a1 1 0 1 1 0 2H9a1 1 0 0 1-1-1Zm0 3.75a1 1 0 0 1 1-1h6a1 1 0 1 1 0 2H9a1 1 0 0 1-1-1ZM9 17a1 1 0 1 0 0 2h3.5a1 1 0 1 0 0-2H9Z"
+          fill="currentColor"
+        />
+      </svg>
+    );
+  }
+  return (
+    <svg {...baseProps(size, props)}>
+      <path
+        d="M6.5 3.25h7.25L19 8.5v11.25a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 19.75V4.75a1.5 1.5 0 0 1 1.5-1.5Z"
+        stroke="currentColor"
+        strokeWidth={1.9}
+        strokeLinejoin="round"
+      />
+      <path
+        d="M13.5 3.5v5.25H18.75M8.5 12h7M8.5 15.5h5"
+        stroke="currentColor"
+        strokeWidth={1.85}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+export function LockIcon({ size = 16, ...props }: IconProps) {
+  return (
+    <svg {...baseProps(size, props)}>
+      <rect
+        x="4.5"
+        y="10.5"
+        width="15"
+        height="10"
+        rx="2.25"
+        stroke="currentColor"
+        strokeWidth={1.85}
+      />
+      <path
+        d="M8 10.5V7.75a4 4 0 1 1 8 0v2.75"
+        stroke="currentColor"
+        strokeWidth={1.85}
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+export function PinIcon({ size = 16, active = false, ...props }: IconProps) {
+  return (
+    <svg {...baseProps(size, props)}>
+      <path
+        d="M15 4.5 19.5 9l-2 2-1.5-.5-3.5 3.5.5 3-1.5 1.5-3.25-3.25L4 19.5l4.25-4.25L5 12l1.5-1.5 3 .5 3.5-3.5-.5-1.5 2.5-1.5Z"
+        fill={active ? 'currentColor' : 'none'}
+        stroke="currentColor"
+        strokeWidth={1.8}
+        strokeLinejoin="round"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+export function RssIcon({ size = 16, ...props }: IconProps) {
+  return (
+    <svg {...baseProps(size, props)}>
+      <path
+        d="M5 11a8 8 0 0 1 8 8M5 5a14 14 0 0 1 14 14"
+        stroke="currentColor"
+        strokeWidth={2}
+        strokeLinecap="round"
+      />
+      <circle cx="6.25" cy="17.75" r="1.75" fill="currentColor" />
+    </svg>
+  );
+}
+
+export function SendIcon({ size = 18, ...props }: IconProps) {
+  return (
+    <svg {...baseProps(size, props)}>
+      <path
+        d="M21 3 10 14M21 3l-6.5 18-4.5-7-7-4.5L21 3Z"
+        stroke="currentColor"
+        strokeWidth={1.85}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+export function EditIcon({ size = 16, ...props }: IconProps) {
+  return (
+    <svg {...baseProps(size, props)}>
+      <path
+        d="M15.23 3.77a2.25 2.25 0 0 1 3.18 3.18L8.25 17.1 4 18.25l1.15-4.25L15.23 3.77Z"
+        stroke="currentColor"
+        strokeWidth={1.8}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+export function UserPlusIcon({ size = 16, ...props }: IconProps) {
+  return (
+    <svg {...baseProps(size, props)}>
+      <circle cx="9.5" cy="7.5" r="3.25" stroke="currentColor" strokeWidth={1.85} />
+      <path
+        d="M3.5 19.5c0-3.1 2.7-5.5 6-5.5s6 2.4 6 5.5M19 8v6M16 11h6"
+        stroke="currentColor"
+        strokeWidth={1.85}
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+

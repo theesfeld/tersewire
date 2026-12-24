@@ -11,10 +11,17 @@ import type {
   ServerConfig,
   ThemeMode,
   User,
+  UserList,
 } from '../types/api';
 
 export type FontSize = FontSizeMode;
 export type FeedKey = 'following' | 'latest';
+
+export interface LoginResult {
+  requires2FA: boolean;
+  challengeToken?: string;
+  user?: User;
+}
 
 export interface AuthModalState {
   open: boolean;
@@ -72,6 +79,14 @@ export const DEFAULT_SERVER_CONFIG: ServerConfig = {
   contact_email: '',
   has_rules: false,
   bootstrap_mode: false,
+  show_account_country_tag: false,
+  enable_post_editing: true,
+  post_edit_window_min: 15,
+  enable_polls: true,
+  enable_2fa: true,
+  enable_protected_accounts: true,
+  enable_rss: true,
+  enable_dms: true,
 };
 
 function applyDocumentTitle(cfg: ServerConfig): void {
@@ -193,6 +208,23 @@ function mergeUser(existing: User | undefined, incoming: User): User {
   return {
     ...existing,
     ...incoming,
+    origin_country:
+      incoming.origin_country !== undefined ? incoming.origin_country : existing.origin_country,
+    is_protected:
+      incoming.is_protected !== undefined ? incoming.is_protected : existing.is_protected,
+    follow_request_pending:
+      incoming.follow_request_pending !== undefined
+        ? incoming.follow_request_pending
+        : existing.follow_request_pending,
+    pinned_post_id:
+      incoming.pinned_post_id !== undefined ? incoming.pinned_post_id : existing.pinned_post_id,
+    dm_policy: incoming.dm_policy !== undefined ? incoming.dm_policy : existing.dm_policy,
+    auto_delete_days:
+      incoming.auto_delete_days !== undefined
+        ? incoming.auto_delete_days
+        : existing.auto_delete_days,
+    totp_enabled:
+      incoming.totp_enabled !== undefined ? incoming.totp_enabled : existing.totp_enabled,
     role: incoming.role !== undefined ? incoming.role : existing.role,
     suspended_at: incoming.suspended_at !== undefined ? incoming.suspended_at : existing.suspended_at,
     is_following: incoming.is_following !== undefined ? incoming.is_following : existing.is_following,
@@ -299,7 +331,9 @@ export interface AppState {
   // Live counters & explore state
   pendingNewPosts: { following: number; latest: number };
   unreadNotifications: number;
+  unreadDMs: number;
   activeTags: ActiveTag[];
+  pinnedLists: UserList[];
 
   // Global modals, overlays & focus
   composeModal: ComposeModalState;
@@ -328,7 +362,8 @@ export interface AppState {
 
   // Lifecycle & auth actions
   bootstrap: () => Promise<void>;
-  login: (identifier: string, password: string) => Promise<User>;
+  login: (identifier: string, password: string) => Promise<LoginResult>;
+  login2FA: (challengeToken: string, code: string) => Promise<User>;
   register: (dto: RegisterDTO) => Promise<User>;
   logout: () => Promise<void>;
 
@@ -341,11 +376,13 @@ export interface AppState {
   toggleMute: (handle: string) => Promise<void>;
   toggleBlock: (handle: string) => Promise<void>;
 
-  // Live counters & tags
+  // Live counters, tags & pinned lists
   bumpPendingNewPosts: (feed: FeedKey, delta?: number) => void;
   clearPendingNewPosts: (feed: FeedKey) => void;
   setUnreadNotifications: (n: number) => void;
+  setUnreadDMs: (n: number) => void;
   fetchActiveTags: () => Promise<void>;
+  fetchPinnedLists: () => Promise<void>;
 
   // Global modals, overlays & focus
   openCompose: (opts?: { replyTo?: Post | null; quoteOf?: Post | null }) => void;
@@ -377,7 +414,9 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   pendingNewPosts: { following: 0, latest: 0 },
   unreadNotifications: 0,
+  unreadDMs: 0,
   activeTags: [],
+  pinnedLists: [],
 
   composeModal: { open: false, replyTo: null, quoteOf: null },
   reportModal: { open: false, targetPost: null, targetUser: null },
@@ -599,11 +638,38 @@ export const useAppStore = create<AppState>((set, get) => ({
         .catch(() => {
           // Non-critical during bootstrap
         });
+      void get().fetchPinnedLists();
+      if (config.enable_dms !== false) {
+        api
+          .listDMConversations()
+          .then((res) => {
+            const total =
+              typeof res.unread_count === 'number'
+                ? res.unread_count
+                : (res.conversations ?? []).reduce((sum, c) => sum + (c.unread_count || 0), 0);
+            set({ unreadDMs: Math.max(0, total) });
+          })
+          .catch(() => {
+            // Non-critical during bootstrap
+          });
+      }
     }
   },
 
   login: async (identifier, password) => {
-    const { user } = await api.login({ identifier, password });
+    const res = await api.login({ identifier, password });
+    if (res.requires_2fa && res.challenge_token) {
+      return {
+        requires2FA: true,
+        challengeToken: res.challenge_token,
+      };
+    }
+
+    const user = res.user;
+    if (!user) {
+      throw new Error('Unexpected login response from server');
+    }
+
     set((state) => {
       const usersByHandle = { ...state.usersByHandle };
       const usersById = { ...state.usersById };
@@ -622,6 +688,56 @@ export const useAppStore = create<AppState>((set, get) => ({
       .getUnreadNotificationCount()
       .then(({ unread_count }) => set({ unreadNotifications: unread_count }))
       .catch(() => {});
+    void get().fetchPinnedLists();
+    if (get().config.enable_dms !== false) {
+      api
+        .listDMConversations()
+        .then((dmRes) => {
+          const total =
+            typeof dmRes.unread_count === 'number'
+              ? dmRes.unread_count
+              : (dmRes.conversations ?? []).reduce((sum, c) => sum + (c.unread_count || 0), 0);
+          set({ unreadDMs: Math.max(0, total) });
+        })
+        .catch(() => {});
+    }
+
+    return { requires2FA: false, user };
+  },
+
+  login2FA: async (challengeToken, code) => {
+    const { user } = await api.verify2FA(challengeToken, code);
+    set((state) => {
+      const usersByHandle = { ...state.usersByHandle };
+      const usersById = { ...state.usersById };
+      const merged = addUserToMaps(usersByHandle, usersById, user) ?? user;
+      return {
+        currentUser: merged,
+        authChecked: true,
+        authModal: { ...state.authModal, open: false },
+        usersByHandle,
+        usersById,
+      };
+    });
+
+    timelineStream.reconnect();
+    api
+      .getUnreadNotificationCount()
+      .then(({ unread_count }) => set({ unreadNotifications: unread_count }))
+      .catch(() => {});
+    void get().fetchPinnedLists();
+    if (get().config.enable_dms !== false) {
+      api
+        .listDMConversations()
+        .then((dmRes) => {
+          const total =
+            typeof dmRes.unread_count === 'number'
+              ? dmRes.unread_count
+              : (dmRes.conversations ?? []).reduce((sum, c) => sum + (c.unread_count || 0), 0);
+          set({ unreadDMs: Math.max(0, total) });
+        })
+        .catch(() => {});
+    }
 
     return user;
   },
@@ -642,6 +758,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     });
 
     timelineStream.reconnect();
+    void get().fetchPinnedLists();
     return user;
   },
 
@@ -661,11 +778,28 @@ export const useAppStore = create<AppState>((set, get) => ({
           liked: false,
           reposted: false,
           bookmarked: false,
+          poll: post.poll ? { ...post.poll, viewer_vote: null } : post.poll,
           repost_of: post.repost_of
-            ? { ...post.repost_of, liked: false, reposted: false, bookmarked: false }
+            ? {
+                ...post.repost_of,
+                liked: false,
+                reposted: false,
+                bookmarked: false,
+                poll: post.repost_of.poll
+                  ? { ...post.repost_of.poll, viewer_vote: null }
+                  : post.repost_of.poll,
+              }
             : undefined,
           quote_of: post.quote_of
-            ? { ...post.quote_of, liked: false, reposted: false, bookmarked: false }
+            ? {
+                ...post.quote_of,
+                liked: false,
+                reposted: false,
+                bookmarked: false,
+                poll: post.quote_of.poll
+                  ? { ...post.quote_of.poll, viewer_vote: null }
+                  : post.quote_of.poll,
+              }
             : undefined,
         };
       }
@@ -679,6 +813,10 @@ export const useAppStore = create<AppState>((set, get) => ({
           suspended_at: undefined,
           is_following: undefined,
           is_followed_by: undefined,
+          follow_request_pending: undefined,
+          dm_policy: undefined,
+          auto_delete_days: undefined,
+          totp_enabled: undefined,
           is_blocking: undefined,
           is_muting: undefined,
         };
@@ -689,6 +827,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       return {
         currentUser: null,
         unreadNotifications: 0,
+        unreadDMs: 0,
+        pinnedLists: [],
         pendingNewPosts: { following: 0, latest: state.pendingNewPosts.latest },
         composeModal: { open: false, replyTo: null, quoteOf: null },
         reportModal: { open: false, targetPost: null, targetUser: null },
@@ -933,7 +1073,16 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     const target = state.usersByHandle[handleKey];
     const prevFollowing = Boolean(target?.is_following);
-    const nextFollowing = !prevFollowing;
+    const prevPending = Boolean(target?.follow_request_pending);
+    const isProtectedFollow =
+      !prevFollowing &&
+      !prevPending &&
+      Boolean(target?.is_protected) &&
+      state.config.enable_protected_accounts !== false;
+    const isCancelRequest = !prevFollowing && prevPending;
+    const isUnfollow = prevFollowing;
+    const isNormalFollow = !prevFollowing && !prevPending && !isProtectedFollow;
+
     const prevTarget = target;
     const prevMe = state.currentUser;
 
@@ -944,19 +1093,37 @@ export const useAppStore = create<AppState>((set, get) => ({
       let currentUser = s.currentUser;
 
       if (target) {
-        const updatedTarget: User = {
-          ...target,
-          is_following: nextFollowing,
-          follower_count: Math.max(0, target.follower_count + (nextFollowing ? 1 : -1)),
-        };
+        let updatedTarget: User;
+        if (isCancelRequest) {
+          updatedTarget = {
+            ...target,
+            is_following: false,
+            follow_request_pending: false,
+          };
+        } else if (isProtectedFollow) {
+          updatedTarget = {
+            ...target,
+            is_following: false,
+            follow_request_pending: true,
+          };
+        } else {
+          const nextFollowing = isNormalFollow;
+          updatedTarget = {
+            ...target,
+            is_following: nextFollowing,
+            follow_request_pending: false,
+            follower_count: Math.max(0, target.follower_count + (nextFollowing ? 1 : -1)),
+          };
+        }
         usersByHandle[handleKey] = updatedTarget;
         usersById[updatedTarget.id] = updatedTarget;
       }
 
-      if (currentUser) {
+      if (currentUser && (isNormalFollow || isUnfollow)) {
+        const delta = isNormalFollow ? 1 : -1;
         const updatedMe: User = {
           ...currentUser,
-          following_count: Math.max(0, currentUser.following_count + (nextFollowing ? 1 : -1)),
+          following_count: Math.max(0, currentUser.following_count + delta),
         };
         currentUser = updatedMe;
         usersByHandle[updatedMe.handle.toLowerCase()] = updatedMe;
@@ -967,17 +1134,66 @@ export const useAppStore = create<AppState>((set, get) => ({
     });
 
     try {
-      const res = nextFollowing ? await api.followUser(handle) : await api.unfollowUser(handle);
+      const res =
+        isUnfollow || isCancelRequest
+          ? await api.unfollowUser(handle)
+          : await api.followUser(handle);
+
+      const serverFollowing = Boolean(res.following);
+      const serverRequested = Boolean(res.requested);
+
       set((s) => {
-        const currentTarget = s.usersByHandle[handleKey];
-        if (!currentTarget) return s;
         const usersByHandle = { ...s.usersByHandle };
         const usersById = { ...s.usersById };
-        const synced: User = { ...currentTarget, is_following: res.following };
-        usersByHandle[handleKey] = synced;
-        usersById[synced.id] = synced;
-        return { usersByHandle, usersById };
+        let currentUser = s.currentUser;
+
+        const currentTarget = s.usersByHandle[handleKey];
+        if (currentTarget) {
+          let followerCount = currentTarget.follower_count;
+          // Reconcile if optimistic assumption differed from server (e.g. target turned protected)
+          if (isNormalFollow && !serverFollowing && prevTarget) {
+            followerCount = prevTarget.follower_count;
+          } else if (isProtectedFollow && serverFollowing && prevTarget) {
+            followerCount = prevTarget.follower_count + 1;
+          }
+          const synced: User = {
+            ...currentTarget,
+            is_following: serverFollowing,
+            follow_request_pending: serverRequested,
+            follower_count: followerCount,
+          };
+          usersByHandle[handleKey] = synced;
+          usersById[synced.id] = synced;
+        }
+
+        if (currentUser) {
+          if (isNormalFollow && !serverFollowing) {
+            const restoredMe: User = {
+              ...currentUser,
+              following_count: prevMe.following_count,
+            };
+            currentUser = restoredMe;
+            usersByHandle[restoredMe.handle.toLowerCase()] = restoredMe;
+            usersById[restoredMe.id] = restoredMe;
+          } else if (isProtectedFollow && serverFollowing) {
+            const incrementedMe: User = {
+              ...currentUser,
+              following_count: prevMe.following_count + 1,
+            };
+            currentUser = incrementedMe;
+            usersByHandle[incrementedMe.handle.toLowerCase()] = incrementedMe;
+            usersById[incrementedMe.id] = incrementedMe;
+          }
+        }
+
+        return { usersByHandle, usersById, currentUser };
       });
+
+      if (isCancelRequest) {
+        get().addToast(`Cancelled follow request to @${handle}`);
+      } else if (serverRequested && !serverFollowing) {
+        get().addToast(`Follow request sent to @${handle}`);
+      }
     } catch (err) {
       // Rollback
       set((s) => {
@@ -1196,12 +1412,27 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   setUnreadNotifications: (n) => set({ unreadNotifications: Math.max(0, n) }),
 
+  setUnreadDMs: (n) => set({ unreadDMs: Math.max(0, n) }),
+
   fetchActiveTags: async () => {
     try {
       const { tags } = await api.getActiveTags();
       set({ activeTags: Array.isArray(tags) ? tags : [] });
     } catch {
       // Preserve previously loaded tags on transient network error
+    }
+  },
+
+  fetchPinnedLists: async () => {
+    if (!get().currentUser) {
+      set({ pinnedLists: [] });
+      return;
+    }
+    try {
+      const { lists } = await api.listPinnedLists();
+      set({ pinnedLists: Array.isArray(lists) ? lists : [] });
+    } catch {
+      // Preserve previously loaded pinned lists on transient error
     }
   },
 
