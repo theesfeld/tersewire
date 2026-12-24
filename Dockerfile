@@ -3,6 +3,7 @@
 # Stage 1: Build static SPA bundle with Node 22 + pnpm + Vite
 FROM node:22-alpine AS web-builder
 WORKDIR /src/web
+ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 RUN corepack enable
 COPY web/package.json web/pnpm-lock.yaml* web/pnpm-workspace.yaml* ./
 RUN if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; else pnpm install; fi
@@ -26,7 +27,7 @@ FROM alpine:3.21
 RUN apk add --no-cache ca-certificates tzdata \
     && addgroup -S tersewire \
     && adduser -S -G tersewire tersewire \
-    && mkdir -p /app /data/media /data/certs \
+    && mkdir -p /app /data/media /data/certs /data/geoip \
     && chown -R tersewire:tersewire /app /data
 
 WORKDIR /app
