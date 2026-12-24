@@ -3,9 +3,9 @@ import { BrowserRouter, Link, Navigate, Route, Routes, useLocation } from 'react
 import { subscribeToStream } from './api/stream';
 import { AppShell } from './components/AppShell';
 import { AuthModal } from './components/AuthModal';
+import { BrandMascot } from './components/BrandAssets';
 import { ComposeModal } from './components/ComposeModal';
 import { DisplayModal } from './components/DisplayModal';
-import { TersewireLogo } from './components/Icons';
 import { LightboxModal } from './components/LightboxModal';
 import { ReportModal } from './components/ReportModal';
 import { ShortcutsModal } from './components/ShortcutsModal';
@@ -44,7 +44,7 @@ function RouteFallback() {
 function NotFoundPage() {
   return (
     <div className="mx-auto flex max-w-[380px] flex-1 flex-col items-start justify-center px-6 py-16">
-      <TersewireLogo size={36} className="mb-4 text-[var(--text-primary)]" />
+      <BrandMascot size={108} className="mb-5" />
       <h1 className="m-0 text-[31px] font-extrabold leading-[36px] text-[var(--text-primary)]">
         Page not found
       </h1>

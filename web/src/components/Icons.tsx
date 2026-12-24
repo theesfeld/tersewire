@@ -1,4 +1,5 @@
 import type { SVGProps } from 'react';
+import { BrandMark } from './BrandAssets';
 
 /**
  * Tersewire Inline SVG Icon Suite
@@ -26,26 +27,10 @@ function baseProps(size: number, props: SVGProps<SVGSVGElement>): SVGProps<SVGSV
 
 /**
  * Tersewire Brand Mark
- * Two taut parallel horizontal wire rails bridged by twin diagonal signal bars.
- * Bold, minimal, monochrome geometric mark crisp on #000000, #15202B, and #FFFFFF.
+ * Theme-aware origami swift-on-wire emblem crisp on Lights Out, Dim, and Light themes.
  */
-export function TersewireLogo({ size = 28, ...props }: IconProps) {
-  const { width, height, ...rest } = props;
-  return (
-    <svg
-      width={width ?? size}
-      height={height ?? size}
-      viewBox="0 0 32 32"
-      fill="none"
-      aria-hidden={props['aria-label'] ? undefined : true}
-      {...rest}
-    >
-      <path
-        d="M3 6.5h26v3.75H3V6.5Zm0 15.25h26v3.75H3v-3.75Zm9.75-11.5h3.9l-4.2 11.5h-3.9l4.2-11.5Zm6.8 0h3.9l-4.2 11.5h-3.9l4.2-11.5Z"
-        fill="currentColor"
-      />
-    </svg>
-  );
+export function TersewireLogo({ size = 28, className, 'aria-label': ariaLabel }: IconProps) {
+  return <BrandMark size={size} className={className} alt={ariaLabel ?? ''} />;
 }
 
 /* ============================================================================

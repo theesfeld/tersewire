@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { api, isAPIError, type NotificationFilter } from '../api/client';
 import { Avatar } from '../components/Avatar';
+import { BrandMascot } from '../components/BrandAssets';
 import {
   AlertCircleIcon,
   LikeIcon,
@@ -234,6 +235,7 @@ export function NotificationsPage() {
       {/* Guest Guard */}
       {authChecked && !currentUser ? (
         <div className="mx-auto flex max-w-[380px] flex-col items-start px-6 py-12">
+          <BrandMascot size={108} className="mb-5" />
           <h2 className="m-0 text-[31px] font-extrabold leading-[36px] text-[var(--text-primary)]">
             Stay in the loop
           </h2>
@@ -265,6 +267,7 @@ export function NotificationsPage() {
         </div>
       ) : items.length === 0 ? (
         <div className="mx-auto flex max-w-[380px] flex-col items-start px-6 py-12">
+          <BrandMascot size={108} className="mb-5" />
           <h2 className="m-0 text-[31px] font-extrabold leading-[36px] text-[var(--text-primary)]">
             {filter === 'mentions' ? 'Nothing to see here — yet' : 'No notifications yet'}
           </h2>

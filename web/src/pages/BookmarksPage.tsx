@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { api, isAPIError } from '../api/client';
+import { BrandMascot } from '../components/BrandAssets';
 import { AlertCircleIcon, TrashIcon } from '../components/Icons';
 import { PostCard } from '../components/PostCard';
 import { PostSkeletonList } from '../components/Skeleton';
@@ -209,6 +210,7 @@ export function BookmarksPage() {
       {/* Guest Guard */}
       {authChecked && !currentUser ? (
         <div className="mx-auto flex max-w-[380px] flex-col items-start px-6 py-12">
+          <BrandMascot size={108} className="mb-5" />
           <h2 className="m-0 text-[31px] font-extrabold leading-[36px] text-[var(--text-primary)]">
             Save posts for later
           </h2>
@@ -239,6 +241,7 @@ export function BookmarksPage() {
         </div>
       ) : visiblePosts.length === 0 ? (
         <div className="mx-auto flex max-w-[360px] flex-col items-start px-6 py-12">
+          <BrandMascot size={108} className="mb-5" />
           <h2 className="m-0 text-[31px] font-extrabold leading-[36px] text-[var(--text-primary)]">
             Save posts for later
           </h2>

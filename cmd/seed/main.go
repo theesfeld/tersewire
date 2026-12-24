@@ -43,6 +43,25 @@ func run(reset bool) error {
 		}
 	}()
 
+	if reset {
+		defaultName := "Tersewire"
+		empty := ""
+		defaultChars := 256
+		regOpen := model.RegistrationOpen
+		trustFalse := false
+		if _, err := application.Instance.SaveSettings(ctx, model.AdminSettingsPatch{
+			InstanceName:     &defaultName,
+			PublicURL:        &empty,
+			PublicDomain:     &empty,
+			MaxPostChars:     &defaultChars,
+			RegistrationMode: &regOpen,
+			TrustProxy:       &trustFalse,
+			AutoTLS:          &trustFalse,
+		}); err != nil {
+			return fmt.Errorf("reset instance settings cache: %w", err)
+		}
+	}
+
 	summary, err := seed.Run(ctx, application.SeedDeps(), reset)
 	if err != nil {
 		return err

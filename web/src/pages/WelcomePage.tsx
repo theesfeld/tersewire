@@ -1,10 +1,10 @@
 import { Link } from 'react-router-dom';
-import { TersewireLogo } from '../components/Icons';
+import { BrandMark } from '../components/BrandAssets';
 import { useAppStore } from '../store/useAppStore';
 
 /**
  * Full-bleed Lights-Out (theme-aware) X-inspired Logged-Out Welcome Screen (`/`).
- * Monumental monochrome geometric mark + bold display headline + crisp anti-BS guarantees.
+ * Monumental origami swift-on-wire brand mark + bold display headline + crisp anti-BS guarantees.
  */
 export function WelcomePage() {
   const config = useAppStore((s) => s.config);
@@ -31,18 +31,13 @@ export function WelcomePage() {
     <div className="flex min-h-[100dvh] flex-col bg-[var(--bg-primary)] text-[var(--text-primary)]">
       {/* Main 2-Column Hero */}
       <main className="mx-auto flex w-full max-w-[1200px] flex-1 flex-col justify-center px-6 py-10 sm:px-10 lg:flex-row lg:items-center lg:gap-12 lg:py-16">
-        {/* Left Column: Monumental Geometric Brand Mark */}
+        {/* Left Column: Monumental Origami Swift Brand Mark */}
         <div className="flex shrink-0 items-center justify-start lg:flex-1 lg:justify-center">
-          {/* Mobile logo (52px) */}
-          <div className="mb-8 flex items-center text-[var(--text-primary)] lg:hidden">
-            <TersewireLogo size={52} aria-label={instanceName} />
-          </div>
-
-          {/* Desktop monumental logo (280–340px) */}
-          <div className="hidden items-center justify-center text-[var(--text-primary)] lg:flex">
-            <TersewireLogo
-              aria-label={instanceName}
-              className="h-[280px] w-[280px] xl:h-[340px] xl:w-[340px]"
+          <div className="mb-8 flex items-center lg:mb-0 lg:justify-center">
+            <BrandMark
+              size={300}
+              alt={instanceName}
+              className="w-[64px] lg:w-[300px]"
             />
           </div>
         </div>

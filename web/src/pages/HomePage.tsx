@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api, isAPIError } from '../api/client';
+import { BrandMascot } from '../components/BrandAssets';
 import { POST_CREATED_EVENT } from '../components/ComposeModal';
 import { Composer } from '../components/Composer';
 import { AlertCircleIcon } from '../components/Icons';
@@ -318,6 +319,7 @@ export function HomePage() {
       {/* Guest state on Following tab */}
       {authChecked && !currentUser && activeTab === 'following' ? (
         <div className="mx-auto flex max-w-[380px] flex-col items-start px-6 py-12">
+          <BrandMascot size={108} className="mb-5" />
           <h1 className="m-0 text-[31px] font-extrabold leading-[36px] text-[var(--text-primary)]">
             Follow people you care about
           </h1>
@@ -361,6 +363,7 @@ export function HomePage() {
       ) : visiblePosts.length === 0 ? (
         activeTab === 'following' ? (
           <div className="mx-auto flex max-w-[380px] flex-col items-start px-6 py-12">
+            <BrandMascot size={108} className="mb-5" />
             <h1 className="m-0 text-[31px] font-extrabold leading-[36px] text-[var(--text-primary)]">
               Welcome to {config.name || 'Tersewire'}
             </h1>
@@ -389,6 +392,7 @@ export function HomePage() {
           </div>
         ) : (
           <div className="mx-auto flex max-w-[380px] flex-col items-start px-6 py-12">
+            <BrandMascot size={108} className="mb-5" />
             <h1 className="m-0 text-[31px] font-extrabold leading-[36px] text-[var(--text-primary)]">
               Nothing on the wire yet
             </h1>

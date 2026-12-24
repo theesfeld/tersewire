@@ -2,11 +2,11 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { api, isAPIError } from '../api/client';
 import { timelineStream } from '../api/stream';
+import { BrandMark, BrandMascot } from '../components/BrandAssets';
 import {
   AlertCircleIcon,
   EyeIcon,
   EyeOffIcon,
-  TersewireLogo,
 } from '../components/Icons';
 import { countGraphemes } from '../lib/text';
 import { useAppStore } from '../store/useAppStore';
@@ -637,18 +637,23 @@ export function SetupPage() {
   return (
     <div className="min-h-[100dvh] bg-[var(--bg-primary)] text-[var(--text-primary)]">
       <div className="mx-auto flex min-h-[100dvh] w-full max-w-[720px] flex-col px-4 py-8 sm:px-6 sm:py-12">
-        {/* Header */}
-        <header className="flex flex-col items-center text-center">
-          <div className="flex h-12 w-12 items-center justify-center rounded-full border border-[var(--border-primary)] bg-[var(--bg-secondary)] text-[var(--text-primary)]">
-            <TersewireLogo size={28} />
+        {/* Header & Welcome Banner */}
+        <header className="flex flex-col items-center gap-4 rounded-[16px] border border-[var(--border-primary)] bg-[var(--bg-secondary)] px-5 py-5 text-center sm:flex-row sm:items-center sm:justify-between sm:px-6 sm:text-left">
+          <div className="flex flex-col items-center gap-3 sm:flex-row sm:items-center sm:gap-4">
+            <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl border border-[var(--border-primary)] bg-[var(--bg-primary)]">
+              <BrandMark size={38} alt="Tersewire" />
+            </div>
+            <div className="min-w-0">
+              <h1 className="m-0 text-[24px] font-extrabold leading-7 tracking-tight text-[var(--text-primary)] sm:text-[26px]">
+                Set up Tersewire
+              </h1>
+              <p className="mb-0 mt-1 max-w-[440px] text-[14px] leading-5 text-[var(--text-secondary)]">
+                Configure your storage engine, create your superadmin account, customize your domain
+                and welcome screen, and launch your self-hosted timeline.
+              </p>
+            </div>
           </div>
-          <h1 className="mb-0 mt-4 text-[28px] font-extrabold leading-8 tracking-tight text-[var(--text-primary)]">
-            Set up Tersewire
-          </h1>
-          <p className="mb-0 mt-1.5 max-w-[520px] text-[15px] leading-5 text-[var(--text-secondary)]">
-            Configure your storage engine, create your superadmin account, customize your domain and
-            welcome screen, and launch your self-hosted timeline.
-          </p>
+          <BrandMascot size={88} className="shrink-0" />
         </header>
 
         {/* 5-Step Progress Stepper */}

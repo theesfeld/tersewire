@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="202" height="22" role="img" aria-label="Feed: Reverse-Chronological">
+  <linearGradient id="s" x2="0" y2="100%">
+    <stop offset="0" stop-color="#fff" stop-opacity=".08"/>
+    <stop offset="1" stop-opacity=".12"/>
+  </linearGradient>
+  <clipPath id="r"><rect width="202" height="22" rx="4" fill="#fff"/></clipPath>
+  <g clip-path="url(#r)">
+    <rect width="43" height="22" fill="#16181C"/>
+    <rect x="43" width="159" height="22" fill="#00BA7C"/>
+    <rect width="202" height="22" fill="url(#s)"/>
+  </g>
+  <g fill="#fff" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="600">
+    <text x="21.6" y="15">Feed</text>
+    <text x="122.6" y="15">Reverse-Chronological</text>
+  </g>
+</svg>
