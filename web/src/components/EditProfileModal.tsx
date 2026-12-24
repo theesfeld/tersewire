@@ -58,9 +58,16 @@ export function EditProfileModal({ open, user, onClose, onSaved }: EditProfileMo
   const titleId = useId();
   const bioErrorId = useId();
 
-  // Re-hydrate local draft state when modal opens
+  const wasOpenRef = useRef(false);
+
+  // Re-hydrate local draft state only when modal transitions from closed -> open
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
     setDisplayName(user.display_name);
     setBio(user.bio);
     setLocation(user.location);
