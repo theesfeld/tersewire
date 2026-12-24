@@ -56,12 +56,24 @@ func (s *Service) BeginTOTPSetup(ctx context.Context, userID int64, issuer strin
 		return nil, model.ErrNotFound("User not found")
 	}
 
+	secret, err := totp.GenerateSecret()
+	if err != nil {
+		return nil, fmt.Errorf("generate totp secret: %w", err)
+	}
+
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin totp setup tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
 	var handle string
 	var totpEnabled bool
-	err := s.db.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		SELECT handle, totp_enabled
 		FROM users
 		WHERE id = $1
+		FOR UPDATE
 	`, userID).Scan(&handle, &totpEnabled)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -73,21 +85,20 @@ func (s *Service) BeginTOTPSetup(ctx context.Context, userID int64, issuer strin
 		return nil, model.ErrConflict("Two-factor authentication is already enabled")
 	}
 
-	secret, err := totp.GenerateSecret()
-	if err != nil {
-		return nil, fmt.Errorf("generate totp secret: %w", err)
-	}
-
-	tag, err := s.db.Exec(ctx, `
+	tag, err := tx.Exec(ctx, `
 		UPDATE users
 		SET totp_secret = $1, totp_enabled = FALSE, totp_last_used_step = 0
-		WHERE id = $2
+		WHERE id = $2 AND totp_enabled = FALSE
 	`, secret, userID)
 	if err != nil {
 		return nil, fmt.Errorf("store pending totp secret: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
-		return nil, model.ErrNotFound("User not found")
+		return nil, model.ErrConflict("Two-factor authentication is already enabled")
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit totp setup tx: %w", err)
 	}
 
 	cleanIssuer := strings.TrimSpace(issuer)

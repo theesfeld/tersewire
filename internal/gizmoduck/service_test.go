@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/theesfeld/tersewire/internal/model"
 	"github.com/theesfeld/tersewire/internal/snowflake"
 	"github.com/theesfeld/tersewire/internal/storage"
+	"github.com/theesfeld/tersewire/internal/totp"
 )
 
 func TestValidateBioRejectsLinks(t *testing.T) {
@@ -820,6 +822,150 @@ func TestPinPostLockOrderNoDeadlockAndValidation(t *testing.T) {
 		t.Fatalf("expected nil PinnedPostID after concurrent soft-delete, got %+v err=%v", gotAfterDelete, err)
 	}
 }
+
+func TestBeginTOTPSetupConcurrentWithConfirmNeverDisables2FA(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+	suf := fmt.Sprintf("%d", time.Now().UnixNano()%1_000_000)
+
+	var createdIDs []int64
+	var createdHandles []string
+	t.Cleanup(func() {
+		cleanupUsers(t, env.pool, env.rdb, createdIDs, createdHandles)
+	})
+
+	// 1. Deterministic serialization: hold users(id) FOR UPDATE while enabling 2FA,
+	// start BeginTOTPSetup concurrently, commit -> BeginTOTPSetup must reject with 409 CONFLICT
+	// and never reset totp_enabled or overwrite totp_secret.
+	user, _, err := env.svc.Register(ctx, "tdet_"+suf, "tdet_"+suf+"@tersewire.local", "CorrectHorseBatteryStaple1!", "TOTP Det")
+	if err != nil {
+		t.Fatalf("register user: %v", err)
+	}
+	createdIDs = append(createdIDs, user.ID)
+	createdHandles = append(createdHandles, user.Handle)
+
+	setup1, err := env.svc.BeginTOTPSetup(ctx, user.ID, "Tersewire")
+	if err != nil {
+		t.Fatalf("initial BeginTOTPSetup: %v", err)
+	}
+
+	tx, err := env.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var lockedID int64
+	if err := tx.QueryRow(ctx, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, user.ID).Scan(&lockedID); err != nil {
+		t.Fatalf("lock user row: %v", err)
+	}
+
+	beginErrCh := make(chan error, 1)
+	go func() {
+		_, bErr := env.svc.BeginTOTPSetup(ctx, user.ID, "Tersewire")
+		beginErrCh <- bErr
+	}()
+
+	time.Sleep(80 * time.Millisecond)
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE users
+		SET totp_enabled = TRUE, totp_last_used_step = 42
+		WHERE id = $1
+	`, user.ID); err != nil {
+		t.Fatalf("enable totp in tx: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit tx: %v", err)
+	}
+
+	if err := <-beginErrCh; !isAppErr(err, model.ErrCodeConflict) {
+		t.Fatalf("expected CONFLICT from concurrent BeginTOTPSetup after confirm, got %v", err)
+	}
+
+	var (
+		enabled      bool
+		storedSecret string
+		lastStep     int64
+	)
+	if err := env.pool.QueryRow(ctx, `
+		SELECT totp_enabled, totp_secret, totp_last_used_step
+		FROM users
+		WHERE id = $1
+	`, user.ID).Scan(&enabled, &storedSecret, &lastStep); err != nil {
+		t.Fatalf("query user totp state: %v", err)
+	}
+	if !enabled || storedSecret != setup1.Secret || lastStep != 42 {
+		t.Fatalf("expected confirmed 2FA intact (enabled=true, secret=%q, step=42), got enabled=%v secret=%q step=%d",
+			setup1.Secret, enabled, storedSecret, lastStep)
+	}
+
+	// 2. Concurrent race stress: 20 rounds racing BeginTOTPSetup against ConfirmTOTPSetup.
+	for round := 0; round < 20; round++ {
+		h := fmt.Sprintf("tr%d_%s", round, suf)
+		u, _, err := env.svc.Register(ctx, h, h+"@tersewire.local", "CorrectHorseBatteryStaple1!", "TOTP Race")
+		if err != nil {
+			t.Fatalf("round %d register: %v", round, err)
+		}
+		createdIDs = append(createdIDs, u.ID)
+		createdHandles = append(createdHandles, u.Handle)
+
+		initial, err := env.svc.BeginTOTPSetup(ctx, u.ID, "Tersewire")
+		if err != nil {
+			t.Fatalf("round %d initial BeginTOTPSetup: %v", round, err)
+		}
+		code, err := totp.GenerateCode(initial.Secret, time.Now().UTC())
+		if err != nil {
+			t.Fatalf("round %d GenerateCode: %v", round, err)
+		}
+
+		start := make(chan struct{})
+		var (
+			wg         sync.WaitGroup
+			beginErr   error
+			confirmErr error
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, beginErr = env.svc.BeginTOTPSetup(ctx, u.ID, "Tersewire")
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, confirmErr = env.svc.ConfirmTOTPSetup(ctx, u.ID, code)
+		}()
+		close(start)
+		wg.Wait()
+
+		var (
+			dbEnabled bool
+			dbSecret  string
+		)
+		if err := env.pool.QueryRow(ctx, `SELECT totp_enabled, totp_secret FROM users WHERE id = $1`, u.ID).Scan(&dbEnabled, &dbSecret); err != nil {
+			t.Fatalf("round %d inspect db: %v", round, err)
+		}
+
+		if confirmErr == nil {
+			if !dbEnabled || dbSecret != initial.Secret {
+				t.Fatalf("round %d: ConfirmTOTPSetup succeeded but DB had enabled=%v secret=%q (expected true, %q)",
+					round, dbEnabled, dbSecret, initial.Secret)
+			}
+			if !isAppErr(beginErr, model.ErrCodeConflict) {
+				t.Fatalf("round %d: ConfirmTOTPSetup succeeded, expected concurrent BeginTOTPSetup CONFLICT, got %v", round, beginErr)
+			}
+		} else {
+			if beginErr != nil {
+				t.Fatalf("round %d: both BeginTOTPSetup (%v) and ConfirmTOTPSetup (%v) failed", round, beginErr, confirmErr)
+			}
+			if dbEnabled {
+				t.Fatalf("round %d: expected totp_enabled=false when ConfirmTOTPSetup failed (%v)", round, confirmErr)
+			}
+		}
+	}
+}
+
 
 
 
