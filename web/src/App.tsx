@@ -159,7 +159,9 @@ function AppContent() {
           return;
         }
 
-        state.bumpPendingNewPosts('latest', 1);
+        if (state.config.enable_global_latest_tab !== false) {
+          state.bumpPendingNewPosts('latest', 1);
+        }
 
         if (state.currentUser && state.currentUser.following_count > 0) {
           const cachedAuthor = event.author_id ? state.usersById[event.author_id] : undefined;

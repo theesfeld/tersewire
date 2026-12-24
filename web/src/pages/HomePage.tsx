@@ -152,7 +152,13 @@ export function HomePage() {
       const reqId = ++requestIdRef.current;
 
       if (mode === 'initial') {
+        setPostIds([]);
+        setNextCursor(undefined);
+        setHasMore(false);
+        setMarkerPostId(null);
         setLoading(true);
+        setLoadingMore(false);
+        setLoadingNew(false);
         setError(null);
       } else if (mode === 'more') {
         setLoadingMore(true);

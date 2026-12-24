@@ -100,7 +100,11 @@ export function NotificationsPage() {
 
       const reqId = ++reqIdRef.current;
       if (mode === 'initial') {
+        setItems([]);
+        setNextCursor(undefined);
+        setHasMore(false);
         setLoading(true);
+        setLoadingMore(false);
         setError(null);
       } else {
         setLoadingMore(true);

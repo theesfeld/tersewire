@@ -136,7 +136,11 @@ export function BookmarksPage() {
 
       const reqId = ++reqIdRef.current;
       if (mode === 'initial') {
+        setPostIds([]);
+        setNextCursor(undefined);
+        setHasMore(false);
         setLoading(true);
+        setLoadingMore(false);
         setError(null);
       } else {
         setLoadingMore(true);

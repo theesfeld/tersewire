@@ -351,6 +351,9 @@ function ProfilePageContent({ handle, handleLower, initialView }: ProfilePageCon
     ) => {
       const reqId = ++postReqIdRef.current;
       if (mode === 'initial') {
+        setPostIds([]);
+        setPostCursor(undefined);
+        setPostHasMore(false);
         setLoadingPosts(true);
         setLoadingMorePosts(false);
         setPostError(null);
@@ -398,6 +401,9 @@ function ProfilePageContent({ handle, handleLower, initialView }: ProfilePageCon
     ) => {
       const reqId = ++relationReqIdRef.current;
       if (mode === 'initial') {
+        setRelationUsers([]);
+        setRelationCursor(undefined);
+        setRelationHasMore(false);
         setLoadingRelations(true);
         setLoadingMoreRelations(false);
         setRelationError(null);

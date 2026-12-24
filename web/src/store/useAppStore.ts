@@ -499,7 +499,12 @@ export const useAppStore = create<AppState>((set, get) => ({
       ...cfg,
     };
     applyDocumentTitle(merged);
-    set({ config: merged });
+    set((state) => ({
+      config: merged,
+      ...(merged.enable_global_latest_tab === false && state.pendingNewPosts.latest !== 0
+        ? { pendingNewPosts: { ...state.pendingNewPosts, latest: 0 } }
+        : {}),
+    }));
   },
 
   setTheme: (theme) => {
@@ -662,6 +667,9 @@ export const useAppStore = create<AppState>((set, get) => ({
 
       return {
         config: nextConfig,
+        ...(nextConfig.enable_global_latest_tab === false && state.pendingNewPosts.latest !== 0
+          ? { pendingNewPosts: { ...state.pendingNewPosts, latest: 0 } }
+          : {}),
         ...(nextTheme ? { theme: nextTheme } : {}),
         ...(nextAccent ? { accent: nextAccent } : {}),
         currentUser: normalizedUser,
@@ -1461,12 +1469,17 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   bumpPendingNewPosts: (feed, delta = 1) =>
-    set((state) => ({
-      pendingNewPosts: {
-        ...state.pendingNewPosts,
-        [feed]: Math.max(0, state.pendingNewPosts[feed] + delta),
-      },
-    })),
+    set((state) => {
+      if (feed === 'latest' && state.config.enable_global_latest_tab === false) {
+        return state;
+      }
+      return {
+        pendingNewPosts: {
+          ...state.pendingNewPosts,
+          [feed]: Math.max(0, state.pendingNewPosts[feed] + delta),
+        },
+      };
+    }),
 
   clearPendingNewPosts: (feed) =>
     set((state) => {

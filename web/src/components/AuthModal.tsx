@@ -15,7 +15,7 @@ export interface AuthModalProps {
   onClose?: () => void;
 }
 
-const HANDLE_REGEX = /^[A-Za-z0-9_]{3,30}$/;
+const HANDLE_REGEX = /^[A-Za-z0-9_]{1,30}$/;
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const RESERVED_HANDLES = new Set([
   'home',
@@ -213,7 +213,7 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
   let handleError: string | null = null;
   if (signupTouched.handle && cleanHandle.length > 0) {
     if (!HANDLE_REGEX.test(cleanHandle)) {
-      handleError = 'Use 3–30 letters, numbers, or underscores';
+      handleError = 'Use 1–30 letters, numbers, or underscores';
     } else if (RESERVED_HANDLES.has(cleanHandle.toLowerCase())) {
       handleError = 'This handle is reserved';
     }
@@ -227,8 +227,8 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
       : null;
 
   const passwordError =
-    signupTouched.password && signupPassword.length < 8
-      ? 'Password must be at least 8 characters'
+    signupTouched.password && signupPassword.length < 6
+      ? 'Password must be at least 6 characters'
       : null;
 
   const cleanInviteCode = inviteCode.trim();
@@ -251,7 +251,7 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
     HANDLE_REGEX.test(cleanHandle) &&
     !RESERVED_HANDLES.has(cleanHandle.toLowerCase()) &&
     EMAIL_REGEX.test(cleanEmail) &&
-    signupPassword.length >= 8 &&
+    signupPassword.length >= 6 &&
     (!inviteRequired || cleanInviteCode.length > 0) &&
     !submitting;
 
@@ -851,7 +851,7 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
                       passwordError ? 'text-[var(--danger)]' : 'text-[var(--text-secondary)]'
                     }`}
                   >
-                    Password (min 8 characters)
+                    Password (min 6 characters)
                   </label>
                   <div className="mt-0.5 flex items-center gap-2">
                     <input
@@ -864,7 +864,7 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
                         if (errorMessage) setErrorMessage(null);
                       }}
                       onBlur={() => setSignupTouched((prev) => ({ ...prev, password: true }))}
-                      placeholder="At least 8 characters"
+                      placeholder="At least 6 characters"
                       className="w-full min-w-0 border-0 bg-transparent text-[16px] leading-6 text-[var(--text-primary)] outline-none placeholder:text-[var(--text-secondary)]/60"
                     />
                     <button

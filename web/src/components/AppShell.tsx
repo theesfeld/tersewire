@@ -106,7 +106,8 @@ export function AppShell({ children }: AppShellProps) {
   const guestBrowsingBlocked = !currentUser && config.allow_guest_browsing === false;
   const hideRightSearch =
     guestBrowsingBlocked || pathname.startsWith('/explore') || pathname.startsWith('/search');
-  const hasPendingHomePosts = pendingFollowing + pendingLatest > 0;
+  const effectivePendingLatest = config.enable_global_latest_tab !== false ? pendingLatest : 0;
+  const hasPendingHomePosts = pendingFollowing + effectivePendingLatest > 0;
   const showGuestBanner = authChecked && !currentUser;
 
   // Close menus/drawer on navigation

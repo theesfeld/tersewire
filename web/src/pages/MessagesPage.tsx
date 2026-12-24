@@ -86,6 +86,7 @@ export function MessagesPage() {
 
   // Conversations list state
   const [conversations, setConversations] = useState<DMConversation[]>([]);
+  const [hasLoadedConvs, setHasLoadedConvs] = useState(false);
   const [loadingConvs, setLoadingConvs] = useState(true);
   const [convsError, setConvsError] = useState<string | null>(null);
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
@@ -114,11 +115,15 @@ export function MessagesPage() {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const activeConvIdRef = useRef<string | null>(null);
+  const conversationsRef = useRef<DMConversation[]>(conversations);
+  const lastMarkedReadByConvRef = useRef<Map<string, string>>(new Map());
   const convsReqIdRef = useRef(0);
   const threadReqIdRef = useRef(0);
   const shouldScrollBottomRef = useRef(false);
   const preserveScrollRef = useRef<{ prevHeight: number; prevTop: number } | null>(null);
   const handledWithParamRef = useRef<string | null>(null);
+
+  const currentUserId = currentUser?.id ?? null;
 
   const selectConversation = useCallback((convId: string | null) => {
     activeConvIdRef.current = convId;
@@ -129,29 +134,47 @@ export function MessagesPage() {
     activeConvIdRef.current = activeConvId;
   }, [activeConvId]);
 
+  useEffect(() => {
+    conversationsRef.current = conversations;
+  }, [conversations]);
+
+  useEffect(() => {
+    lastMarkedReadByConvRef.current.clear();
+  }, [currentUserId]);
+
+  // Keep global unread DM badge synced outside state updaters (avoids cross-component setState during render)
+  useEffect(() => {
+    if (!hasLoadedConvs || !currentUserId || !dmsEnabled) return;
+    setUnreadDMs(computeTotalUnread(conversations));
+  }, [hasLoadedConvs, currentUserId, dmsEnabled, conversations, setUnreadDMs]);
+
   const activeConversation = conversations.find((c) => c.id === activeConvId) ?? null;
 
-  const markConversationRead = useCallback(
-    async (convId: string, latestMsgId?: string) => {
-      try {
-        await api.markDMRead(convId, latestMsgId ?? '');
-        setConversations((prev) => {
-          const next = prev.map((c) => (c.id === convId ? { ...c, unread_count: 0 } : c));
-          setUnreadDMs(computeTotalUnread(next));
-          return next;
-        });
-      } catch {
-        // Non-critical read cursor error
+  const markConversationRead = useCallback(async (convId: string, latestMsgId?: string) => {
+    try {
+      await api.markDMRead(convId, latestMsgId ?? '');
+      const prevRead = lastMarkedReadByConvRef.current.get(convId);
+      if (latestMsgId) {
+        if (!prevRead || compareSnowflakeAsc(latestMsgId, prevRead) > 0) {
+          lastMarkedReadByConvRef.current.set(convId, latestMsgId);
+        }
+      } else if (prevRead === undefined) {
+        lastMarkedReadByConvRef.current.set(convId, '');
       }
-    },
-    [setUnreadDMs],
-  );
+      setConversations((prev) =>
+        prev.map((c) => (c.id === convId ? { ...c, unread_count: 0 } : c)),
+      );
+    } catch {
+      // Non-critical read cursor error
+    }
+  }, []);
 
   const loadConversations = useCallback(
     async (silent = false) => {
       if (!useAppStore.getState().currentUser || !dmsEnabled) {
         convsReqIdRef.current += 1;
         setConversations([]);
+        setHasLoadedConvs(false);
         setLoadingConvs(false);
         return;
       }
@@ -176,26 +199,40 @@ export function MessagesPage() {
           upsertUsers(users);
         }
 
-        let unreadTotal = computeTotalUnread(convs, res.unread_count);
         setConversations((prev) => {
           const prevById = new Map<string, DMConversation>();
           for (const c of prev) {
             prevById.set(c.id, c);
           }
 
+          const activeId = activeConvIdRef.current;
+
           const merged = convs.map((incoming) => {
             const existing = prevById.get(incoming.id);
+            let resolved = incoming;
             if (
               existing?.last_message_id &&
               (!incoming.last_message_id ||
                 compareSnowflakeAsc(existing.last_message_id, incoming.last_message_id) > 0)
             ) {
-              return existing;
+              resolved = existing;
             }
-            return incoming;
+
+            if (activeId && resolved.id === activeId && resolved.unread_count > 0) {
+              const markedReadId = lastMarkedReadByConvRef.current.get(activeId);
+              if (
+                markedReadId !== undefined &&
+                (!resolved.last_message_id ||
+                  (markedReadId !== '' &&
+                    compareSnowflakeAsc(resolved.last_message_id, markedReadId) <= 0))
+              ) {
+                resolved = { ...resolved, unread_count: 0 };
+              }
+            }
+
+            return resolved;
           });
 
-          const activeId = activeConvIdRef.current;
           if (activeId && !merged.some((c) => c.id === activeId)) {
             const activeLocal = prevById.get(activeId);
             if (activeLocal) {
@@ -203,12 +240,9 @@ export function MessagesPage() {
             }
           }
 
-          if (typeof res.unread_count !== 'number' || !Number.isFinite(res.unread_count)) {
-            unreadTotal = computeTotalUnread(merged);
-          }
           return merged;
         });
-        setUnreadDMs(unreadTotal);
+        setHasLoadedConvs(true);
         setConvsError(null);
         setLoadingConvs(false);
       } catch (err) {
@@ -224,7 +258,7 @@ export function MessagesPage() {
         }
       }
     },
-    [dmsEnabled, setUnreadDMs, upsertUsers],
+    [dmsEnabled, upsertUsers],
   );
 
   const loadMessages = useCallback(
@@ -274,10 +308,34 @@ export function MessagesPage() {
         }
 
         const newestMsg = chronological[chronological.length - 1];
-        if (newestMsg) {
-          void markConversationRead(convId, newestMsg.id);
-        } else if (mode === 'initial') {
-          void markConversationRead(convId);
+        if (mode === 'initial' || mode === 'refresh') {
+          if (newestMsg) {
+            setConversations((prev) => {
+              const target = prev.find((c) => c.id === convId);
+              if (!target) return prev;
+              const isNewerOrSame =
+                !target.last_message_id ||
+                compareSnowflakeAsc(newestMsg.id, target.last_message_id) >= 0;
+              const updated: DMConversation = isNewerOrSame
+                ? {
+                    ...target,
+                    last_message_id: newestMsg.id,
+                    last_message: newestMsg,
+                    last_message_at: newestMsg.created_at,
+                    unread_count: 0,
+                  }
+                : {
+                    ...target,
+                    unread_count: 0,
+                  };
+              return mode === 'refresh' && isNewerOrSame
+                ? upsertConversationAtTop(prev, updated)
+                : prev.map((c) => (c.id === convId ? updated : c));
+            });
+            await markConversationRead(convId, newestMsg.id);
+          } else if (mode === 'initial') {
+            await markConversationRead(convId);
+          }
         }
       } catch (err) {
         if (mode === 'initial' && reqId !== threadReqIdRef.current) return;
@@ -299,12 +357,11 @@ export function MessagesPage() {
     [addToast, markConversationRead],
   );
 
-  const currentUserId = currentUser?.id ?? null;
-
   // Initial conversations load
   useEffect(() => {
     if (!authChecked) return;
     if (!currentUserId || !dmsEnabled) {
+      setHasLoadedConvs(false);
       setLoadingConvs(false);
       return;
     }
@@ -409,23 +466,25 @@ export function MessagesPage() {
       const detail = custom.detail;
       const openConvId = activeConvIdRef.current;
 
-      // Refresh conversation list to update previews, ordering, and unread counts
-      void loadConversations(true);
-
       if (openConvId) {
-        // Refresh the currently open thread; if it's from the active peer (or unspecified), fetch & mark read
-        const currentConvs = conversations;
-        const active = currentConvs.find((c) => c.id === openConvId);
+        const active = conversationsRef.current.find((c) => c.id === openConvId);
         const peerId = active?.other_user?.id;
         if (!detail?.author_id || !peerId || detail.author_id === peerId) {
-          void loadMessages(openConvId, 'refresh');
+          void (async () => {
+            await loadMessages(openConvId, 'refresh');
+            await loadConversations(true);
+          })();
+          return;
         }
       }
+
+      // Refresh conversation list for non-active conversations
+      void loadConversations(true);
     }
 
     window.addEventListener(DM_MESSAGE_EVENT, handleIncomingDM);
     return () => window.removeEventListener(DM_MESSAGE_EVENT, handleIncomingDM);
-  }, [currentUserId, dmsEnabled, conversations, loadConversations, loadMessages]);
+  }, [currentUserId, dmsEnabled, loadConversations, loadMessages]);
 
   // Debounced people search inside the New Message modal
   useEffect(() => {
@@ -526,6 +585,10 @@ export function MessagesPage() {
     setSendError(null);
     try {
       const { message } = await api.sendDMMessage(targetConvId, trimmed);
+      const prevRead = lastMarkedReadByConvRef.current.get(targetConvId);
+      if (!prevRead || compareSnowflakeAsc(message.id, prevRead) > 0) {
+        lastMarkedReadByConvRef.current.set(targetConvId, message.id);
+      }
       if (activeConvIdRef.current === targetConvId) {
         shouldScrollBottomRef.current = true;
         setMessages((prev) => mergeMessagesChronological(prev, [message]));

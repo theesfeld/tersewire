@@ -134,7 +134,11 @@ export function ExplorePage() {
 
       const reqId = ++postReqIdRef.current;
       if (mode === 'initial') {
+        setPostIds([]);
+        setPostCursor(undefined);
+        setPostHasMore(false);
         setLoadingPosts(true);
+        setLoadingMorePosts(false);
         setPostError(null);
       } else {
         setLoadingMorePosts(true);
@@ -177,7 +181,11 @@ export function ExplorePage() {
       if (!query) return;
       const reqId = ++peopleReqIdRef.current;
       if (mode === 'initial') {
+        setPeople([]);
+        setPeopleCursor(undefined);
+        setPeopleHasMore(false);
         setLoadingPeople(true);
+        setLoadingMorePeople(false);
         setPeopleError(null);
       } else {
         setLoadingMorePeople(true);

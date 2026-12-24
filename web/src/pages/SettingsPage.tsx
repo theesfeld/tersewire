@@ -686,7 +686,7 @@ export function SettingsPage() {
 
   const feedOrderLabel =
     config.feed_order === 'reverse_chronological' ? 'Reverse-chronological' : config.feed_order;
-  const show2FASection = config.enable_2fa !== false;
+  const show2FASection = config.enable_2fa !== false || Boolean(currentUser?.totp_enabled);
 
   const quickNavItems = [
     { id: 'tw-settings-display', label: 'Display' },
