@@ -171,7 +171,7 @@ func (g *gateway) recordUserOriginCountry(ctx context.Context, r *http.Request, 
 		return
 	}
 	trustGeoHeader := g.svc.Instance != nil && g.svc.Instance.Policies().GeoBlockTrustHeader
-	cc, _ := g.svc.GeoIP.ResolveRequestCountry(clientIP(r), r.Header, g.isTrustProxy(), trustGeoHeader)
+	cc, _ := g.svc.GeoIP.ResolveRequestCountry(clientIP(r), r.Header, g.isTrustedProxyRequest(r), trustGeoHeader)
 	if cc != "" {
 		if err := g.svc.Gizmoduck.SetOriginCountry(ctx, user.ID, cc); err == nil {
 			user.OriginCountry = cc
@@ -240,7 +240,7 @@ func (g *gateway) handleRegister(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	setSessionCookie(w, r, g.svc.Config, g.livePolicies(), g.isTrustProxy(), token)
+	setSessionCookie(w, r, g.svc.Config, g.livePolicies(), g.isTrustedProxyRequest(r), token)
 	writeJSON(w, http.StatusCreated, authResponse{
 		User:  user,
 		Token: token,
@@ -274,7 +274,7 @@ func (g *gateway) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	g.recordUserOriginCountry(r.Context(), r, user)
 
-	setSessionCookie(w, r, g.svc.Config, g.livePolicies(), g.isTrustProxy(), token)
+	setSessionCookie(w, r, g.svc.Config, g.livePolicies(), g.isTrustedProxyRequest(r), token)
 	writeJSON(w, http.StatusOK, authResponse{
 		User:  user,
 		Token: token,
@@ -300,7 +300,7 @@ func (g *gateway) handleVerify2FA(w http.ResponseWriter, r *http.Request) {
 
 	g.recordUserOriginCountry(r.Context(), r, user)
 
-	setSessionCookie(w, r, g.svc.Config, g.livePolicies(), g.isTrustProxy(), token)
+	setSessionCookie(w, r, g.svc.Config, g.livePolicies(), g.isTrustedProxyRequest(r), token)
 	writeJSON(w, http.StatusOK, authResponse{
 		User:  user,
 		Token: token,
@@ -388,7 +388,7 @@ func (g *gateway) handleLogout(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	clearSessionCookie(w, r, g.svc.Config, g.livePolicies(), g.isTrustProxy())
+	clearSessionCookie(w, r, g.svc.Config, g.livePolicies(), g.isTrustedProxyRequest(r))
 	w.WriteHeader(http.StatusNoContent)
 }
 

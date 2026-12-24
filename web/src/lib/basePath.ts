@@ -33,3 +33,24 @@ export function withBasePath(path: string): string {
   }
   return `${base}${normalizedPath}`;
 }
+
+/**
+ * Resolves an asset/media URL against the active `BASE_PATH` when it is
+ * root-relative (starts with a single `/`), while preserving empty strings,
+ * absolute URLs (`http://`, `https://`, protocol-relative `//`), `data:`,
+ * `blob:`, and relative paths as-is.
+ */
+export function resolveAssetUrl(url: string | null | undefined): string {
+  const trimmed = url?.trim() ?? '';
+  if (!trimmed) {
+    return '';
+  }
+  if (/^(?:https?:\/\/|\/\/|data:|blob:)/i.test(trimmed)) {
+    return trimmed;
+  }
+  if (trimmed.startsWith('/')) {
+    return withBasePath(trimmed);
+  }
+  return trimmed;
+}
+

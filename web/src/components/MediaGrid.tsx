@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { resolveAssetUrl } from '../lib/basePath';
 import type { Media } from '../types/api';
 import { CloseIcon } from './Icons';
 
@@ -103,7 +104,7 @@ export function MediaGrid({
                 className="group block h-full w-full cursor-pointer border-0 bg-transparent p-0 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--accent)]"
               >
                 <img
-                  src={item.url}
+                  src={resolveAssetUrl(item.url)}
                   alt={item.alt_text || ''}
                   width={item.width > 0 ? item.width : undefined}
                   height={item.height > 0 ? item.height : undefined}

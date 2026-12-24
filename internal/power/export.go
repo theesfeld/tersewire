@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -87,8 +88,10 @@ func (s *Service) ExportAccountData(ctx context.Context, userID int64) (*model.A
 
 // RunAutoDelete soft-deletes live posts older than each author's configured users.auto_delete_days
 // (when auto_delete_days > 0), strictly preserving each user's pinned_post_id, and atomically
-// decrements users.post_count for all affected accounts. After committing, invokes the registered
-// AutoDeleteHook (if any) for each deleted post. Returns the total count of soft-deleted posts.
+// decrements users.post_count and referenced parent/target post reply_count, repost_count, and
+// quote_count. After committing, invokes the registered AutoDeleteHook (if any) with a bounded
+// shutdown-safe context for each deleted post and its referenced parent/target post IDs.
+// Returns the total count of soft-deleted posts.
 func (s *Service) RunAutoDelete(ctx context.Context) (int64, error) {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
@@ -106,7 +109,7 @@ func (s *Service) RunAutoDelete(ctx context.Context) (int64, error) {
 			  AND p.deleted_at IS NULL
 			  AND p.id IS DISTINCT FROM u.pinned_post_id
 			  AND p.created_at < NOW() - make_interval(days => u.auto_delete_days)
-			RETURNING p.id, p.author_id
+			RETURNING p.id, p.author_id, p.in_reply_to_post_id, p.repost_of_id, p.quote_of_id
 		),
 		per_author AS (
 			SELECT author_id, COUNT(*)::int AS cnt
@@ -119,30 +122,101 @@ func (s *Service) RunAutoDelete(ctx context.Context) (int64, error) {
 			FROM per_author pa
 			WHERE u.id = pa.author_id
 		)
-		SELECT id, author_id FROM doomed
+		SELECT id, author_id, in_reply_to_post_id, repost_of_id, quote_of_id FROM doomed
 	`)
 	if err != nil {
 		return 0, fmt.Errorf("run auto-delete posts: %w", err)
 	}
 
 	type deletedPost struct {
-		postID   int64
-		authorID int64
+		postID         int64
+		authorID       int64
+		relatedPostIDs []int64
 	}
 	deleted := make([]deletedPost, 0)
+	replyDeltas := make(map[int64]int32)
+	repostDeltas := make(map[int64]int32)
+	quoteDeltas := make(map[int64]int32)
+	affectedTargets := make(map[int64]struct{})
+
 	for rows.Next() {
-		var item deletedPost
-		if scanErr := rows.Scan(&item.postID, &item.authorID); scanErr != nil {
+		var (
+			postID        int64
+			authorID      int64
+			inReplyToID   *int64
+			repostOfID    *int64
+			quoteOfID     *int64
+		)
+		if scanErr := rows.Scan(&postID, &authorID, &inReplyToID, &repostOfID, &quoteOfID); scanErr != nil {
 			rows.Close()
 			return 0, fmt.Errorf("scan auto-deleted post: %w", scanErr)
 		}
-		deleted = append(deleted, item)
+
+		var related []int64
+		appendUnique := func(id int64) {
+			for _, existing := range related {
+				if existing == id {
+					return
+				}
+			}
+			related = append(related, id)
+		}
+		if inReplyToID != nil && *inReplyToID > 0 {
+			replyDeltas[*inReplyToID]++
+			affectedTargets[*inReplyToID] = struct{}{}
+			appendUnique(*inReplyToID)
+		}
+		if repostOfID != nil && *repostOfID > 0 {
+			repostDeltas[*repostOfID]++
+			affectedTargets[*repostOfID] = struct{}{}
+			appendUnique(*repostOfID)
+		}
+		if quoteOfID != nil && *quoteOfID > 0 {
+			quoteDeltas[*quoteOfID]++
+			affectedTargets[*quoteOfID] = struct{}{}
+			appendUnique(*quoteOfID)
+		}
+
+		deleted = append(deleted, deletedPost{
+			postID:         postID,
+			authorID:       authorID,
+			relatedPostIDs: related,
+		})
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
 		return 0, fmt.Errorf("iterate auto-deleted posts: %w", err)
 	}
 	rows.Close()
+
+	if len(affectedTargets) > 0 {
+		targetIDs := make([]int64, 0, len(affectedTargets))
+		for tid := range affectedTargets {
+			targetIDs = append(targetIDs, tid)
+		}
+		slices.Sort(targetIDs)
+
+		replyDecs := make([]int32, len(targetIDs))
+		repostDecs := make([]int32, len(targetIDs))
+		quoteDecs := make([]int32, len(targetIDs))
+		for i, tid := range targetIDs {
+			replyDecs[i] = replyDeltas[tid]
+			repostDecs[i] = repostDeltas[tid]
+			quoteDecs[i] = quoteDeltas[tid]
+		}
+
+		if _, err := tx.Exec(ctx, `
+			UPDATE posts p
+			SET reply_count  = GREATEST(p.reply_count - d.reply_dec, 0),
+			    repost_count = GREATEST(p.repost_count - d.repost_dec, 0),
+			    quote_count  = GREATEST(p.quote_count - d.quote_dec, 0)
+			FROM unnest($1::bigint[], $2::int[], $3::int[], $4::int[])
+			     AS d(id, reply_dec, repost_dec, quote_dec)
+			WHERE p.id = d.id
+		`, targetIDs, replyDecs, repostDecs, quoteDecs); err != nil {
+			return 0, fmt.Errorf("decrement auto-delete parent counters: %w", err)
+		}
+	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return 0, fmt.Errorf("commit auto-delete tx: %w", err)
@@ -151,9 +225,11 @@ func (s *Service) RunAutoDelete(ctx context.Context) (int64, error) {
 	s.hookMu.RLock()
 	hook := s.autoDeleteHook
 	s.hookMu.RUnlock()
-	if hook != nil {
+	if hook != nil && len(deleted) > 0 {
+		hookCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
 		for _, item := range deleted {
-			hook(ctx, item.postID, item.authorID)
+			hook(hookCtx, item.postID, item.authorID, item.relatedPostIDs)
 		}
 	}
 

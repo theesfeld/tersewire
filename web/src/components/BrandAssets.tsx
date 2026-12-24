@@ -1,3 +1,4 @@
+import { resolveAssetUrl } from '../lib/basePath';
 import { useAppStore } from '../store/useAppStore';
 
 export interface BrandMarkProps {
@@ -23,7 +24,9 @@ export interface BrandHeroProps {
  */
 export function BrandMark({ size = 28, className, alt = '' }: BrandMarkProps) {
   const theme = useAppStore((s) => s.theme);
-  const src = theme === 'light' ? '/brand/logo-mark-light.png' : '/brand/logo-mark-dark.png';
+  const src = resolveAssetUrl(
+    theme === 'light' ? '/brand/logo-mark-light.png' : '/brand/logo-mark-dark.png',
+  );
 
   return (
     <img
@@ -48,7 +51,7 @@ export function BrandMark({ size = 28, className, alt = '' }: BrandMarkProps) {
 export function BrandMascot({ size = 108, className, alt = '' }: BrandMascotProps) {
   const theme = useAppStore((s) => s.theme);
   const isLight = theme === 'light';
-  const src = isLight ? '/brand/mascot-light.png' : '/brand/mascot-dark.png';
+  const src = resolveAssetUrl(isLight ? '/brand/mascot-light.png' : '/brand/mascot-dark.png');
 
   return (
     <img
@@ -76,7 +79,7 @@ export function BrandMascot({ size = 108, className, alt = '' }: BrandMascotProp
  */
 export function BrandHero({ className, alt = 'Tersewire' }: BrandHeroProps) {
   const theme = useAppStore((s) => s.theme);
-  const src = theme === 'light' ? '/brand/hero-light.png' : '/brand/hero-dark.png';
+  const src = resolveAssetUrl(theme === 'light' ? '/brand/hero-light.png' : '/brand/hero-dark.png');
 
   return (
     <img

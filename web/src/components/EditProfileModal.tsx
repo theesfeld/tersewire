@@ -8,6 +8,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { api, isAPIError } from '../api/client';
+import { resolveAssetUrl } from '../lib/basePath';
 import { containsBioLink, countGraphemes, generateBannerStyle } from '../lib/text';
 import { useAppStore } from '../store/useAppStore';
 import type { User } from '../types/api';
@@ -257,7 +258,7 @@ export function EditProfileModal({ open, user, onClose, onSaved }: EditProfileMo
           >
             {bannerUrl && (
               <img
-                src={bannerUrl}
+                src={resolveAssetUrl(bannerUrl)}
                 alt="Profile banner preview"
                 className="block h-full w-full object-cover"
               />

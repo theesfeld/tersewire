@@ -24,7 +24,7 @@ type setupCompleteResponse struct {
 }
 
 func (g *gateway) handleSetupStatus(w http.ResponseWriter, r *http.Request) {
-	origin, host := detectOriginAndHost(r, g.isTrustProxy())
+	origin, host := detectOriginAndHost(r, g.isTrustedProxyRequest(r))
 
 	if g.svc.Instance == nil {
 		sc := g.serverConfig()
@@ -203,7 +203,7 @@ func (g *gateway) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	setSessionCookie(w, r, g.svc.Config, g.livePolicies(), g.isTrustProxy(), token)
+	setSessionCookie(w, r, g.svc.Config, g.livePolicies(), g.isTrustedProxyRequest(r), token)
 	writeJSON(w, http.StatusCreated, setupCompleteResponse{
 		User:   adminUser,
 		Token:  token,

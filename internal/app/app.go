@@ -271,9 +271,16 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 		return post.ID, nil
 	}
 	schedulerDone := powerSvc.StartScheduler(bgCtx, 15*time.Second, publishDraftFn)
-	powerSvc.SetAutoDeleteHook(func(hookCtx context.Context, postID, authorID int64) {
+	powerSvc.SetAutoDeleteHook(func(hookCtx context.Context, postID, authorID int64, relatedPostIDs []int64) {
 		if rdb != nil {
-			_ = rdb.Del(hookCtx, fmt.Sprintf("post:%d", postID), fmt.Sprintf("user:%d", authorID)).Err()
+			keys := make([]string, 0, 2+len(relatedPostIDs))
+			keys = append(keys, fmt.Sprintf("post:%d", postID), fmt.Sprintf("user:%d", authorID))
+			for _, relID := range relatedPostIDs {
+				if relID > 0 {
+					keys = append(keys, fmt.Sprintf("post:%d", relID))
+				}
+			}
+			_ = rdb.Del(hookCtx, keys...).Err()
 		}
 		if timelineSvc != nil {
 			timelineSvc.EnqueuePostDeleted(postID, authorID)

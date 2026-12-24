@@ -8,6 +8,7 @@ import {
   EyeIcon,
   EyeOffIcon,
 } from '../components/Icons';
+import { getBasePath } from '../lib/basePath';
 import { countGraphemes } from '../lib/text';
 import { useAppStore } from '../store/useAppStore';
 import type {
@@ -245,7 +246,13 @@ export function SetupPage() {
         const browserOrigin = typeof window !== 'undefined' ? window.location.origin : '';
         const detectedHost = res.detected_host || browserHost;
         const detectedDomain = res.public_domain || stripPort(detectedHost);
-        const detectedOrigin = res.public_url || res.detected_origin || browserOrigin;
+        const basePath = getBasePath();
+        const fallbackOrigin = (res.detected_origin || browserOrigin).replace(/\/+$/, '');
+        const fallbackPublicUrl =
+          fallbackOrigin && basePath && !fallbackOrigin.endsWith(basePath)
+            ? `${fallbackOrigin}${basePath}`
+            : fallbackOrigin;
+        const detectedOrigin = res.public_url || fallbackPublicUrl;
 
         setInstanceName(res.instance_name || 'Tersewire');
         setPublicDomain(detectedDomain);

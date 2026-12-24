@@ -818,19 +818,23 @@ func (g *gateway) hydrateStarterPack(ctx context.Context, pack *model.StarterPac
 		pack.Owner = g.svc.Gizmoduck.PublicCopy(owner)
 	}
 
-	if len(memberIDs) > 0 {
-		members := make([]*model.User, 0, len(memberIDs))
-		for _, mid := range memberIDs {
-			if u := byID[mid]; u != nil {
-				members = append(members, g.svc.Gizmoduck.PublicCopy(u))
-			}
+	members := make([]*model.User, 0, len(memberIDs))
+	for _, mid := range memberIDs {
+		if u := byID[mid]; u != nil {
+			members = append(members, g.svc.Gizmoduck.PublicCopy(u))
 		}
-		if viewerID != nil && len(members) > 0 && g.svc.Flock != nil {
-			_ = g.svc.Flock.AnnotateUsers(ctx, viewerID, members)
+	}
+	pack.Members = members
+
+	if viewerID != nil && g.svc.Flock != nil {
+		toAnnotate := make([]*model.User, 0, len(members)+1)
+		if pack.Owner != nil {
+			toAnnotate = append(toAnnotate, pack.Owner)
 		}
-		pack.Members = members
-	} else {
-		pack.Members = []*model.User{}
+		toAnnotate = append(toAnnotate, members...)
+		if len(toAnnotate) > 0 {
+			_ = g.svc.Flock.AnnotateUsers(ctx, viewerID, toAnnotate)
+		}
 	}
 }
 

@@ -491,3 +491,83 @@ func TestTweetypieProtectedRepliesQuotesRepostsAndFailClosed(t *testing.T) {
 		t.Fatalf("expected fail-closed error wrapping dbErr on CreatePost reply, got %v", err)
 	}
 }
+
+func TestRepostBareRepostAuthorVisibilityCheck(t *testing.T) {
+	env := setupTweetypieEnv(t)
+	ctx := env.ctx
+
+	userSvc := gizmoduck.New(env.db, env.rdb, env.sf, &config.Config{SessionTTL: time.Hour})
+	flockSvc := flock.New(env.db, env.rdb)
+	postSvc := tweetypie.New(env.db, env.rdb, env.sf, &config.Config{PostMaxChars: 256, MaxMediaPerPost: 4}, userSvc, flockSvc, nil, nil, nil)
+
+	suf := time.Now().UnixNano() % 1_000_000_000
+	var seq atomic.Int64
+	reg := func(prefix string) *model.User {
+		n := seq.Add(1)
+		h := fmt.Sprintf("brv_%s_%d_%d", prefix, suf, n)
+		u, _, err := userSvc.Register(ctx, h, h+"@tersewire.local", "password1234", prefix)
+		if err != nil {
+			t.Fatalf("Register %s: %v", prefix, err)
+		}
+		env.mu.Lock()
+		env.userIDs = append(env.userIDs, u.ID)
+		env.mu.Unlock()
+		return u
+	}
+
+	pubAuthor := reg("pub")
+	protReposter := reg("prot")
+	blockedReposter := reg("blk")
+	follower := reg("foll")
+	stranger := reg("strg")
+
+	protTrue := true
+	if _, err := userSvc.UpdateAccountSettings(ctx, protReposter.ID, gizmoduck.AccountSettingsPatch{IsProtected: &protTrue}); err != nil {
+		t.Fatalf("UpdateAccountSettings: %v", err)
+	}
+	if _, err := flockSvc.RequestFollow(ctx, follower.ID, protReposter.ID); err != nil {
+		t.Fatalf("RequestFollow: %v", err)
+	}
+	if approved, err := flockSvc.ApproveFollowRequest(ctx, protReposter.ID, follower.ID); err != nil || !approved {
+		t.Fatalf("ApproveFollowRequest: approved=%v err=%v", approved, err)
+	}
+	if err := flockSvc.Block(ctx, blockedReposter.ID, stranger.ID); err != nil {
+		t.Fatalf("Block: %v", err)
+	}
+
+	pubPost, err := postSvc.CreatePost(ctx, pubAuthor.ID, tweetypie.CreatePostInput{
+		Body: "Public original post for bare-repost visibility check",
+	})
+	if err != nil {
+		t.Fatalf("CreatePost pubPost: %v", err)
+	}
+
+	protRepost, err := postSvc.Repost(ctx, protReposter.ID, pubPost.ID)
+	if err != nil {
+		t.Fatalf("Repost by protReposter: %v", err)
+	}
+	blockedRepost, err := postSvc.Repost(ctx, blockedReposter.ID, pubPost.ID)
+	if err != nil {
+		t.Fatalf("Repost by blockedReposter: %v", err)
+	}
+
+	// Stranger cannot repost through a protected account's bare repost.
+	if _, err := postSvc.Repost(ctx, stranger.ID, protRepost.ID); !isTweetypieAppErr(err, model.ErrCodeForbidden) {
+		t.Fatalf("expected FORBIDDEN when stranger reposts protected bare repost, got %v", err)
+	}
+
+	// Stranger cannot repost through a blocked account's bare repost.
+	if _, err := postSvc.Repost(ctx, stranger.ID, blockedRepost.ID); !isTweetypieAppErr(err, model.ErrCodeBlocked) {
+		t.Fatalf("expected BLOCKED when stranger reposts blocked user's bare repost, got %v", err)
+	}
+
+	// Approved follower of protReposter CAN repost through protRepost, resolving to pubPost.
+	follRepost, err := postSvc.Repost(ctx, follower.ID, protRepost.ID)
+	if err != nil {
+		t.Fatalf("expected approved follower repost of protRepost to succeed, got %v", err)
+	}
+	if follRepost.RepostOfID == nil || *follRepost.RepostOfID != pubPost.ID {
+		t.Fatalf("expected follower repost to resolve to root post %d, got %v", pubPost.ID, follRepost.RepostOfID)
+	}
+}
+

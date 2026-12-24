@@ -303,14 +303,22 @@ func (g *gateway) execGQLRootField(ctx context.Context, opType, name string, arg
 				_ = g.svc.Flock.AnnotateUsers(ctx, viewerID, []*model.User{target})
 			}
 			alreadyFollowing := target.IsFollowing != nil && *target.IsFollowing
-			if alreadyFollowing {
-				removed, err := g.svc.Flock.Unfollow(ctx, viewer.ID, target.ID)
-				if err != nil {
-					return nil, "", err
+			if alreadyFollowing || target.FollowRequestPending {
+				if alreadyFollowing {
+					removed, err := g.svc.Flock.Unfollow(ctx, viewer.ID, target.ID)
+					if err != nil {
+						return nil, "", err
+					}
+					if removed && g.svc.Timeline != nil {
+						_ = g.svc.Timeline.OnUnfollow(ctx, viewer.ID, target.ID)
+					}
 				}
-				_ = g.svc.Flock.CancelFollowRequest(ctx, viewer.ID, target.ID)
-				if removed && g.svc.Timeline != nil {
-					_ = g.svc.Timeline.OnUnfollow(ctx, viewer.ID, target.ID)
+				if target.FollowRequestPending {
+					if err := g.svc.Flock.CancelFollowRequest(ctx, viewer.ID, target.ID); err != nil {
+						return nil, "", err
+					}
+				} else if viewer.ID != target.ID {
+					_ = g.svc.Flock.CancelFollowRequest(ctx, viewer.ID, target.ID)
 				}
 				return map[string]any{"following": false, "requested": false}, "ToggleFollowResult", nil
 			}

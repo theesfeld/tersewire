@@ -605,3 +605,70 @@ func TestGizmoduckRoleAndSuspension(t *testing.T) {
 	}
 }
 
+type stubPolicyChecker struct {
+	sessionTTLHours int
+}
+
+func (s *stubPolicyChecker) CheckHandleAllowed(_ string) error     { return nil }
+func (s *stubPolicyChecker) CheckRegistrationEmail(_ string) error { return nil }
+func (s *stubPolicyChecker) MinPasswordLength() int                { return 8 }
+func (s *stubPolicyChecker) MaxBioChars() int                      { return 160 }
+func (s *stubPolicyChecker) SessionTTLHours() int                  { return s.sessionTTLHours }
+
+func TestCreateSessionHonorsLiveSessionTTLHours(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+	suf := uniqueSuffix()
+
+	u, _, err := env.svc.Register(ctx, "TTLTest_"+suf, "ttl."+suf+"@tersewire.local", "password123", "TTL Tester")
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	cleanupUsers(t, env.pool, env.rdb, []int64{u.ID}, []string{u.Handle})
+
+	checkSessionExpiry := func(rawTok string, wantDuration time.Duration) {
+		t.Helper()
+		tokenHash, _ := hashSessionToken(rawTok)
+		var expiresAt time.Time
+		if err := env.pool.QueryRow(ctx, `SELECT expires_at FROM sessions WHERE token_hash = $1`, tokenHash).Scan(&expiresAt); err != nil {
+			t.Fatalf("query session expires_at: %v", err)
+		}
+		remaining := time.Until(expiresAt)
+		if remaining < wantDuration-2*time.Minute || remaining > wantDuration+2*time.Minute {
+			t.Fatalf("session expires_at remaining=%v, want ~%v", remaining, wantDuration)
+		}
+	}
+
+	// 1. Live policy SessionTTLHours takes precedence over cfg.SessionTTL.
+	pol := &stubPolicyChecker{sessionTTLHours: 6}
+	env.svc.SetPolicyChecker(pol)
+	defer env.svc.SetPolicyChecker(nil)
+
+	tok6h, err := env.svc.CreateSession(ctx, u.ID)
+	if err != nil {
+		t.Fatalf("CreateSession (6h): %v", err)
+	}
+	checkSessionExpiry(tok6h, 6*time.Hour)
+
+	// 2. Updating live policy takes effect immediately on the next CreateSession.
+	pol.sessionTTLHours = 48
+	tok48h, err := env.svc.CreateSession(ctx, u.ID)
+	if err != nil {
+		t.Fatalf("CreateSession (48h): %v", err)
+	}
+	checkSessionExpiry(tok48h, 48*time.Hour)
+
+	// 3. When policy returns 0, falls back to cfg.SessionTTL (24h in setupTestEnv).
+	pol.sessionTTLHours = 0
+	if got := env.svc.sessionTTL(); got != env.svc.cfg.SessionTTL {
+		t.Fatalf("expected fallback to cfg.SessionTTL (%v), got %v", env.svc.cfg.SessionTTL, got)
+	}
+
+	// 4. When both policy and cfg.SessionTTL are unset/zero, falls back to defaultSessionTTL (30d).
+	bareSvc := New(env.pool, env.rdb, env.sf, &config.Config{})
+	if got := bareSvc.sessionTTL(); got != defaultSessionTTL {
+		t.Fatalf("expected fallback to defaultSessionTTL (%v), got %v", defaultSessionTTL, got)
+	}
+}
+
+

@@ -457,6 +457,34 @@ func TestGraphQLParityAndNotificationsMutedWords(t *testing.T) {
 		t.Fatalf("expected FOLLOW_REQUEST notification for privgql, got %d %s", nResp.StatusCode, string(nRaw))
 	}
 
+	// 2b. Toggling follow again on protected account cancels the pending follow request.
+	resp, raw = env.doReq(http.MethodPost, "/graphql", viewerTok, map[string]any{
+		"query": `mutation { toggleFollow(handle: "privgql") { following requested } }`,
+	}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("graphql toggleFollow cancel: %d %s", resp.StatusCode, string(raw))
+	}
+	var tfCancel struct {
+		Data struct {
+			ToggleFollow struct {
+				Following bool `json:"following"`
+				Requested bool `json:"requested"`
+			} `json:"toggleFollow"`
+		} `json:"data"`
+		Errors []graphqlError `json:"errors"`
+	}
+	if err := json.Unmarshal(raw, &tfCancel); err != nil {
+		t.Fatalf("unmarshal toggleFollow cancel: %v", err)
+	}
+	if len(tfCancel.Errors) > 0 || tfCancel.Data.ToggleFollow.Following || tfCancel.Data.ToggleFollow.Requested {
+		t.Fatalf("expected following=false requested=false when canceling pending follow request via GraphQL, got %s", string(raw))
+	}
+	// Confirm follow request was actually removed from privgql's pending list.
+	frResp, frRaw := env.doReq(http.MethodGet, "/api/v1/follow-requests", privTok, nil, nil)
+	if frResp.StatusCode != http.StatusOK || strings.Contains(string(frRaw), viewerUser.Handle) {
+		t.Fatalf("expected viewer follow request to be canceled, got %d %s", frResp.StatusCode, string(frRaw))
+	}
+
 	// 3. Disable global latest tab -> GraphQL latestTimeline returns 403 FORBIDDEN error.
 	env.patchPolicies(map[string]any{
 		"enable_global_latest_tab": false,
@@ -707,7 +735,7 @@ func TestSharedGlobalSSEHubMultiplexing(t *testing.T) {
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		g.sseHub.mu.Lock()
-		running := g.sseHub.running
+		running := g.sseHub.current != nil
 		count := len(g.sseHub.clients)
 		g.sseHub.mu.Unlock()
 		if !running && count == 0 {

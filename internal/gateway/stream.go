@@ -38,6 +38,13 @@ func getSSEHeartbeatInterval() time.Duration {
 	return d
 }
 
+type sseHubRun struct {
+	readyCh  chan struct{}
+	doneCh   chan struct{}
+	readyErr error
+	cancel   context.CancelFunc
+}
+
 // globalSSEHub multiplexes a single Redis Pub/Sub subscription on "sse:global"
 // across all connected in-process SSE clients. The background reader goroutine
 // starts lazily when the first client connects and shuts down cleanly when the
@@ -45,13 +52,9 @@ func getSSEHeartbeatInterval() time.Duration {
 type globalSSEHub struct {
 	rdb *redis.Client
 
-	mu       sync.Mutex
-	clients  map[chan string]struct{}
-	running  bool
-	readyCh  chan struct{}
-	readyErr error
-	cancel   context.CancelFunc
-	doneCh   chan struct{}
+	mu      sync.Mutex
+	clients map[chan string]struct{}
+	current *sseHubRun
 	// subStarts tracks how many Redis Subscribe loops have been started (useful for observability & tests).
 	subStarts atomic.Int64
 }
@@ -71,33 +74,28 @@ func (h *globalSSEHub) subscribe(ctx context.Context) (ch chan string, done <-ch
 		h.clients = make(map[chan string]struct{})
 	}
 	h.clients[ch] = struct{}{}
-	if !h.running {
+	if h.current == nil {
 		runCtx, cancel := context.WithCancel(context.Background())
-		readyCh := make(chan struct{})
-		doneCh := make(chan struct{})
-		h.running = true
-		h.cancel = cancel
-		h.readyCh = readyCh
-		h.readyErr = nil
-		h.doneCh = doneCh
+		run := &sseHubRun{
+			readyCh: make(chan struct{}),
+			doneCh:  make(chan struct{}),
+			cancel:  cancel,
+		}
+		h.current = run
 		h.subStarts.Add(1)
-		go h.run(runCtx, readyCh, doneCh)
+		go h.run(runCtx, run)
 	}
-	readyCh := h.readyCh
-	doneCh := h.doneCh
+	run := h.current
 	h.mu.Unlock()
 
 	waitCtx, waitCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer waitCancel()
 
 	select {
-	case <-readyCh:
-		h.mu.Lock()
-		readyErr := h.readyErr
-		h.mu.Unlock()
-		if readyErr != nil {
+	case <-run.readyCh:
+		if run.readyErr != nil {
 			h.unsubscribe(ch)
-			return nil, nil, nil, readyErr
+			return nil, nil, nil, run.readyErr
 		}
 	case <-waitCtx.Done():
 		h.unsubscribe(ch)
@@ -110,19 +108,15 @@ func (h *globalSSEHub) subscribe(ctx context.Context) (ch chan string, done <-ch
 			h.unsubscribe(ch)
 		})
 	}
-	return ch, doneCh, unsub, nil
+	return ch, run.doneCh, unsub, nil
 }
 
 func (h *globalSSEHub) unsubscribe(ch chan string) {
 	h.mu.Lock()
 	delete(h.clients, ch)
-	if len(h.clients) == 0 && h.running {
-		cancel := h.cancel
-		h.running = false
-		h.cancel = nil
-		h.readyCh = nil
-		h.readyErr = nil
-		h.doneCh = nil
+	if len(h.clients) == 0 && h.current != nil {
+		cancel := h.current.cancel
+		h.current = nil
 		h.mu.Unlock()
 		if cancel != nil {
 			cancel()
@@ -132,30 +126,28 @@ func (h *globalSSEHub) unsubscribe(ch chan string) {
 	h.mu.Unlock()
 }
 
-func (h *globalSSEHub) run(runCtx context.Context, readyCh, doneCh chan struct{}) {
+func (h *globalSSEHub) run(runCtx context.Context, run *sseHubRun) {
 	pubsub := h.rdb.Subscribe(runCtx, sseGlobalChannel)
 	defer func() {
 		_ = pubsub.Close()
-		close(doneCh)
+		close(run.doneCh)
 	}()
 
 	subCtx, subCancel := context.WithTimeout(runCtx, 5*time.Second)
 	_, err := pubsub.Receive(subCtx)
 	subCancel()
 	if err != nil {
+		run.readyErr = err
 		h.mu.Lock()
-		if h.readyCh == readyCh {
-			h.readyErr = err
-			h.running = false
-			h.cancel = nil
-			h.doneCh = nil
+		if h.current == run {
+			h.current = nil
 		}
 		h.mu.Unlock()
-		close(readyCh)
+		close(run.readyCh)
 		return
 	}
 
-	close(readyCh)
+	close(run.readyCh)
 	msgCh := pubsub.Channel()
 
 	for {
@@ -165,11 +157,8 @@ func (h *globalSSEHub) run(runCtx context.Context, readyCh, doneCh chan struct{}
 		case msg, open := <-msgCh:
 			if !open {
 				h.mu.Lock()
-				if h.readyCh == readyCh {
-					h.running = false
-					h.cancel = nil
-					h.readyCh = nil
-					h.doneCh = nil
+				if h.current == run {
+					h.current = nil
 				}
 				h.mu.Unlock()
 				return

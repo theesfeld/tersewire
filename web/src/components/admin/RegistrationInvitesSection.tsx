@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { api, isAPIError } from '../../api/client';
+import { getBasePath } from '../../lib/basePath';
 import { LinkIcon, PlusIcon, TrashIcon } from '../Icons';
 import { useAppStore } from '../../store/useAppStore';
 import type {
@@ -116,11 +117,24 @@ export function RegistrationInvitesSection({
   }, [loadInvites]);
 
   const inviteBaseOrigin = useMemo(() => {
-    const raw = config.public_url?.trim();
-    if (raw) return raw.replace(/\/+$/, '');
-    if (typeof window !== 'undefined') return window.location.origin;
-    return '';
-  }, [config.public_url]);
+    const configBase = (config.base_path ?? '').trim();
+    const normalizedConfigBase =
+      configBase && configBase !== '/'
+        ? (configBase.startsWith('/') ? configBase : `/${configBase}`).replace(/\/+$/, '')
+        : '';
+    const basePath = getBasePath() || normalizedConfigBase;
+    const raw = config.public_url?.trim().replace(/\/+$/, '');
+    if (raw) {
+      if (basePath && !raw.endsWith(basePath)) {
+        return `${raw}${basePath}`;
+      }
+      return raw;
+    }
+    if (typeof window !== 'undefined') {
+      return `${window.location.origin}${basePath}`;
+    }
+    return basePath;
+  }, [config.public_url, config.base_path]);
 
   async function handleCopy(text: string, label: string) {
     try {

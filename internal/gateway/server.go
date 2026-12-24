@@ -431,10 +431,33 @@ func extractTrustedClientIP(r *http.Request, trustProxy bool) string {
 	return peerAddr.String()
 }
 
+func peerIsPrivateOrLoopback(remoteAddr string) bool {
+	addr, ok := parseIPAddr(remoteAddr)
+	return ok && isPrivateOrLoopback(addr)
+}
+
+func isTrustedProxyRequest(r *http.Request, trustProxy bool) bool {
+	if !trustProxy || r == nil {
+		return false
+	}
+	if trusted, ok := trustedProxyPeerFromContext(r.Context()); ok {
+		return trusted
+	}
+	return peerIsPrivateOrLoopback(r.RemoteAddr)
+}
+
+func (g *gateway) isTrustedProxyRequest(r *http.Request) bool {
+	return isTrustedProxyRequest(r, g.isTrustProxy())
+}
+
 func newTrustedRealIPMiddleware(trustProxyFn func() bool) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if trustProxyFn != nil && trustProxyFn() {
+			trustProxy := trustProxyFn != nil && trustProxyFn()
+			peerAddr, peerOK := parseIPAddr(r.RemoteAddr)
+			peerTrusted := trustProxy && peerOK && isPrivateOrLoopback(peerAddr)
+			r = r.WithContext(withTrustedProxyPeer(r.Context(), peerTrusted))
+			if peerTrusted {
 				if ip := extractTrustedClientIP(r, true); ip != "" {
 					r.RemoteAddr = net.JoinHostPort(ip, "0")
 				}

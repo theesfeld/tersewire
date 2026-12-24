@@ -221,7 +221,7 @@ func (g *gateway) rssSiteMeta(r *http.Request) (baseURL string, instanceName str
 		scheme := "http"
 		if r.TLS != nil {
 			scheme = "https"
-		} else if g.isTrustProxy() {
+		} else if g.isTrustedProxyRequest(r) {
 			xfp := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
 			if idx := strings.IndexByte(xfp, ','); idx >= 0 {
 				xfp = strings.TrimSpace(xfp[:idx])

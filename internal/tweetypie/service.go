@@ -612,6 +612,12 @@ func (s *Service) Repost(ctx context.Context, userID, targetPostID int64) (*mode
 
 	// Cannot repost a bare repost: resolve to the underlying original post.
 	if targetRepostOf != nil {
+		if targetAuthorID != userID {
+			viewerID := userID
+			if err := s.checkAuthorVisibility(ctx, targetAuthorID, &viewerID); err != nil {
+				return nil, err
+			}
+		}
 		resolvedTargetID = *targetRepostOf
 		err = tx.QueryRow(ctx, `
 			SELECT author_id

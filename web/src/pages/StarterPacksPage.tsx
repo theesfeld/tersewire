@@ -522,13 +522,11 @@ function StarterPackDetailView({ slug }: { slug: string }) {
     try {
       const { starter_pack } = await api.getStarterPack(slug);
       setPack(starter_pack);
-      const usersToSync: User[] = [];
-      if (starter_pack.owner) usersToSync.push(starter_pack.owner);
-      if (Array.isArray(starter_pack.members)) {
-        usersToSync.push(...starter_pack.members);
+      if (starter_pack.owner) {
+        upsertUsers([starter_pack.owner], false);
       }
-      if (usersToSync.length > 0) {
-        upsertUsers(usersToSync, true);
+      if (Array.isArray(starter_pack.members) && starter_pack.members.length > 0) {
+        upsertUsers(starter_pack.members, true);
       }
     } catch (err) {
       setError(isAPIError(err) ? err.message : 'Starter Pack not found.');
@@ -589,6 +587,9 @@ function StarterPackDetailView({ slug }: { slug: string }) {
       // Refresh hydrated member states so every row reflects updated following/requested flags
       const { starter_pack: refreshed } = await api.getStarterPack(pack.slug);
       setPack(refreshed);
+      if (refreshed.owner) {
+        upsertUsers([refreshed.owner], false);
+      }
       if (Array.isArray(refreshed.members) && refreshed.members.length > 0) {
         upsertUsers(refreshed.members, true);
       }

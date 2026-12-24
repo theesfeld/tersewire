@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { resolveAssetUrl } from '../lib/basePath';
 import type { Media } from '../types/api';
 import { ChevronLeftIcon, ChevronRightIcon, CloseIcon } from './Icons';
 
@@ -143,7 +144,7 @@ export function LightboxModal({
         onClick={onClose}
       >
         <img
-          src={current.url}
+          src={resolveAssetUrl(current.url)}
           alt={current.alt_text || `Image ${currentIndex + 1} of ${media.length}`}
           onClick={(event) => event.stopPropagation()}
           draggable={false}

@@ -1,5 +1,6 @@
 import { useEffect, useState, type CSSProperties, type MouseEvent } from 'react';
 import type { User } from '../types/api';
+import { resolveAssetUrl } from '../lib/basePath';
 import { generateAvatarDataUri } from '../lib/text';
 
 export type AvatarSize = 20 | 32 | 40 | 48 | 134;
@@ -45,7 +46,7 @@ export function Avatar({
 }: AvatarProps) {
   const handle = handleProp ?? user?.handle ?? '';
   const displayName = displayNameProp ?? user?.display_name ?? '';
-  const rawUrl = (src !== undefined ? src : user?.avatar_url)?.trim() ?? '';
+  const rawUrl = resolveAssetUrl(src !== undefined ? src : user?.avatar_url);
 
   const [imgFailed, setImgFailed] = useState(false);
 

@@ -18,7 +18,7 @@ import { PostCard } from '../components/PostCard';
 import { BioRichText } from '../components/RichText';
 import { PostSkeletonList, ProfileSkeleton, UserRowSkeletonList } from '../components/Skeleton';
 import { UserRow } from '../components/UserRow';
-import { withBasePath } from '../lib/basePath';
+import { resolveAssetUrl, withBasePath } from '../lib/basePath';
 import { formatFullCount, formatJoinedDate, generateBannerStyle } from '../lib/text';
 import { useAppStore } from '../store/useAppStore';
 import type { Media, Post, User } from '../types/api';
@@ -837,7 +837,7 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
             className="block h-full w-full cursor-pointer border-0 bg-transparent p-0"
           >
             <img
-              src={profileUser.banner_url}
+              src={resolveAssetUrl(profileUser.banner_url)}
               alt={`${profileUser.display_name}'s profile banner`}
               className="block h-full w-full object-cover"
             />
@@ -1214,7 +1214,7 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
                         className="block h-full w-full cursor-pointer border-0 bg-transparent p-0"
                       >
                         <img
-                          src={media.url}
+                          src={resolveAssetUrl(media.url)}
                           alt={media.alt_text || `Photo by @${post.author.handle}`}
                           loading="lazy"
                           className="block h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"

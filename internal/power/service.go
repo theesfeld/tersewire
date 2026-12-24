@@ -23,8 +23,8 @@ const (
 )
 
 // AutoDeleteHook is invoked after RunAutoDelete commits for each soft-deleted post
-// so callers can invalidate caches and fanout timelines.
-type AutoDeleteHook func(ctx context.Context, postID, authorID int64)
+// so callers can invalidate caches (including referenced parent/target posts) and fanout timelines.
+type AutoDeleteHook func(ctx context.Context, postID, authorID int64, relatedPostIDs []int64)
 
 // Service provides Tersewire v2 power-user features backed strictly by local PostgreSQL 16
 // with zero external services, zero algorithmic ranking, and strict reverse-chronological ordering.

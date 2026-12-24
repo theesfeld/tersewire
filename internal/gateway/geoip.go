@@ -86,7 +86,7 @@ func (g *gateway) geoBlockMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		cc, src := g.svc.GeoIP.ResolveRequestCountry(ip, r.Header, g.isTrustProxy(), pol.GeoBlockTrustHeader)
+		cc, src := g.svc.GeoIP.ResolveRequestCountry(ip, r.Header, g.isTrustedProxyRequest(r), pol.GeoBlockTrustHeader)
 		if g.svc.GeoIP.ShouldBlockResolved(cc, src, pol.GeoBlockMode, pol.GeoBlockCountries) {
 			writeError(w, model.ErrGeoBlocked("Access from your region is not permitted on this instance"))
 			return

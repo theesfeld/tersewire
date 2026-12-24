@@ -882,7 +882,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       };
     });
 
-    timelineStream.reconnect();
+    if (get().config.allow_guest_browsing === false) {
+      timelineStream.disconnect();
+    } else {
+      timelineStream.reconnect();
+    }
     get().addToast('Signed out');
   },
 

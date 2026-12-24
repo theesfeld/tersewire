@@ -865,6 +865,11 @@ func (s *Service) PostEditWindowMin() int {
 	return p.PostEditWindowMin
 }
 
+// SessionTTLHours returns the live configured session lifetime in hours.
+func (s *Service) SessionTTLHours() int {
+	return s.Policies().SessionTTLHours
+}
+
 // CheckHandleAllowed enforces live MinHandleLength and custom ReservedHandles policies.
 func (s *Service) CheckHandleAllowed(handle string) error {
 	p := s.Policies()

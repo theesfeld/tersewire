@@ -1194,7 +1194,7 @@ func TestAccountExportAndAutoDelete(t *testing.T) {
 		hookMu      sync.Mutex
 		hookDeleted = map[int64]int64{}
 	)
-	env.svc.SetAutoDeleteHook(func(_ context.Context, postID, authorID int64) {
+	env.svc.SetAutoDeleteHook(func(_ context.Context, postID, authorID int64, _ []int64) {
 		hookMu.Lock()
 		hookDeleted[postID] = authorID
 		hookMu.Unlock()
@@ -1279,6 +1279,160 @@ func TestAccountExportAndAutoDelete(t *testing.T) {
 	hookMu.Unlock()
 }
 
+func TestScheduledDraftBlockedForSuspendedAccount(t *testing.T) {
+	env := setupPowerEnv(t)
+	alice := env.createUser(t, "alice_susp_draft")
+
+	future := time.Now().UTC().Add(1 * time.Hour)
+	draft, err := env.svc.CreateDraft(env.ctx, alice, power.DraftInput{
+		Body:        "Must never publish once suspended",
+		ScheduledAt: &future,
+	})
+	if err != nil {
+		t.Fatalf("CreateDraft: %v", err)
+	}
+	if _, err := env.pool.Exec(env.ctx, `UPDATE post_drafts SET scheduled_at = NOW() - INTERVAL '2 minutes' WHERE id = $1`, draft.ID); err != nil {
+		t.Fatalf("backdate draft: %v", err)
+	}
+	if _, err := env.pool.Exec(env.ctx, `UPDATE users SET suspended_at = NOW() WHERE id = $1`, alice); err != nil {
+		t.Fatalf("suspend alice: %v", err)
+	}
+
+	called := 0
+	published, pubErr := env.svc.PublishDueScheduled(env.ctx, func(_ context.Context, _ model.PostDraft) (int64, error) {
+		called++
+		return env.sf.MustNextID(), nil
+	})
+	if published != 0 {
+		t.Fatalf("expected 0 published drafts for suspended user, got %d", published)
+	}
+	if called != 0 {
+		t.Fatalf("publishFn must NEVER be called for suspended user, called %d times", called)
+	}
+	if !isAppErr(pubErr, http.StatusForbidden, model.ErrCodeAccountSuspended) {
+		t.Fatalf("expected ACCOUNT_SUSPENDED error, got %v", pubErr)
+	}
+
+	var (
+		publishedPostID *int64
+		attempts        int
+		lastError       string
+		failedAt        *time.Time
+	)
+	if err := env.pool.QueryRow(env.ctx, `
+		SELECT published_post_id, publish_attempts, last_error, failed_at
+		FROM post_drafts
+		WHERE id = $1
+	`, draft.ID).Scan(&publishedPostID, &attempts, &lastError, &failedAt); err != nil {
+		t.Fatalf("query quarantined draft: %v", err)
+	}
+	if publishedPostID != nil {
+		t.Fatalf("expected published_post_id=nil, got %d", *publishedPostID)
+	}
+	if attempts != 1 || lastError == "" || failedAt == nil {
+		t.Fatalf("expected attempts=1, non-empty last_error, non-nil failed_at; got attempts=%d last_error=%q failed_at=%v", attempts, lastError, failedAt)
+	}
+
+	// Second run must skip the permanently quarantined draft without retrying.
+	published2, pubErr2 := env.svc.PublishDueScheduled(env.ctx, func(_ context.Context, _ model.PostDraft) (int64, error) {
+		called++
+		return env.sf.MustNextID(), nil
+	})
+	if published2 != 0 || pubErr2 != nil || called != 0 {
+		t.Fatalf("expected quarantined draft to be skipped on retry, got published=%d err=%v called=%d", published2, pubErr2, called)
+	}
+}
+
+func TestRunAutoDeleteDecrementsParentCountersAndInvalidatesRelated(t *testing.T) {
+	env := setupPowerEnv(t)
+	alice := env.createUser(t, "alice_autodel_cnt")
+	bob := env.createUser(t, "bob_autodel_cnt")
+
+	if _, err := env.pool.Exec(env.ctx, `UPDATE users SET auto_delete_days = 30 WHERE id = $1`, alice); err != nil {
+		t.Fatalf("set alice auto_delete_days: %v", err)
+	}
+
+	now := time.Now().UTC()
+	bobPost := env.createPost(t, bob, "Bob root post", now.Add(-60*24*time.Hour))
+
+	// Create 3 old posts by Alice referencing bobPost (reply, repost, quote) and set Bob's counters.
+	oldTime := now.Add(-45 * 24 * time.Hour)
+	replyID := env.sf.MustNextID()
+	repostID := env.sf.MustNextID()
+	quoteID := env.sf.MustNextID()
+
+	if _, err := env.pool.Exec(env.ctx, `
+		INSERT INTO posts (id, author_id, body, entities, in_reply_to_post_id, in_reply_to_user_id, conversation_id, created_at)
+		VALUES ($1, $2, 'Old reply', '{"mentions":[],"hashtags":[],"urls":[]}'::jsonb, $3, $4, $3, $5)
+	`, replyID, alice, bobPost, bob, oldTime); err != nil {
+		t.Fatalf("insert old reply: %v", err)
+	}
+	if _, err := env.pool.Exec(env.ctx, `
+		INSERT INTO posts (id, author_id, body, entities, conversation_id, repost_of_id, created_at)
+		VALUES ($1, $2, '', '{"mentions":[],"hashtags":[],"urls":[]}'::jsonb, $1, $3, $4)
+	`, repostID, alice, bobPost, oldTime); err != nil {
+		t.Fatalf("insert old repost: %v", err)
+	}
+	if _, err := env.pool.Exec(env.ctx, `
+		INSERT INTO posts (id, author_id, body, entities, conversation_id, quote_of_id, created_at)
+		VALUES ($1, $2, 'Old quote', '{"mentions":[],"hashtags":[],"urls":[]}'::jsonb, $1, $3, $4)
+	`, quoteID, alice, bobPost, oldTime); err != nil {
+		t.Fatalf("insert old quote: %v", err)
+	}
+	if _, err := env.pool.Exec(env.ctx, `UPDATE users SET post_count = 3 WHERE id = $1`, alice); err != nil {
+		t.Fatalf("set alice post_count: %v", err)
+	}
+	if _, err := env.pool.Exec(env.ctx, `
+		UPDATE posts SET reply_count = 2, repost_count = 1, quote_count = 1 WHERE id = $1
+	`, bobPost); err != nil {
+		t.Fatalf("set bobPost counters: %v", err)
+	}
+
+	var (
+		hookMu       sync.Mutex
+		relatedSeen  = map[int64][]int64{}
+		hookCtxValid = true
+	)
+	env.svc.SetAutoDeleteHook(func(hookCtx context.Context, postID, _ int64, relatedPostIDs []int64) {
+		hookMu.Lock()
+		defer hookMu.Unlock()
+		if hookCtx.Err() != nil {
+			hookCtxValid = false
+		}
+		relatedSeen[postID] = append([]int64(nil), relatedPostIDs...)
+	})
+
+	deleted, err := env.svc.RunAutoDelete(env.ctx)
+	if err != nil {
+		t.Fatalf("RunAutoDelete: %v", err)
+	}
+	if deleted != 3 {
+		t.Fatalf("expected 3 auto-deleted posts, got %d", deleted)
+	}
+
+	var replyCnt, repostCnt, quoteCnt int
+	if err := env.pool.QueryRow(env.ctx, `
+		SELECT reply_count, repost_count, quote_count FROM posts WHERE id = $1
+	`, bobPost).Scan(&replyCnt, &repostCnt, &quoteCnt); err != nil {
+		t.Fatalf("query bobPost counters: %v", err)
+	}
+	if replyCnt != 1 || repostCnt != 0 || quoteCnt != 0 {
+		t.Fatalf("unexpected bobPost counters after RunAutoDelete: reply=%d (want 1) repost=%d (want 0) quote=%d (want 0)", replyCnt, repostCnt, quoteCnt)
+	}
+
+	hookMu.Lock()
+	defer hookMu.Unlock()
+	if !hookCtxValid {
+		t.Fatal("expected AutoDeleteHook to receive a non-canceled hookCtx")
+	}
+	for _, id := range []int64{replyID, repostID, quoteID} {
+		rel := relatedSeen[id]
+		if len(rel) != 1 || rel[0] != bobPost {
+			t.Fatalf("expected relatedPostIDs=[%d] for deleted post %d, got %v", bobPost, id, rel)
+		}
+	}
+}
+
 func equalInt64Slice(a, b []int64) bool {
 	if len(a) != len(b) {
 		return false
@@ -1290,3 +1444,4 @@ func equalInt64Slice(a, b []int64) bool {
 	}
 	return true
 }
+

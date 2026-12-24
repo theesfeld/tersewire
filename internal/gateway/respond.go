@@ -34,12 +34,22 @@ type ctxKey uint8
 const (
 	ctxKeyViewer ctxKey = iota + 1
 	ctxKeyToken
+	ctxKeyTrustedProxyPeer
 )
 
 func withAuthContext(ctx context.Context, user *model.User, rawToken string) context.Context {
 	ctx = context.WithValue(ctx, ctxKeyViewer, user)
 	ctx = context.WithValue(ctx, ctxKeyToken, rawToken)
 	return ctx
+}
+
+func withTrustedProxyPeer(ctx context.Context, trusted bool) context.Context {
+	return context.WithValue(ctx, ctxKeyTrustedProxyPeer, trusted)
+}
+
+func trustedProxyPeerFromContext(ctx context.Context) (trusted bool, ok bool) {
+	v, ok := ctx.Value(ctxKeyTrustedProxyPeer).(bool)
+	return v, ok
 }
 
 func viewerFromContext(ctx context.Context) *model.User {
@@ -241,6 +251,9 @@ func isHTTPSRequest(r *http.Request, trustProxy bool) bool {
 }
 
 func cookieSecure(r *http.Request, cfg *config.Config, policies *model.InstancePolicies, trustProxy bool) bool {
+	if cookieSameSite(policies) == http.SameSiteNoneMode {
+		return true
+	}
 	if cfg != nil && cfg.CookieSecure {
 		return true
 	}
@@ -251,8 +264,13 @@ func cookieSecure(r *http.Request, cfg *config.Config, policies *model.InstanceP
 }
 
 func cookieSameSite(policies *model.InstancePolicies) http.SameSite {
-	if policies != nil && strings.EqualFold(strings.TrimSpace(policies.CookieSameSite), "strict") {
-		return http.SameSiteStrictMode
+	if policies != nil {
+		switch strings.ToLower(strings.TrimSpace(policies.CookieSameSite)) {
+		case "strict":
+			return http.SameSiteStrictMode
+		case "none":
+			return http.SameSiteNoneMode
+		}
 	}
 	return http.SameSiteLaxMode
 }

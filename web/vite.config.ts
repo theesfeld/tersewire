@@ -30,6 +30,16 @@ export default defineConfig({
       },
     },
   },
+  experimental: {
+    renderBuiltUrl(filename, { hostType }) {
+      if (hostType === 'js') {
+        return {
+          runtime: `((document.querySelector('meta[name="tersewire-base-path"]')?.getAttribute('content') || '').replace(/\\/+$/, '') + '/' + ${JSON.stringify(filename)})`,
+        };
+      }
+      return { relative: false };
+    },
+  },
   build: {
     target: 'es2022',
     sourcemap: false,

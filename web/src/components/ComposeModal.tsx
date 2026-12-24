@@ -1,5 +1,6 @@
 import { useEffect, useId } from 'react';
 import { createPortal } from 'react-dom';
+import { resolveAssetUrl } from '../lib/basePath';
 import { formatExactTime, formatRelativeTime } from '../lib/text';
 import { useAppStore } from '../store/useAppStore';
 import type { Post } from '../types/api';
@@ -129,7 +130,7 @@ export function ComposeModal() {
                       {replyTo.media.slice(0, 4).map((item, idx) => (
                         <img
                           key={item.id}
-                          src={item.url}
+                          src={resolveAssetUrl(item.url)}
                           alt={item.alt_text || `Attachment ${idx + 1}`}
                           className="h-12 w-12 rounded-[8px] border border-[var(--border-primary)] object-cover"
                         />

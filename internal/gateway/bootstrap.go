@@ -191,7 +191,7 @@ func (b *bootstrapGateway) handleConfig(w http.ResponseWriter, _ *http.Request) 
 }
 
 func (b *bootstrapGateway) handleSetupStatus(w http.ResponseWriter, r *http.Request) {
-	origin, host := detectOriginAndHost(r, b.cfg.TrustProxy)
+	origin, host := detectOriginAndHost(r, isTrustedProxyRequest(r, b.cfg.TrustProxy))
 	localPG := selfhost.LocalPostgresAvailable(b.cfg.DataDir)
 	defaultDBMode := "external"
 	if localPG {
@@ -346,7 +346,7 @@ func (b *bootstrapGateway) handleSetupComplete(w http.ResponseWriter, r *http.Re
 
 	b.completed = true
 	trustProxy := b.cfg.TrustProxy || req.TrustProxy
-	setSessionCookie(w, r, b.cfg, nil, trustProxy, result.Token)
+	setSessionCookie(w, r, b.cfg, nil, isTrustedProxyRequest(r, trustProxy), result.Token)
 	writeJSON(w, http.StatusCreated, setupCompleteResponse{
 		User:   result.User,
 		Token:  result.Token,

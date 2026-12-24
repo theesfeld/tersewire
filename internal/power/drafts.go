@@ -377,9 +377,24 @@ func (s *Service) claimAndPublishOne(ctx context.Context, skippedIDs []int64, pu
 		return 0, false, fmt.Errorf("claim due scheduled draft: %w", err)
 	}
 
-	postID, pubErr := publishFn(ctx, *draft)
-	if pubErr == nil && postID <= 0 {
-		pubErr = fmt.Errorf("publishFn returned invalid post ID %d", postID)
+	var (
+		postID      int64
+		pubErr      error
+		suspendedAt *time.Time
+	)
+	if suspErr := tx.QueryRow(ctx, `SELECT suspended_at FROM users WHERE id = $1`, draft.AuthorID).Scan(&suspendedAt); suspErr != nil {
+		if errors.Is(suspErr, pgx.ErrNoRows) {
+			pubErr = model.ErrNotFound("Author not found")
+		} else {
+			pubErr = fmt.Errorf("check scheduled draft author suspension: %w", suspErr)
+		}
+	} else if suspendedAt != nil {
+		pubErr = model.ErrAccountSuspended()
+	} else {
+		postID, pubErr = publishFn(ctx, *draft)
+		if pubErr == nil && postID <= 0 {
+			pubErr = fmt.Errorf("publishFn returned invalid post ID %d", postID)
+		}
 	}
 
 	// Use a shutdown-safe context for persisting either failure state or published_post_id

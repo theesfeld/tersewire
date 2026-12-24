@@ -58,6 +58,7 @@ type PolicyChecker interface {
 	CheckRegistrationEmail(email string) error
 	MinPasswordLength() int
 	MaxBioChars() int
+	SessionTTLHours() int
 }
 
 // ProfilePatch holds optional profile fields for partial updates via PATCH /api/v1/users/me.

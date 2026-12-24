@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect } from 'react';
 import { BrowserRouter, Link, Navigate, Route, Routes, useLocation } from 'react-router-dom';
-import { subscribeToStream } from './api/stream';
+import { subscribeToStream, timelineStream } from './api/stream';
 import { AppShell } from './components/AppShell';
 import { AuthModal } from './components/AuthModal';
 import { BrandMascot } from './components/BrandAssets';
@@ -136,9 +136,17 @@ function AppContent() {
     }
   }, [authChecked, config.setup_completed, currentUser, isSetupRoute, location.search, openAuthModal]);
 
+  const isAuthenticated = Boolean(currentUser);
+
   // Connect live SSE stream for new posts, notifications, and post deletions
   useEffect(() => {
-    if (isSetupRoute || (authChecked && !config.setup_completed)) {
+    if (
+      !authChecked ||
+      isSetupRoute ||
+      !config.setup_completed ||
+      (!isAuthenticated && config.allow_guest_browsing === false)
+    ) {
+      timelineStream.disconnect();
       return;
     }
 
@@ -189,7 +197,13 @@ function AppContent() {
     });
 
     return unsubscribe;
-  }, [isSetupRoute, authChecked, config.setup_completed]);
+  }, [
+    isSetupRoute,
+    authChecked,
+    config.setup_completed,
+    config.allow_guest_browsing,
+    isAuthenticated,
+  ]);
 
   // Redirect any non-/setup route to /setup when instance setup is incomplete
   if (authChecked && config.setup_completed === false && !isSetupRoute) {

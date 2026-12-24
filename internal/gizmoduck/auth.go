@@ -99,6 +99,11 @@ func sessionCacheKey(hexDigest string) string {
 }
 
 func (s *Service) sessionTTL() time.Duration {
+	if policy := s.getPolicy(); policy != nil {
+		if h := policy.SessionTTLHours(); h > 0 {
+			return time.Duration(h) * time.Hour
+		}
+	}
 	if s.cfg != nil && s.cfg.SessionTTL > 0 {
 		return s.cfg.SessionTTL
 	}
