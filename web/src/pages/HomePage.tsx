@@ -49,6 +49,11 @@ function mergeUniqueIds(primary: string[], secondary: string[]): string[] {
  * - Infinite scroll via IntersectionObserver + "Load more" fallback with Snowflake cursor.
  */
 export function HomePage() {
+  const currentUserId = useAppStore((s) => s.currentUser?.id ?? null);
+  return <HomePageContent key={currentUserId ?? 'guest'} />;
+}
+
+function HomePageContent() {
   const config = useAppStore((s) => s.config);
   const currentUser = useAppStore((s) => s.currentUser);
   const authChecked = useAppStore((s) => s.authChecked);
@@ -64,7 +69,9 @@ export function HomePage() {
   const showLatestTab = config.enable_global_latest_tab !== false;
 
   const [activeTab, setActiveTab] = useState<HomeTab>(() =>
-    showLatestTab ? 'latest' : 'following',
+    !showLatestTab || (currentUser && currentUser.following_count > 0)
+      ? 'following'
+      : 'latest',
   );
   const [userChoseTab, setUserChoseTab] = useState(false);
 
@@ -82,10 +89,16 @@ export function HomePage() {
 
   const sentinelRef = useRef<HTMLDivElement>(null);
   const markerDividerRef = useRef<HTMLDivElement>(null);
+  const activeTabRef = useRef<HomeTab>(activeTab);
   const requestIdRef = useRef(0);
   const feedAbortRef = useRef<AbortController | null>(null);
   const currentUserId = currentUser?.id ?? null;
   const followingCount = currentUser?.following_count ?? 0;
+
+  // Keep activeTabRef in sync with activeTab for post-await stale-tab guards
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
 
   // Abort any in-flight timeline request on unmount
   useEffect(() => {
@@ -126,17 +139,6 @@ export function HomePage() {
       setActiveTab('latest');
     }
   }, [authChecked, showLatestTab, currentUserId, followingCount, userChoseTab]);
-
-  // Reset user tab choice on sign-in / sign-out transitions
-  const prevUserIdRef = useRef<string | null | undefined>(undefined);
-  useEffect(() => {
-    if (!authChecked) return;
-    if (prevUserIdRef.current !== undefined && prevUserIdRef.current !== currentUserId) {
-      setUserChoseTab(false);
-      setMarkerPostId(null);
-    }
-    prevUserIdRef.current = currentUserId;
-  }, [authChecked, currentUserId]);
 
   const fetchFeed = useCallback(
     async (tab: HomeTab, mode: 'initial' | 'refresh' | 'more', cursor?: string) => {
@@ -340,6 +342,7 @@ export function HomePage() {
       }
       return;
     }
+    activeTabRef.current = nextTab;
     setActiveTab(nextTab);
   }
 
@@ -350,14 +353,25 @@ export function HomePage() {
   async function handleMarkCaughtUp(postId: string) {
     if (!currentUser || savingMarker) return;
     const expectedUserId = currentUser.id;
+    const targetTab = activeTab;
     setSavingMarker(true);
     try {
-      const { marker } = await api.setTimelineMarker(activeTab, postId);
-      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
+      const { marker } = await api.setTimelineMarker(targetTab, postId);
+      if (
+        activeTabRef.current !== targetTab ||
+        useAppStore.getState().currentUser?.id !== expectedUserId
+      ) {
+        return;
+      }
       setMarkerPostId(marker?.last_read_post_id ?? postId);
       addToast('Marked caught up');
     } catch (err) {
-      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
+      if (
+        activeTabRef.current !== targetTab ||
+        useAppStore.getState().currentUser?.id !== expectedUserId
+      ) {
+        return;
+      }
       addToast(isAPIError(err) ? err.message : 'Could not save read position', 'error');
     } finally {
       if (useAppStore.getState().currentUser?.id === expectedUserId) {

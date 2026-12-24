@@ -232,6 +232,32 @@ function setAuthoritativeSelfInMaps(
   return normalized;
 }
 
+function cleanUsersForAccountSwitch(usersById: Record<string, User>): {
+  usersByHandle: Record<string, User>;
+  usersById: Record<string, User>;
+} {
+  const nextUsersByHandle: Record<string, User> = {};
+  const nextUsersById: Record<string, User> = {};
+  for (const user of Object.values(usersById)) {
+    const cleaned: User = {
+      ...user,
+      role: undefined,
+      suspended_at: undefined,
+      is_following: undefined,
+      is_followed_by: undefined,
+      follow_request_pending: undefined,
+      dm_policy: undefined,
+      auto_delete_days: undefined,
+      totp_enabled: undefined,
+      is_blocking: undefined,
+      is_muting: undefined,
+    };
+    nextUsersById[cleaned.id] = cleaned;
+    nextUsersByHandle[cleaned.handle.toLowerCase()] = cleaned;
+  }
+  return { usersByHandle: nextUsersByHandle, usersById: nextUsersById };
+}
+
 function mergeUser(existing: User | undefined, incoming: User, authoritative = false): User {
   if (!existing) {
     if (!authoritative) return incoming;
@@ -728,16 +754,25 @@ export const useAppStore = create<AppState>((set, get) => ({
       throw new Error('Unexpected login response from server');
     }
 
+    clearPendingViews();
     set((state) => {
-      const usersByHandle = { ...state.usersByHandle };
-      const usersById = { ...state.usersById };
+      const { usersByHandle, usersById } = cleanUsersForAccountSwitch(state.usersById);
       const normalized = setAuthoritativeSelfInMaps(usersByHandle, usersById, user);
       return {
         currentUser: normalized,
         authChecked: true,
         authModal: { ...state.authModal, open: false },
+        posts: {},
         usersByHandle,
         usersById,
+        pinnedLists: [],
+        unreadNotifications: 0,
+        unreadDMs: 0,
+        pendingNewPosts: { following: 0, latest: 0 },
+        composeModal: { open: false, replyTo: null, quoteOf: null },
+        reportModal: { open: false, targetPost: null, targetUser: null },
+        lightbox: null,
+        focusedPostId: null,
       };
     });
 
@@ -771,16 +806,25 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   login2FA: async (challengeToken, code) => {
     const { user } = await api.verify2FA(challengeToken, code);
+    clearPendingViews();
     set((state) => {
-      const usersByHandle = { ...state.usersByHandle };
-      const usersById = { ...state.usersById };
+      const { usersByHandle, usersById } = cleanUsersForAccountSwitch(state.usersById);
       const normalized = setAuthoritativeSelfInMaps(usersByHandle, usersById, user);
       return {
         currentUser: normalized,
         authChecked: true,
         authModal: { ...state.authModal, open: false },
+        posts: {},
         usersByHandle,
         usersById,
+        pinnedLists: [],
+        unreadNotifications: 0,
+        unreadDMs: 0,
+        pendingNewPosts: { following: 0, latest: 0 },
+        composeModal: { open: false, replyTo: null, quoteOf: null },
+        reportModal: { open: false, targetPost: null, targetUser: null },
+        lightbox: null,
+        focusedPostId: null,
       };
     });
 
@@ -814,16 +858,25 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   register: async (dto) => {
     const { user } = await api.register(dto);
+    clearPendingViews();
     set((state) => {
-      const usersByHandle = { ...state.usersByHandle };
-      const usersById = { ...state.usersById };
+      const { usersByHandle, usersById } = cleanUsersForAccountSwitch(state.usersById);
       const normalized = setAuthoritativeSelfInMaps(usersByHandle, usersById, user);
       return {
         currentUser: normalized,
         authChecked: true,
         authModal: { ...state.authModal, open: false },
+        posts: {},
         usersByHandle,
         usersById,
+        pinnedLists: [],
+        unreadNotifications: 0,
+        unreadDMs: 0,
+        pendingNewPosts: { following: 0, latest: 0 },
+        composeModal: { open: false, replyTo: null, quoteOf: null },
+        reportModal: { open: false, targetPost: null, targetUser: null },
+        lightbox: null,
+        focusedPostId: null,
       };
     });
 
@@ -856,25 +909,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     set((state) => {
-      const usersByHandle: Record<string, User> = {};
-      const usersById: Record<string, User> = {};
-      for (const user of Object.values(state.usersById)) {
-        const cleaned: User = {
-          ...user,
-          role: undefined,
-          suspended_at: undefined,
-          is_following: undefined,
-          is_followed_by: undefined,
-          follow_request_pending: undefined,
-          dm_policy: undefined,
-          auto_delete_days: undefined,
-          totp_enabled: undefined,
-          is_blocking: undefined,
-          is_muting: undefined,
-        };
-        usersById[cleaned.id] = cleaned;
-        usersByHandle[cleaned.handle.toLowerCase()] = cleaned;
-      }
+      const { usersByHandle, usersById } = cleanUsersForAccountSwitch(state.usersById);
 
       return {
         config: latestConfig,
@@ -914,6 +949,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (inFlightActions.has(actionKey)) return;
     inFlightActions.add(actionKey);
 
+    const expectedUserId = state.currentUser.id;
     const prevLiked = post.liked;
     const prevCount = post.like_count;
     const nextLiked = !prevLiked;
@@ -929,6 +965,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     try {
       const res = nextLiked ? await api.likePost(postId) : await api.unlikePost(postId);
+      if (get().currentUser?.id !== expectedUserId) return;
       set((s) => ({
         posts: patchPostInMap(s.posts, postId, (p) => ({
           ...p,
@@ -937,6 +974,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         })),
       }));
     } catch (err) {
+      if (get().currentUser?.id !== expectedUserId) return;
       set((s) => ({
         posts: patchPostInMap(s.posts, postId, (p) => ({
           ...p,
@@ -968,6 +1006,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (inFlightActions.has(actionKey)) return;
     inFlightActions.add(actionKey);
 
+    const expectedUserId = state.currentUser.id;
     const prevReposted = post.reposted;
     const prevCount = post.repost_count;
     const nextReposted = !prevReposted;
@@ -983,6 +1022,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     try {
       const res = nextReposted ? await api.repostPost(postId) : await api.unrepostPost(postId);
+      if (get().currentUser?.id !== expectedUserId) return;
       if (res.repost) {
         get().upsertPosts([res.repost]);
       }
@@ -994,6 +1034,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         })),
       }));
     } catch (err) {
+      if (get().currentUser?.id !== expectedUserId) return;
       set((s) => ({
         posts: patchPostInMap(s.posts, postId, (p) => ({
           ...p,
@@ -1025,6 +1066,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (inFlightActions.has(actionKey)) return;
     inFlightActions.add(actionKey);
 
+    const expectedUserId = state.currentUser.id;
     const prevBookmarked = post.bookmarked;
     const prevCount = post.bookmark_count;
     const nextBookmarked = !prevBookmarked;
@@ -1042,6 +1084,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const res = nextBookmarked
         ? await api.bookmarkPost(postId)
         : await api.unbookmarkPost(postId);
+      if (get().currentUser?.id !== expectedUserId) return;
       set((s) => ({
         posts: patchPostInMap(s.posts, postId, (p) => ({
           ...p,
@@ -1051,6 +1094,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       }));
       get().addToast(res.bookmarked ? 'Added to your Bookmarks' : 'Removed from your Bookmarks');
     } catch (err) {
+      if (get().currentUser?.id !== expectedUserId) return;
       set((s) => ({
         posts: patchPostInMap(s.posts, postId, (p) => ({
           ...p,
@@ -1079,6 +1123,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (inFlightActions.has(actionKey)) return;
     inFlightActions.add(actionKey);
 
+    const expectedUserId = state.currentUser.id;
     const prevPost = state.posts[postId];
     const prevCurrentUser = state.currentUser;
     const isOwnPost = prevPost && prevPost.author_id === prevCurrentUser.id;
@@ -1095,8 +1140,10 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     try {
       await api.deletePost(postId);
+      if (get().currentUser?.id !== expectedUserId) return;
       get().addToast('Your post was deleted');
     } catch (err) {
+      if (get().currentUser?.id !== expectedUserId) return;
       if (prevPost) {
         get().upsertPosts([prevPost]);
       }
@@ -1129,6 +1176,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (inFlightActions.has(actionKey)) return;
     inFlightActions.add(actionKey);
 
+    const expectedUserId = state.currentUser.id;
     const target = state.usersByHandle[handleKey];
     const prevFollowing = Boolean(target?.is_following);
     const prevPending = Boolean(target?.follow_request_pending);
@@ -1197,6 +1245,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           ? await api.unfollowUser(handle)
           : await api.followUser(handle);
 
+      if (get().currentUser?.id !== expectedUserId) return;
+
       const serverFollowing = Boolean(res.following);
       const serverRequested = Boolean(res.requested);
 
@@ -1253,6 +1303,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         get().addToast(`Follow request sent to @${handle}`);
       }
     } catch (err) {
+      if (get().currentUser?.id !== expectedUserId) return;
+
       // Rollback
       set((s) => {
         const usersByHandle = { ...s.usersByHandle };
@@ -1292,6 +1344,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (inFlightActions.has(actionKey)) return;
     inFlightActions.add(actionKey);
 
+    const expectedUserId = state.currentUser.id;
     const target = state.usersByHandle[handleKey];
     const prevMuting = Boolean(target?.is_muting);
     const nextMuting = !prevMuting;
@@ -1310,6 +1363,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     try {
       const res = nextMuting ? await api.muteUser(handle) : await api.unmuteUser(handle);
+      if (get().currentUser?.id !== expectedUserId) return;
       set((s) => {
         const currentTarget = s.usersByHandle[handleKey];
         if (!currentTarget) return s;
@@ -1322,6 +1376,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       });
       get().addToast(res.muting ? `Muted @${handle}` : `Unmuted @${handle}`);
     } catch (err) {
+      if (get().currentUser?.id !== expectedUserId) return;
       if (prevTarget) {
         set((s) => {
           const usersByHandle = { ...s.usersByHandle };
@@ -1357,6 +1412,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (inFlightActions.has(actionKey)) return;
     inFlightActions.add(actionKey);
 
+    const expectedUserId = state.currentUser.id;
     const target = state.usersByHandle[handleKey];
     const prevBlocking = Boolean(target?.is_blocking);
     const nextBlocking = !prevBlocking;
@@ -1410,6 +1466,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     try {
       const res = nextBlocking ? await api.blockUser(handle) : await api.unblockUser(handle);
+      if (get().currentUser?.id !== expectedUserId) return;
       set((s) => {
         const currentTarget = s.usersByHandle[handleKey];
         if (!currentTarget) return s;
@@ -1427,6 +1484,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       });
       get().addToast(res.blocking ? `Blocked @${handle}` : `Unblocked @${handle}`);
     } catch (err) {
+      if (get().currentUser?.id !== expectedUserId) return;
       set((s) => {
         const usersByHandle = { ...s.usersByHandle };
         const usersById = { ...s.usersById };

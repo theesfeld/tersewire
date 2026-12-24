@@ -387,8 +387,10 @@ export function PostCard({
   async function handleDelete(event: MouseEvent) {
     event.stopPropagation();
     setMenuOpen(false);
+    const expectedUserId = currentUser?.id ?? null;
     ensurePostInStore();
     await deletePost(displayPost.id);
+    if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
     if (!useAppStore.getState().posts[displayPost.id]) {
       onDeleted?.(displayPost.id);
     }
@@ -403,7 +405,7 @@ export function PostCard({
   }
 
   async function handleSaveEdit() {
-    if (savingEdit) return;
+    if (!currentUser || savingEdit) return;
     const trimmed = editDraftBody.trim();
     if (trimmed.length === 0) {
       setEditError('Post cannot be empty.');
@@ -414,34 +416,44 @@ export function PostCard({
       return;
     }
 
+    const expectedUserId = currentUser.id;
     setSavingEdit(true);
     setEditError(null);
     try {
       const { post: updated } = await api.editPost(displayPost.id, editDraftBody);
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       upsertPosts([updated]);
       setEditModalOpen(false);
       addToast('Post updated');
     } catch (err) {
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       const msg = isAPIError(err) ? err.message : 'Could not update post';
       setEditError(msg);
       addToast(msg, 'error');
     } finally {
-      setSavingEdit(false);
+      if (useAppStore.getState().currentUser?.id === expectedUserId) {
+        setSavingEdit(false);
+      }
     }
   }
 
   async function handleOpenHistoryModal(event: MouseEvent) {
     event.stopPropagation();
+    const expectedUserId = currentUser?.id ?? null;
     setHistoryModalOpen(true);
     setLoadingHistory(true);
     setHistoryError(null);
     try {
       const { edits } = await api.getPostHistory(displayPost.id);
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setEditHistory(Array.isArray(edits) ? edits : []);
     } catch (err) {
+      if ((useAppStore.getState().currentUser?.id ?? null) !== expectedUserId) return;
       setHistoryError(isAPIError(err) ? err.message : 'Could not load edit history.');
     } finally {
-      setLoadingHistory(false);
+      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId) {
+        setLoadingHistory(false);
+      }
     }
   }
 
@@ -450,18 +462,23 @@ export function PostCard({
     setMenuOpen(false);
     if (!currentUser || pinning) return;
 
+    const expectedUserId = currentUser.id;
     setPinning(true);
     const prevPinnedId = currentUser.pinned_post_id ?? null;
     try {
       if (isPinnedByMe) {
         await api.unpinPost(displayPost.id);
-        setCurrentUser({ ...currentUser, pinned_post_id: null });
+        const latestState = useAppStore.getState();
+        if (latestState.currentUser?.id !== expectedUserId) return;
+        setCurrentUser({ ...latestState.currentUser, pinned_post_id: null });
         upsertPosts([{ ...displayPost, is_pinned: false }]);
         addToast('Unpinned from your profile');
       } else {
         await api.pinPost(displayPost.id);
-        setCurrentUser({ ...currentUser, pinned_post_id: displayPost.id });
-        const storePosts = useAppStore.getState().posts;
+        const latestState = useAppStore.getState();
+        if (latestState.currentUser?.id !== expectedUserId) return;
+        setCurrentUser({ ...latestState.currentUser, pinned_post_id: displayPost.id });
+        const storePosts = latestState.posts;
         const updates: Post[] = [{ ...displayPost, is_pinned: true }];
         if (prevPinnedId && prevPinnedId !== displayPost.id && storePosts[prevPinnedId]) {
           updates.push({ ...storePosts[prevPinnedId], is_pinned: false });
@@ -470,9 +487,12 @@ export function PostCard({
         addToast('Pinned to your profile');
       }
     } catch (err) {
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       addToast(isAPIError(err) ? err.message : 'Could not update pinned post', 'error');
     } finally {
-      setPinning(false);
+      if (useAppStore.getState().currentUser?.id === expectedUserId) {
+        setPinning(false);
+      }
     }
   }
 
@@ -483,18 +503,23 @@ export function PostCard({
       return;
     }
     if (votingPollPos !== null) return;
+    const expectedUserId = currentUser.id;
     setVotingPollPos(position);
     try {
       const { poll: updatedPoll } = await api.votePoll(displayPost.id, position);
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       upsertPosts([{ ...displayPost, poll: updatedPoll }]);
     } catch (err) {
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       if (isAPIError(err) && err.status === 401) {
         openAuthModal('login');
       } else {
         addToast(isAPIError(err) ? err.message : 'Could not submit vote', 'error');
       }
     } finally {
-      setVotingPollPos(null);
+      if (useAppStore.getState().currentUser?.id === expectedUserId) {
+        setVotingPollPos(null);
+      }
     }
   }
 

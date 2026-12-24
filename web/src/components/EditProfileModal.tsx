@@ -36,6 +36,7 @@ const ACCEPTED_IMAGE_TYPES = 'image/jpeg,image/png,image/gif,image/webp';
  */
 export function EditProfileModal({ open, user, onClose, onSaved }: EditProfileModalProps) {
   const configMaxBio = useAppStore((s) => s.config.max_bio_chars);
+  const currentUser = useAppStore((s) => s.currentUser);
   const setCurrentUser = useAppStore((s) => s.setCurrentUser);
   const upsertUsers = useAppStore((s) => s.upsertUsers);
   const addToast = useAppStore((s) => s.addToast);
@@ -137,45 +138,56 @@ export function EditProfileModal({ open, user, onClose, onSaved }: EditProfileMo
   async function handleBannerFileChange(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     event.target.value = '';
-    if (!file) return;
+    if (!file || !currentUser) return;
 
+    const expectedUserId = currentUser.id;
     setGeneralError(null);
     setUploadingBanner(true);
     try {
       const { media } = await api.uploadMedia(file);
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       setBannerUrl(media.url);
     } catch (err) {
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       const msg = isAPIError(err) ? err.message : 'Failed to upload banner image.';
       setGeneralError(msg);
       addToast(msg, 'error');
     } finally {
-      setUploadingBanner(false);
+      if (useAppStore.getState().currentUser?.id === expectedUserId) {
+        setUploadingBanner(false);
+      }
     }
   }
 
   async function handleAvatarFileChange(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     event.target.value = '';
-    if (!file) return;
+    if (!file || !currentUser) return;
 
+    const expectedUserId = currentUser.id;
     setGeneralError(null);
     setUploadingAvatar(true);
     try {
       const { media } = await api.uploadMedia(file);
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       setAvatarUrl(media.url);
     } catch (err) {
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       const msg = isAPIError(err) ? err.message : 'Failed to upload avatar image.';
       setGeneralError(msg);
       addToast(msg, 'error');
     } finally {
-      setUploadingAvatar(false);
+      if (useAppStore.getState().currentUser?.id === expectedUserId) {
+        setUploadingAvatar(false);
+      }
     }
   }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!canSave) return;
+    if (!canSave || !currentUser) return;
 
+    const expectedUserId = currentUser.id;
     setSaving(true);
     setGeneralError(null);
     setBioServerError(null);
@@ -189,12 +201,15 @@ export function EditProfileModal({ open, user, onClose, onSaved }: EditProfileMo
         banner_url: bannerUrl,
       });
 
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
+
       setCurrentUser(updated);
       upsertUsers([updated]);
       addToast('Profile updated');
       onSaved?.(updated);
       onClose();
     } catch (err) {
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       if (isAPIError(err) && err.code === 'BIO_LINKS_FORBIDDEN') {
         setBioServerError(err.message || 'Links are not allowed in bios');
       } else if (isAPIError(err)) {
@@ -203,7 +218,9 @@ export function EditProfileModal({ open, user, onClose, onSaved }: EditProfileMo
         setGeneralError('Could not update profile. Please try again.');
       }
     } finally {
-      setSaving(false);
+      if (useAppStore.getState().currentUser?.id === expectedUserId) {
+        setSaving(false);
+      }
     }
   }
 

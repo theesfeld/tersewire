@@ -1274,6 +1274,19 @@ function ProfilePageContent({ handle, handleLower, initialView }: ProfilePageCon
                 Try again
               </button>
             </div>
+          ) : isProtectedLocked ? (
+            <div className="mx-auto flex max-w-[360px] flex-col items-start px-6 py-12">
+              <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-full border border-[var(--border-primary)] bg-[var(--bg-secondary)] text-[var(--text-secondary)]">
+                <LockInlineIcon size={20} />
+              </div>
+              <h2 className="m-0 text-[26px] font-extrabold leading-8 text-[var(--text-primary)]">
+                These posts are protected
+              </h2>
+              <p className="mb-0 mt-2 text-[15px] leading-5 text-[var(--text-secondary)]">
+                Only approved followers can see @{profileUser.handle}&apos;s posts. Click Follow to
+                send a request.
+              </p>
+            </div>
           ) : activeTab === 'media' ? (
             mediaTiles.length === 0 ? (
               <div className="mx-auto flex max-w-[360px] flex-col items-start px-6 py-12">
@@ -1346,19 +1359,6 @@ function ProfilePageContent({ handle, handleLower, initialView }: ProfilePageCon
                 )}
               </section>
             )
-          ) : isProtectedLocked ? (
-            <div className="mx-auto flex max-w-[360px] flex-col items-start px-6 py-12">
-              <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-full border border-[var(--border-primary)] bg-[var(--bg-secondary)] text-[var(--text-secondary)]">
-                <LockInlineIcon size={20} />
-              </div>
-              <h2 className="m-0 text-[26px] font-extrabold leading-8 text-[var(--text-primary)]">
-                These posts are protected
-              </h2>
-              <p className="mb-0 mt-2 text-[15px] leading-5 text-[var(--text-secondary)]">
-                Only approved followers can see @{profileUser.handle}&apos;s posts. Click Follow to
-                send a request.
-              </p>
-            </div>
           ) : visiblePosts.length === 0 ? (
             <div className="mx-auto flex max-w-[360px] flex-col items-start px-6 py-12">
               <h2 className="m-0 text-[26px] font-extrabold leading-8 text-[var(--text-primary)]">

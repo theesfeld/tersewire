@@ -293,6 +293,8 @@ export function Composer({
     async (incomingFiles: File[]) => {
       if (!mediaEnabled) return;
       if (!requireAuth()) return;
+      const expectedUserId = useAppStore.getState().currentUser?.id;
+      if (!expectedUserId) return;
       if (incomingFiles.length === 0) return;
 
       const validFiles: File[] = [];
@@ -344,6 +346,9 @@ export function Composer({
         newDrafts.map(async (draft) => {
           try {
             const { media } = await api.uploadMedia(draft.file);
+            if (useAppStore.getState().currentUser?.id !== expectedUserId) {
+              return;
+            }
             if (!activeDraftIdsRef.current.has(draft.localId)) {
               return;
             }
@@ -357,6 +362,9 @@ export function Composer({
           } catch (err) {
             URL.revokeObjectURL(draft.previewUrl);
             objectUrlsRef.current.delete(draft.previewUrl);
+            if (useAppStore.getState().currentUser?.id !== expectedUserId) {
+              return;
+            }
             setAttachments((prev) =>
               prev.filter((item) => item.localId !== draft.localId),
             );
@@ -396,7 +404,8 @@ export function Composer({
   }
 
   async function handleSaveAltText() {
-    if (!editingAltId) return;
+    if (!editingAltId || !currentUser) return;
+    const expectedUserId = currentUser.id;
     const trimmed = altDraftText.trim();
     if (countGraphemes(trimmed) > MAX_ALT_TEXT_CHARS) {
       addToast(`Image description must be ${MAX_ALT_TEXT_CHARS} characters or fewer`, 'error');
@@ -421,6 +430,7 @@ export function Composer({
 
     try {
       const { media } = await api.uploadMedia(target.file, trimmed);
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       if (!activeDraftIdsRef.current.has(targetId)) return;
       setAttachments((prev) =>
         prev.map((item) =>
@@ -430,6 +440,7 @@ export function Composer({
         ),
       );
     } catch (err) {
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       if (!activeDraftIdsRef.current.has(targetId)) return;
       setAttachments((prev) =>
         prev.map((item) =>
@@ -607,9 +618,10 @@ export function Composer({
   }, [scheduleOpen]);
 
   async function submitPost() {
-    if (!requireAuth()) return;
+    if (!requireAuth() || !currentUser) return;
     if (!canSubmit) return;
 
+    const expectedUserId = currentUser.id;
     setSubmitting(true);
     setSubmitError(null);
     setEmojiOpen(false);
@@ -631,6 +643,8 @@ export function Composer({
       });
 
       const storeState = useAppStore.getState();
+      if (storeState.currentUser?.id !== expectedUserId) return;
+
       const postsToUpsert: Post[] = [post];
 
       if (replyTo) {
@@ -651,17 +665,16 @@ export function Composer({
 
       upsertPosts(postsToUpsert);
 
-      if (storeState.currentUser) {
-        setCurrentUser({
-          ...storeState.currentUser,
-          post_count: storeState.currentUser.post_count + 1,
-        });
-      }
+      setCurrentUser({
+        ...storeState.currentUser,
+        post_count: storeState.currentUser.post_count + 1,
+      });
 
       clearComposer();
       addToast(isReply ? 'Reply sent' : 'Your post was sent');
       onPosted?.(post);
     } catch (err) {
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       if (isAPIError(err) && err.status === 401) {
         openAuthModal('login');
       } else {
@@ -673,14 +686,17 @@ export function Composer({
         addToast(message, 'error');
       }
     } finally {
-      setSubmitting(false);
+      if (useAppStore.getState().currentUser?.id === expectedUserId) {
+        setSubmitting(false);
+      }
     }
   }
 
   async function handleSaveDraft() {
-    if (!requireAuth()) return;
+    if (!requireAuth() || !currentUser) return;
     if (!canSaveDraft) return;
 
+    const expectedUserId = currentUser.id;
     setSavingDraft(true);
     setSubmitError(null);
     setEmojiOpen(false);
@@ -695,9 +711,11 @@ export function Composer({
         poll_options: pollOpen && pollsEnabled ? trimmedPollOptions : undefined,
         poll_duration_min: pollOpen && pollsEnabled ? pollDurationMin : undefined,
       });
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       clearComposer();
       addToast('Saved to drafts');
     } catch (err) {
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       if (isAPIError(err) && err.status === 401) {
         openAuthModal('login');
       } else {
@@ -706,12 +724,14 @@ export function Composer({
         addToast(message, 'error');
       }
     } finally {
-      setSavingDraft(false);
+      if (useAppStore.getState().currentUser?.id === expectedUserId) {
+        setSavingDraft(false);
+      }
     }
   }
 
   async function handleSchedulePost() {
-    if (!requireAuth()) return;
+    if (!requireAuth() || !currentUser) return;
     if (!canSaveDraft) return;
     if (pollOpen && !isPollValid) {
       setSubmitError('Please enter at least 2 valid poll choices (max 50 characters each).');
@@ -724,6 +744,7 @@ export function Composer({
       return;
     }
 
+    const expectedUserId = currentUser.id;
     setSavingDraft(true);
     setSubmitError(null);
     setEmojiOpen(false);
@@ -738,9 +759,11 @@ export function Composer({
         poll_duration_min: pollOpen && pollsEnabled ? pollDurationMin : undefined,
         scheduled_at: parsedDate.toISOString(),
       });
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       clearComposer();
       addToast('Post scheduled');
     } catch (err) {
+      if (useAppStore.getState().currentUser?.id !== expectedUserId) return;
       if (isAPIError(err) && err.status === 401) {
         openAuthModal('login');
       } else {
@@ -749,7 +772,9 @@ export function Composer({
         addToast(message, 'error');
       }
     } finally {
-      setSavingDraft(false);
+      if (useAppStore.getState().currentUser?.id === expectedUserId) {
+        setSavingDraft(false);
+      }
     }
   }
 
