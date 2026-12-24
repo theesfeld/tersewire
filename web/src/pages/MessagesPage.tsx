@@ -72,6 +72,11 @@ function computeTotalUnread(convs: DMConversation[], fallback?: number): number 
  * - Supports `?with=<handle>` deep links, live SSE `'tersewire:dm_message'` updates, and cursor pagination.
  */
 export function MessagesPage() {
+  const currentUserId = useAppStore((s) => s.currentUser?.id ?? null);
+  return <MessagesPageContent key={currentUserId ?? 'guest'} />;
+}
+
+function MessagesPageContent() {
   const [searchParams, setSearchParams] = useSearchParams();
 
   const config = useAppStore((s) => s.config);
@@ -139,8 +144,14 @@ export function MessagesPage() {
   }, [conversations]);
 
   useEffect(() => {
-    lastMarkedReadByConvRef.current.clear();
-  }, [currentUserId]);
+    const markedReadByConv = lastMarkedReadByConvRef.current;
+    return () => {
+      activeConvIdRef.current = null;
+      convsReqIdRef.current += 1;
+      threadReqIdRef.current += 1;
+      markedReadByConv.clear();
+    };
+  }, []);
 
   // Keep global unread DM badge synced outside state updaters (avoids cross-component setState during render)
   useEffect(() => {
@@ -286,7 +297,7 @@ export function MessagesPage() {
 
       try {
         const page = await api.listDMMessages(convId, cursor, 50);
-        if (mode === 'initial' && reqId !== threadReqIdRef.current) return;
+        if (reqId !== threadReqIdRef.current) return;
         if (activeConvIdRef.current !== convId) return;
 
         const batch = Array.isArray(page.items) ? page.items : [];
@@ -338,7 +349,7 @@ export function MessagesPage() {
           }
         }
       } catch (err) {
-        if (mode === 'initial' && reqId !== threadReqIdRef.current) return;
+        if (reqId !== threadReqIdRef.current) return;
         if (activeConvIdRef.current !== convId) return;
         const msg = isAPIError(err) ? err.message : 'Could not load messages.';
         if (mode === 'initial') {
@@ -349,7 +360,11 @@ export function MessagesPage() {
       } finally {
         if (mode === 'initial' && reqId === threadReqIdRef.current) {
           setLoadingMsgs(false);
-        } else if (mode === 'older' && activeConvIdRef.current === convId) {
+        } else if (
+          mode === 'older' &&
+          reqId === threadReqIdRef.current &&
+          activeConvIdRef.current === convId
+        ) {
           setLoadingOlder(false);
         }
       }
@@ -361,8 +376,19 @@ export function MessagesPage() {
   useEffect(() => {
     if (!authChecked) return;
     if (!currentUserId || !dmsEnabled) {
+      convsReqIdRef.current += 1;
+      threadReqIdRef.current += 1;
+      activeConvIdRef.current = null;
+      setActiveConvId(null);
+      setConversations([]);
       setHasLoadedConvs(false);
       setLoadingConvs(false);
+      setConvsError(null);
+      setMessages([]);
+      setOlderCursor(undefined);
+      setHasOlder(false);
+      setThreadError(null);
+      setSendError(null);
       return;
     }
     void loadConversations(false);
@@ -543,11 +569,12 @@ export function MessagesPage() {
 
   async function handleStartConversationWith(rawHandle: string) {
     const clean = rawHandle.trim().replace(/^@+/, '');
-    if (!clean || startingConv) return;
+    if (!clean || startingConv || !currentUserId) return;
     setStartingConv(true);
     setNewMsgError(null);
     try {
       const { conversation } = await api.openDMWith(clean);
+      if (useAppStore.getState().currentUser?.id !== currentUserId) return;
       if (conversation.other_user) {
         upsertUsers([conversation.other_user]);
       }
@@ -558,10 +585,13 @@ export function MessagesPage() {
       setPeopleSuggestions([]);
       window.setTimeout(() => composerRef.current?.focus(), 60);
     } catch (err) {
+      if (useAppStore.getState().currentUser?.id !== currentUserId) return;
       const msg = isAPIError(err) ? err.message : `Could not message @${clean}.`;
       setNewMsgError(msg);
     } finally {
-      setStartingConv(false);
+      if (useAppStore.getState().currentUser?.id === currentUserId) {
+        setStartingConv(false);
+      }
     }
   }
 
@@ -573,7 +603,7 @@ export function MessagesPage() {
   async function handleSendMessage(event?: FormEvent) {
     event?.preventDefault();
     const targetConvId = activeConvId;
-    if (!targetConvId || sending) return;
+    if (!targetConvId || sending || !currentUserId) return;
     const trimmed = draftBody.trim();
     if (!trimmed) return;
     if (trimmed.length > MAX_DM_CHARS) {
@@ -585,6 +615,7 @@ export function MessagesPage() {
     setSendError(null);
     try {
       const { message } = await api.sendDMMessage(targetConvId, trimmed);
+      if (useAppStore.getState().currentUser?.id !== currentUserId) return;
       const prevRead = lastMarkedReadByConvRef.current.get(targetConvId);
       if (!prevRead || compareSnowflakeAsc(message.id, prevRead) > 0) {
         lastMarkedReadByConvRef.current.set(targetConvId, message.id);
@@ -609,6 +640,7 @@ export function MessagesPage() {
         return upsertConversationAtTop(prev, updated);
       });
     } catch (err) {
+      if (useAppStore.getState().currentUser?.id !== currentUserId) return;
       let msg = 'Could not send message.';
       if (isAPIError(err)) {
         if (err.code === 'DM_DISABLED') {
@@ -624,7 +656,9 @@ export function MessagesPage() {
       }
       addToast(msg, 'error');
     } finally {
-      setSending(false);
+      if (useAppStore.getState().currentUser?.id === currentUserId) {
+        setSending(false);
+      }
     }
   }
 

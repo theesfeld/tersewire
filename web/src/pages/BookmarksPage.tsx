@@ -63,6 +63,11 @@ function FolderInlineIcon({ size = 14, className }: { size?: number; className?:
  * - Unbookmarking any post smoothly removes it from the list immediately.
  */
 export function BookmarksPage() {
+  const currentUserId = useAppStore((s) => s.currentUser?.id ?? null);
+  return <BookmarksPageContent key={currentUserId ?? 'guest'} />;
+}
+
+function BookmarksPageContent() {
   const currentUser = useAppStore((s) => s.currentUser);
   const authChecked = useAppStore((s) => s.authChecked);
   const postsById = useAppStore((s) => s.posts);
@@ -97,6 +102,8 @@ export function BookmarksPage() {
 
   const sentinelRef = useRef<HTMLDivElement>(null);
   const reqIdRef = useRef(0);
+  const bookmarksAbortRef = useRef<AbortController | null>(null);
+  const foldersAbortRef = useRef<AbortController | null>(null);
 
   // Debounce search query (250ms)
   useEffect(() => {
@@ -107,15 +114,24 @@ export function BookmarksPage() {
   }, [searchInput]);
 
   const fetchFolders = useCallback(async () => {
+    foldersAbortRef.current?.abort();
     if (!useAppStore.getState().currentUser) {
+      foldersAbortRef.current = null;
       setFolders([]);
       return;
     }
+    const controller = new AbortController();
+    foldersAbortRef.current = controller;
     try {
-      const { folders: list } = await api.listBookmarkFolders();
+      const { folders: list } = await api.listBookmarkFolders(controller.signal);
+      if (controller.signal.aborted) return;
       setFolders(Array.isArray(list) ? list : []);
     } catch {
       // Non-critical; keep existing folder state
+    } finally {
+      if (foldersAbortRef.current === controller) {
+        foldersAbortRef.current = null;
+      }
     }
   }, []);
 
@@ -126,7 +142,10 @@ export function BookmarksPage() {
       query: string,
       cursor?: string,
     ) => {
+      bookmarksAbortRef.current?.abort();
       if (!useAppStore.getState().currentUser) {
+        bookmarksAbortRef.current = null;
+        reqIdRef.current += 1;
         setPostIds([]);
         setHasMore(false);
         setNextCursor(undefined);
@@ -134,6 +153,8 @@ export function BookmarksPage() {
         return;
       }
 
+      const controller = new AbortController();
+      bookmarksAbortRef.current = controller;
       const reqId = ++reqIdRef.current;
       if (mode === 'initial') {
         setPostIds([]);
@@ -159,8 +180,9 @@ export function BookmarksPage() {
           20,
           folderParam,
           query || undefined,
+          controller.signal,
         );
-        if (reqId !== reqIdRef.current) return;
+        if (controller.signal.aborted || reqId !== reqIdRef.current) return;
 
         const items = page.items ?? [];
         upsertPosts(items);
@@ -175,10 +197,13 @@ export function BookmarksPage() {
         setHasMore(Boolean(page.has_more && page.next_cursor));
         setError(null);
       } catch (err) {
-        if (reqId !== reqIdRef.current) return;
+        if (controller.signal.aborted || reqId !== reqIdRef.current) return;
         setError(isAPIError(err) ? err.message : 'Could not load bookmarks.');
       } finally {
-        if (reqId === reqIdRef.current) {
+        if (bookmarksAbortRef.current === controller) {
+          bookmarksAbortRef.current = null;
+        }
+        if (!controller.signal.aborted && reqId === reqIdRef.current) {
           setLoading(false);
           setLoadingMore(false);
         }
@@ -193,20 +218,34 @@ export function BookmarksPage() {
   useEffect(() => {
     if (!authChecked) return;
     if (!currentUserId) {
+      foldersAbortRef.current?.abort();
+      foldersAbortRef.current = null;
       setFolders([]);
       return;
     }
     void fetchFolders();
+    return () => {
+      foldersAbortRef.current?.abort();
+      foldersAbortRef.current = null;
+    };
   }, [authChecked, currentUserId, fetchFolders]);
 
   // Reload bookmarks whenever auth, selected folder, or debounced search query changes
   useEffect(() => {
     if (!authChecked) return;
     if (!currentUserId) {
+      bookmarksAbortRef.current?.abort();
+      bookmarksAbortRef.current = null;
+      reqIdRef.current += 1;
       setLoading(false);
       return;
     }
     void fetchBookmarks('initial', selectedFolder, debouncedQuery);
+    return () => {
+      bookmarksAbortRef.current?.abort();
+      bookmarksAbortRef.current = null;
+      reqIdRef.current += 1;
+    };
   }, [authChecked, currentUserId, selectedFolder, debouncedQuery, fetchBookmarks]);
 
   // Escape handler for inline confirm dialog

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { api, isAPIError } from '../api/client';
 import { BrandMascot } from '../components/BrandAssets';
 import {
@@ -40,6 +40,11 @@ function formatPollDuration(minutes: number): string {
  * - Supports Publish now, inline Edit / Schedule (including clearing schedule), New draft, and Delete.
  */
 export function DraftsPage() {
+  const currentUserId = useAppStore((s) => s.currentUser?.id ?? null);
+  return <DraftsPageContent key={currentUserId ?? 'guest'} />;
+}
+
+function DraftsPageContent() {
   const config = useAppStore((s) => s.config);
   const currentUser = useAppStore((s) => s.currentUser);
   const authChecked = useAppStore((s) => s.authChecked);
@@ -69,24 +74,42 @@ export function DraftsPage() {
   // Per-item busy action state
   const [busyId, setBusyId] = useState<string | null>(null);
 
+  const reqIdRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+
   const loadDrafts = useCallback(async () => {
+    abortRef.current?.abort();
     if (!useAppStore.getState().currentUser) {
+      abortRef.current = null;
+      reqIdRef.current += 1;
       setDrafts([]);
       setLoading(false);
       return;
     }
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const reqId = ++reqIdRef.current;
+
+    setDrafts([]);
     setLoading(true);
     setError(null);
     try {
-      const { drafts: list } = await api.listDrafts();
+      const { drafts: list } = await api.listDrafts(controller.signal);
+      if (controller.signal.aborted || reqId !== reqIdRef.current) return;
       const unpublished = (Array.isArray(list) ? list : []).filter(
         (d) => !d.published_post_id,
       );
       setDrafts(unpublished);
     } catch (err) {
+      if (controller.signal.aborted || reqId !== reqIdRef.current) return;
       setError(isAPIError(err) ? err.message : 'Could not load drafts.');
     } finally {
-      setLoading(false);
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
+      if (!controller.signal.aborted && reqId === reqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -95,10 +118,19 @@ export function DraftsPage() {
   useEffect(() => {
     if (!authChecked) return;
     if (!currentUserId) {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      reqIdRef.current += 1;
+      setDrafts([]);
       setLoading(false);
       return;
     }
     void loadDrafts();
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      reqIdRef.current += 1;
+    };
   }, [authChecked, currentUserId, loadDrafts]);
 
   const unscheduledDrafts = useMemo(

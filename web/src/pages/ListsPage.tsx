@@ -51,10 +51,12 @@ function mergeUniqueIds(primary: string[], secondary: string[]): string[] {
  */
 export function ListsPage() {
   const { id: listIdParam } = useParams<{ id?: string }>();
+  const currentUserId = useAppStore((s) => s.currentUser?.id ?? null);
+  const accountKey = currentUserId ?? 'guest';
   if (listIdParam) {
-    return <ListDetailView key={listIdParam} listId={listIdParam} />;
+    return <ListDetailView key={`${listIdParam}:${accountKey}`} listId={listIdParam} />;
   }
-  return <ListsIndexView />;
+  return <ListsIndexView key={accountKey} />;
 }
 
 /* ============================================================================
@@ -92,24 +94,41 @@ function ListsIndexView() {
   const [newIsPrivate, setNewIsPrivate] = useState(false);
   const [creating, setCreating] = useState(false);
 
+  const myListsReqIdRef = useRef(0);
+  const myListsAbortRef = useRef<AbortController | null>(null);
+
   const pinnedIdSet = new Set(pinnedLists.map((l) => l.id));
 
   const loadMyLists = useCallback(async () => {
+    myListsAbortRef.current?.abort();
     if (!useAppStore.getState().currentUser) {
+      myListsAbortRef.current = null;
+      myListsReqIdRef.current += 1;
       setMyLists([]);
       setLoadingMyLists(false);
       return;
     }
+    const controller = new AbortController();
+    myListsAbortRef.current = controller;
+    const reqId = ++myListsReqIdRef.current;
+
     setLoadingMyLists(true);
     setMyListsError(null);
     try {
-      const { lists } = await api.listLists();
+      const { lists } = await api.listLists(undefined, controller.signal);
+      if (controller.signal.aborted || reqId !== myListsReqIdRef.current) return;
       setMyLists(Array.isArray(lists) ? lists : []);
       void fetchPinnedLists();
     } catch (err) {
+      if (controller.signal.aborted || reqId !== myListsReqIdRef.current) return;
       setMyListsError(isAPIError(err) ? err.message : 'Could not load your lists.');
     } finally {
-      setLoadingMyLists(false);
+      if (myListsAbortRef.current === controller) {
+        myListsAbortRef.current = null;
+      }
+      if (!controller.signal.aborted && reqId === myListsReqIdRef.current) {
+        setLoadingMyLists(false);
+      }
     }
   }, [fetchPinnedLists]);
 
@@ -118,10 +137,19 @@ function ListsIndexView() {
   useEffect(() => {
     if (!authChecked) return;
     if (!currentUserId) {
+      myListsAbortRef.current?.abort();
+      myListsAbortRef.current = null;
+      myListsReqIdRef.current += 1;
+      setMyLists([]);
       setLoadingMyLists(false);
       return;
     }
     void loadMyLists();
+    return () => {
+      myListsAbortRef.current?.abort();
+      myListsAbortRef.current = null;
+      myListsReqIdRef.current += 1;
+    };
   }, [authChecked, currentUserId, loadMyLists]);
 
   // Escape handler for New List modal
@@ -727,6 +755,7 @@ function ListDetailView({ listId }: { listId: string }) {
 
   const config = useAppStore((s) => s.config);
   const currentUser = useAppStore((s) => s.currentUser);
+  const authChecked = useAppStore((s) => s.authChecked);
   const postsById = useAppStore((s) => s.posts);
   const pinnedLists = useAppStore((s) => s.pinnedLists);
   const fetchPinnedLists = useAppStore((s) => s.fetchPinnedLists);
@@ -772,6 +801,8 @@ function ListDetailView({ listId }: { listId: string }) {
   const timelineReqIdRef = useRef(0);
   const timelineAbortRef = useRef<AbortController | null>(null);
 
+  const currentUserId = currentUser?.id ?? null;
+  const allowGuestBrowsing = config.allow_guest_browsing;
   const isOwner = Boolean(currentUser && list && currentUser.id === list.owner_id);
   const isPinned = Boolean(
     list && (pinnedLists.some((l) => l.id === list.id) || list.is_pinned),
@@ -784,6 +815,8 @@ function ListDetailView({ listId }: { listId: string }) {
     metaAbortRef.current = controller;
     const reqId = ++metaReqIdRef.current;
 
+    setList(null);
+    setMembers([]);
     setLoadingMeta(true);
     setMetaError(null);
     try {
@@ -819,6 +852,9 @@ function ListDetailView({ listId }: { listId: string }) {
       const reqId = ++timelineReqIdRef.current;
 
       if (mode === 'initial') {
+        setPostIds([]);
+        setNextCursor(undefined);
+        setHasMore(false);
         setLoadingPosts(true);
         setLoadingMore(false);
         setPostsError(null);
@@ -856,6 +892,23 @@ function ListDetailView({ listId }: { listId: string }) {
   );
 
   useEffect(() => {
+    if (!authChecked) return;
+    if (!currentUserId && allowGuestBrowsing === false) {
+      metaAbortRef.current?.abort();
+      metaAbortRef.current = null;
+      metaReqIdRef.current += 1;
+      timelineAbortRef.current?.abort();
+      timelineAbortRef.current = null;
+      timelineReqIdRef.current += 1;
+      setList(null);
+      setMembers([]);
+      setPostIds([]);
+      setNextCursor(undefined);
+      setHasMore(false);
+      setLoadingMeta(false);
+      setLoadingPosts(false);
+      return;
+    }
     void loadListMeta();
     void loadTimeline('initial');
     return () => {
@@ -866,7 +919,7 @@ function ListDetailView({ listId }: { listId: string }) {
       timelineAbortRef.current = null;
       timelineReqIdRef.current += 1;
     };
-  }, [loadListMeta, loadTimeline]);
+  }, [authChecked, currentUserId, allowGuestBrowsing, loadListMeta, loadTimeline]);
 
   // Infinite scroll for list timeline
   useEffect(() => {

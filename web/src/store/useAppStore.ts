@@ -685,9 +685,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     if (nextUser) {
+      const expectedUserId = nextUser.id;
       api
         .getUnreadNotificationCount()
         .then(({ unread_count }) => {
+          if (get().currentUser?.id !== expectedUserId) return;
           set({ unreadNotifications: unread_count });
         })
         .catch(() => {
@@ -698,6 +700,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         api
           .listDMConversations()
           .then((res) => {
+            if (get().currentUser?.id !== expectedUserId) return;
             const total =
               typeof res.unread_count === 'number'
                 ? res.unread_count
@@ -738,10 +741,14 @@ export const useAppStore = create<AppState>((set, get) => ({
       };
     });
 
+    const expectedUserId = user.id;
     timelineStream.reconnect();
     api
       .getUnreadNotificationCount()
-      .then(({ unread_count }) => set({ unreadNotifications: unread_count }))
+      .then(({ unread_count }) => {
+        if (get().currentUser?.id !== expectedUserId) return;
+        set({ unreadNotifications: unread_count });
+      })
       .catch(() => {});
     void get().fetchActiveTags();
     void get().fetchPinnedLists();
@@ -749,6 +756,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       api
         .listDMConversations()
         .then((dmRes) => {
+          if (get().currentUser?.id !== expectedUserId) return;
           const total =
             typeof dmRes.unread_count === 'number'
               ? dmRes.unread_count
@@ -776,10 +784,14 @@ export const useAppStore = create<AppState>((set, get) => ({
       };
     });
 
+    const expectedUserId = user.id;
     timelineStream.reconnect();
     api
       .getUnreadNotificationCount()
-      .then(({ unread_count }) => set({ unreadNotifications: unread_count }))
+      .then(({ unread_count }) => {
+        if (get().currentUser?.id !== expectedUserId) return;
+        set({ unreadNotifications: unread_count });
+      })
       .catch(() => {});
     void get().fetchActiveTags();
     void get().fetchPinnedLists();
@@ -787,6 +799,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       api
         .listDMConversations()
         .then((dmRes) => {
+          if (get().currentUser?.id !== expectedUserId) return;
           const total =
             typeof dmRes.unread_count === 'number'
               ? dmRes.unread_count
@@ -843,40 +856,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     set((state) => {
-      // Clear viewer-relative flags from normalized entities
-      const posts: Record<string, Post> = {};
-      for (const [id, post] of Object.entries(state.posts)) {
-        posts[id] = {
-          ...post,
-          liked: false,
-          reposted: false,
-          bookmarked: false,
-          poll: post.poll ? { ...post.poll, viewer_vote: null } : post.poll,
-          repost_of: post.repost_of
-            ? {
-                ...post.repost_of,
-                liked: false,
-                reposted: false,
-                bookmarked: false,
-                poll: post.repost_of.poll
-                  ? { ...post.repost_of.poll, viewer_vote: null }
-                  : post.repost_of.poll,
-              }
-            : undefined,
-          quote_of: post.quote_of
-            ? {
-                ...post.quote_of,
-                liked: false,
-                reposted: false,
-                bookmarked: false,
-                poll: post.quote_of.poll
-                  ? { ...post.quote_of.poll, viewer_vote: null }
-                  : post.quote_of.poll,
-              }
-            : undefined,
-        };
-      }
-
       const usersByHandle: Record<string, User> = {};
       const usersById: Record<string, User> = {};
       for (const user of Object.values(state.usersById)) {
@@ -910,7 +889,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         },
         composeModal: { open: false, replyTo: null, quoteOf: null },
         reportModal: { open: false, targetPost: null, targetUser: null },
-        posts,
+        lightbox: null,
+        focusedPostId: null,
+        posts: {},
         usersByHandle,
         usersById,
       };
@@ -1521,12 +1502,14 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   fetchPinnedLists: async () => {
-    if (!get().currentUser) {
+    const expectedUserId = get().currentUser?.id;
+    if (!expectedUserId) {
       set({ pinnedLists: [] });
       return;
     }
     try {
       const { lists } = await api.listPinnedLists();
+      if (get().currentUser?.id !== expectedUserId) return;
       set({ pinnedLists: Array.isArray(lists) ? lists : [] });
     } catch {
       // Preserve previously loaded pinned lists on transient error
