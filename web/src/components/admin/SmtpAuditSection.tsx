@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { api, isAPIError } from '../../api/client';
 import { useAppStore } from '../../store/useAppStore';
 import type {
@@ -77,25 +77,38 @@ export function SmtpAuditSection({ settings, onSaved }: SmtpAuditSectionProps) {
     setSmtpTls(Boolean(settings.policies.smtp_tls));
   }, [settings]);
 
+  const auditAbortRef = useRef<AbortController | null>(null);
+  const auditReqIdRef = useRef(0);
+
   const loadAuditLogs = useCallback(
-    async (action: string, mode: 'initial' | 'more', cursor?: string, signal?: AbortSignal) => {
+    async (action: string, mode: 'initial' | 'more', cursor?: string) => {
+      auditAbortRef.current?.abort();
       const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
       if (!expectedUserId) {
+        auditAbortRef.current = null;
+        auditReqIdRef.current += 1;
         setLoadingAudit(false);
         setLoadingMoreAudit(false);
         return;
       }
+
+      const controller = new AbortController();
+      auditAbortRef.current = controller;
+      const reqId = ++auditReqIdRef.current;
+
       if (mode === 'initial') {
         setLoadingAudit(true);
+        setLoadingMoreAudit(false);
         setAuditError(null);
       } else {
         setLoadingMoreAudit(true);
       }
 
       try {
-        const page = await api.listAuditLogs(action || undefined, cursor, 30, signal);
+        const page = await api.listAuditLogs(action || undefined, cursor, 30, controller.signal);
         if (
-          signal?.aborted ||
+          controller.signal.aborted ||
+          reqId !== auditReqIdRef.current ||
           (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
         ) {
           return;
@@ -113,14 +126,22 @@ export function SmtpAuditSection({ settings, onSaved }: SmtpAuditSectionProps) {
         setAuditHasMore(Boolean(page.has_more && page.next_cursor));
       } catch (err) {
         if (
-          signal?.aborted ||
+          controller.signal.aborted ||
+          reqId !== auditReqIdRef.current ||
           (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
         ) {
           return;
         }
         setAuditError(isAPIError(err) ? err.message : 'Could not load audit log.');
       } finally {
-        if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId && !signal?.aborted) {
+        if (auditAbortRef.current === controller) {
+          auditAbortRef.current = null;
+        }
+        if (
+          !controller.signal.aborted &&
+          reqId === auditReqIdRef.current &&
+          (useAppStore.getState().currentUser?.id ?? null) === expectedUserId
+        ) {
           setLoadingAudit(false);
           setLoadingMoreAudit(false);
         }
@@ -130,9 +151,12 @@ export function SmtpAuditSection({ settings, onSaved }: SmtpAuditSectionProps) {
   );
 
   useEffect(() => {
-    const controller = new AbortController();
-    void loadAuditLogs(actionFilter, 'initial', undefined, controller.signal);
-    return () => controller.abort();
+    void loadAuditLogs(actionFilter, 'initial');
+    return () => {
+      auditAbortRef.current?.abort();
+      auditAbortRef.current = null;
+      auditReqIdRef.current += 1;
+    };
   }, [actionFilter, loadAuditLogs]);
 
   async function handleSaveSmtp(event: FormEvent<HTMLFormElement>) {

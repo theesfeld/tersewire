@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { api, isAPIError } from '../../api/client';
 import { getBasePath } from '../../lib/basePath';
 import { LinkIcon, PlusIcon, TrashIcon } from '../Icons';
@@ -91,18 +91,30 @@ export function RegistrationInvitesSection({
     setDefaultFollowsText(formatListInput(settings.policies.default_follow_handles));
   }, [settings]);
 
-  const loadInvites = useCallback(async (signal?: AbortSignal) => {
+  const invitesAbortRef = useRef<AbortController | null>(null);
+  const invitesReqIdRef = useRef(0);
+
+  const loadInvites = useCallback(async () => {
+    invitesAbortRef.current?.abort();
     const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
     if (!expectedUserId) {
+      invitesAbortRef.current = null;
+      invitesReqIdRef.current += 1;
       setLoadingInvites(false);
       return;
     }
+
+    const controller = new AbortController();
+    invitesAbortRef.current = controller;
+    const reqId = ++invitesReqIdRef.current;
+
     setLoadingInvites(true);
     setInvitesError(null);
     try {
-      const res = await api.listInvites(signal);
+      const res = await api.listInvites(controller.signal);
       if (
-        signal?.aborted ||
+        controller.signal.aborted ||
+        reqId !== invitesReqIdRef.current ||
         (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
       ) {
         return;
@@ -110,23 +122,34 @@ export function RegistrationInvitesSection({
       setInvites(Array.isArray(res.invites) ? res.invites : []);
     } catch (err) {
       if (
-        signal?.aborted ||
+        controller.signal.aborted ||
+        reqId !== invitesReqIdRef.current ||
         (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
       ) {
         return;
       }
       setInvitesError(isAPIError(err) ? err.message : 'Could not load invite codes.');
     } finally {
-      if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId && !signal?.aborted) {
+      if (invitesAbortRef.current === controller) {
+        invitesAbortRef.current = null;
+      }
+      if (
+        !controller.signal.aborted &&
+        reqId === invitesReqIdRef.current &&
+        (useAppStore.getState().currentUser?.id ?? null) === expectedUserId
+      ) {
         setLoadingInvites(false);
       }
     }
   }, []);
 
   useEffect(() => {
-    const controller = new AbortController();
-    void loadInvites(controller.signal);
-    return () => controller.abort();
+    void loadInvites();
+    return () => {
+      invitesAbortRef.current?.abort();
+      invitesAbortRef.current = null;
+      invitesReqIdRef.current += 1;
+    };
   }, [loadInvites]);
 
   const inviteBaseOrigin = useMemo(() => {

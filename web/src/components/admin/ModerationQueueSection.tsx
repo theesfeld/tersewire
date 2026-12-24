@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api, isAPIError } from '../../api/client';
 import { useAppStore } from '../../store/useAppStore';
@@ -32,25 +32,38 @@ export function ModerationQueueSection({ onReportResolved }: ModerationQueueSect
   const [notesById, setNotesById] = useState<Record<string, string>>({});
   const [resolvingId, setResolvingId] = useState<string | null>(null);
 
+  const abortRef = useRef<AbortController | null>(null);
+  const reqIdRef = useRef(0);
+
   const fetchReports = useCallback(
-    async (filter: ReportFilter, mode: 'initial' | 'more', cursor?: string, signal?: AbortSignal) => {
+    async (filter: ReportFilter, mode: 'initial' | 'more', cursor?: string) => {
+      abortRef.current?.abort();
       const expectedUserId = useAppStore.getState().currentUser?.id ?? null;
       if (!expectedUserId) {
+        abortRef.current = null;
+        reqIdRef.current += 1;
         setLoading(false);
         setLoadingMore(false);
         return;
       }
+
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const reqId = ++reqIdRef.current;
+
       if (mode === 'initial') {
         setLoading(true);
+        setLoadingMore(false);
         setError(null);
       } else {
         setLoadingMore(true);
       }
 
       try {
-        const page = await api.listAdminReports(filter, cursor, 30, signal);
+        const page = await api.listAdminReports(filter, cursor, 30, controller.signal);
         if (
-          signal?.aborted ||
+          controller.signal.aborted ||
+          reqId !== reqIdRef.current ||
           (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
         ) {
           return;
@@ -68,14 +81,22 @@ export function ModerationQueueSection({ onReportResolved }: ModerationQueueSect
         setHasMore(Boolean(page.has_more && page.next_cursor));
       } catch (err) {
         if (
-          signal?.aborted ||
+          controller.signal.aborted ||
+          reqId !== reqIdRef.current ||
           (useAppStore.getState().currentUser?.id ?? null) !== expectedUserId
         ) {
           return;
         }
         setError(isAPIError(err) ? err.message : 'Could not load moderation queue.');
       } finally {
-        if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId && !signal?.aborted) {
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+        }
+        if (
+          !controller.signal.aborted &&
+          reqId === reqIdRef.current &&
+          (useAppStore.getState().currentUser?.id ?? null) === expectedUserId
+        ) {
           setLoading(false);
           setLoadingMore(false);
         }
@@ -85,9 +106,12 @@ export function ModerationQueueSection({ onReportResolved }: ModerationQueueSect
   );
 
   useEffect(() => {
-    const controller = new AbortController();
-    void fetchReports(statusFilter, 'initial', undefined, controller.signal);
-    return () => controller.abort();
+    void fetchReports(statusFilter, 'initial');
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      reqIdRef.current += 1;
+    };
   }, [statusFilter, fetchReports]);
 
   async function handleResolve(report: Report, action: ResolveReportAction) {

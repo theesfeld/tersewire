@@ -121,6 +121,7 @@ function MessagesPageContent() {
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const activeConvIdRef = useRef<string | null>(null);
   const conversationsRef = useRef<DMConversation[]>(conversations);
+  const hasLoadedConvsRef = useRef(false);
   const lastMarkedReadByConvRef = useRef<Map<string, string>>(new Map());
   const convsReqIdRef = useRef(0);
   const convsAbortRef = useRef<AbortController | null>(null);
@@ -204,6 +205,7 @@ function MessagesPageContent() {
         convsAbortRef.current = null;
         convsReqIdRef.current += 1;
         setConversations([]);
+        hasLoadedConvsRef.current = false;
         setHasLoadedConvs(false);
         setLoadingConvs(false);
         return;
@@ -280,6 +282,7 @@ function MessagesPageContent() {
 
           return merged;
         });
+        hasLoadedConvsRef.current = true;
         setHasLoadedConvs(true);
         setConvsError(null);
         setLoadingConvs(false);
@@ -291,7 +294,7 @@ function MessagesPageContent() {
         ) {
           return;
         }
-        if (!silent) {
+        if (!silent || !hasLoadedConvsRef.current) {
           setConvsError(
             isAPIError(err) ? err.message : 'Could not load conversations.',
           );
@@ -300,7 +303,11 @@ function MessagesPageContent() {
         if (convsAbortRef.current === controller) {
           convsAbortRef.current = null;
         }
-        if ((useAppStore.getState().currentUser?.id ?? null) === expectedUserId && !silent && !controller.signal.aborted && reqId === convsReqIdRef.current) {
+        if (
+          !controller.signal.aborted &&
+          reqId === convsReqIdRef.current &&
+          (useAppStore.getState().currentUser?.id ?? null) === expectedUserId
+        ) {
           setLoadingConvs(false);
         }
       }
@@ -446,6 +453,7 @@ function MessagesPageContent() {
       activeConvIdRef.current = null;
       setActiveConvId(null);
       setConversations([]);
+      hasLoadedConvsRef.current = false;
       setHasLoadedConvs(false);
       setLoadingConvs(false);
       setConvsError(null);
