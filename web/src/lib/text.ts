@@ -90,7 +90,7 @@ const BIO_OBFUSCATED_DOT = /\s*[[({]\s*(?:dot|\.)\s*[\])}]\s*/gi;
 const BIO_SCHEME_REGEX =
   /(?:https?|ftps?)\s*:\s*\/\s*\/|mailto\s*:|tg\s*:\/\/|\/\/(?:www\.|[\p{L}\p{N}-]+\.[a-z]{2,})/iu;
 const BIO_WWW_REGEX = /(?:^|[^\p{L}\p{N}])www\.[\p{L}\p{N}]/iu;
-const BIO_PUNYCODE_REGEX = /(?:^|[^a-z0-9-])xn--[a-z0-9-]+/i;
+const BIO_PUNYCODE_REGEX = /xn--[a-z0-9-]+/gi;
 const BIO_IPV4_REGEX = /(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})/g;
 const BIO_SPOKEN_DOT_REGEX =
   /([\p{L}\p{N}](?:[\p{L}\p{N}-]{0,61}[\p{L}\p{N}])?)\s+dot\s+([a-z]{2,24})/gu;
@@ -183,6 +183,17 @@ function normalizeForBioLinkDetection(bio: string): string {
     .replace(BIO_OBFUSCATED_DOT, '.');
 }
 
+function hasBioPunycode(lower: string): boolean {
+  BIO_PUNYCODE_REGEX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = BIO_PUNYCODE_REGEX.exec(lower)) !== null) {
+    if (!hasPrecedingDomainContinuation(lower, match.index)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function hasBioIPv4(text: string): boolean {
   BIO_IPV4_REGEX.lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -259,11 +270,7 @@ export function containsBioLink(bio: string): boolean {
   const cleaned = normalizeForBioLinkDetection(bio);
   if (!cleaned) return false;
 
-  if (
-    BIO_SCHEME_REGEX.test(cleaned) ||
-    BIO_WWW_REGEX.test(cleaned) ||
-    BIO_PUNYCODE_REGEX.test(cleaned)
-  ) {
+  if (BIO_SCHEME_REGEX.test(cleaned) || BIO_WWW_REGEX.test(cleaned)) {
     return true;
   }
 
@@ -272,7 +279,7 @@ export function containsBioLink(bio: string): boolean {
   }
 
   const lower = cleaned.toLowerCase();
-  if (hasBioSpokenDomain(lower)) {
+  if (hasBioPunycode(lower) || hasBioSpokenDomain(lower)) {
     return true;
   }
 

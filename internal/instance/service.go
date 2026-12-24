@@ -875,25 +875,13 @@ func (s *Service) DeleteUserAccount(ctx context.Context, actorID, targetID int64
 		return fmt.Errorf("delete bookmarks before user delete: %w", err)
 	}
 
-	// 1b. Atomically soft-delete targetID's live posts in id ASC order (EPQ-safe against concurrent DeletePost)
-	//     and reconcile ALL surviving posts' like_count, bookmark_count, reply_count, repost_count,
-	//     and quote_count in a single sorted ORDER BY p.id ASC FOR UPDATE pass.
-	affectedPostIDs, err := reconcileSurvivingPostsTx(ctx, tx, targetID, likedPostIDs, bookmarkedPostIDs)
+	// 1b+1c. Acquire ALL posts row locks (targetID's posts, their referenced reply/repost/quote
+	//        targets, liked/bookmarked posts, and other users' live bare reposts targeting
+	//        targetID's posts) in ONE SINGLE strictly-ascending ORDER BY id ASC FOR UPDATE pass
+	//        before executing any posts DML, preserving global posts.id ASC lock order.
+	affectedPostIDs, cascadedReposts, postIDs, err := reconcileAndCascadePostsTx(ctx, tx, targetID, likedPostIDs, bookmarkedPostIDs)
 	if err != nil {
-		return fmt.Errorf("reconcile surviving posts before delete: %w", err)
-	}
-
-	// 1c. Atomically lock (id ASC) and delete other users' live bare reposts targeting targetID's posts
-	//     so EPQ locks each child row itself and yields 0 rows if concurrently unreposted/deleted.
-	cascadedReposts, err := deleteCascadedRepostsTx(ctx, tx, targetID)
-	if err != nil {
-		return fmt.Errorf("delete cascaded bare reposts before delete: %w", err)
-	}
-
-	// Collect all of targetID's post IDs (live or previously soft-deleted) for Redis cache eviction.
-	postIDs, err := listUserPostIDsTx(ctx, tx, targetID)
-	if err != nil {
-		return fmt.Errorf("list user posts before delete: %w", err)
+		return fmt.Errorf("reconcile and cascade posts before delete: %w", err)
 	}
 
 	// 1e. Atomically reconcile v2 ON DELETE CASCADE counters for polls, surviving lists, and surviving starter packs.
@@ -1184,10 +1172,6 @@ func (s *Service) PruneExpiredSessions(ctx context.Context) (int64, error) {
 	return tag.RowsAffected(), nil
 }
 
-func listUserPostIDsTx(ctx context.Context, tx pgx.Tx, userID int64) ([]int64, error) {
-	return queryInt64ListTx(ctx, tx, `SELECT id FROM posts WHERE author_id = $1`, userID)
-}
-
 func listActiveFollowPeersTx(ctx context.Context, tx pgx.Tx, userID int64) ([]int64, error) {
 	return queryInt64ListTx(ctx, tx, `
 		SELECT DISTINCT CASE WHEN source_id = $1 THEN destination_id ELSE source_id END
@@ -1228,26 +1212,224 @@ func deleteActiveFollowEdgesTx(ctx context.Context, tx pgx.Tx, targetID int64) (
 	return followerIDs, followingIDs, nil
 }
 
-func reconcileSurvivingPostsTx(ctx context.Context, tx pgx.Tx, targetID int64, likedPostIDs, bookmarkedPostIDs []int64) ([]int64, error) {
+type ownedPostRow struct {
+	id       int64
+	replyTo  *int64
+	repostOf *int64
+	quoteOf  *int64
+	isLive   bool
+}
+
+func listOwnedPostRowsTx(ctx context.Context, tx pgx.Tx, targetID int64) ([]ownedPostRow, error) {
 	rows, err := tx.Query(ctx, `
-		WITH locked_owned AS (
-			SELECT id
-			FROM posts
-			WHERE author_id = $1 AND deleted_at IS NULL
-			ORDER BY id ASC
-			FOR UPDATE
-		)
-		UPDATE posts p
-		SET deleted_at = NOW()
-		FROM locked_owned lo
-		WHERE p.id = lo.id
-		  AND p.deleted_at IS NULL
-		RETURNING p.in_reply_to_post_id, p.repost_of_id, p.quote_of_id
+		SELECT id, in_reply_to_post_id, repost_of_id, quote_of_id, deleted_at IS NULL
+		FROM posts
+		WHERE author_id = $1
 	`, targetID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+
+	var out []ownedPostRow
+	for rows.Next() {
+		var r ownedPostRow
+		if scanErr := rows.Scan(&r.id, &r.replyTo, &r.repostOf, &r.quoteOf, &r.isLive); scanErr != nil {
+			return nil, scanErr
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// reconcileAndCascadePostsTx acquires ALL posts row locks needed by DeleteUserAccount in ONE
+// SINGLE strictly-ascending ORDER BY id ASC FOR UPDATE pass (with a savepoint retry if a
+// concurrent post or bare repost appears in the micro-window before locking), then executes
+// all posts soft-deletes and surviving post counter decrements exclusively on already-locked
+// rows while re-checking deleted_at IS NULL for EPQ-safe exact counter accounting.
+func reconcileAndCascadePostsTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	targetID int64,
+	likedPostIDs, bookmarkedPostIDs []int64,
+) ([]int64, []cascadedRepost, []int64, error) {
+	const maxPostLockAttempts = 16
+	var (
+		ownedAllIDs   []int64
+		liveOwnedIDs  []int64
+		liveRepostIDs []int64
+		lockedAll     bool
+	)
+
+	for attempt := 0; attempt < maxPostLockAttempts; attempt++ {
+		if _, err := tx.Exec(ctx, `SAVEPOINT before_post_locks`); err != nil {
+			return nil, nil, nil, fmt.Errorf("create post-lock savepoint: %w", err)
+		}
+
+		// Read-only pre-scan of all posts rows that will be read-locked or mutated:
+		//  1. targetID's own posts (live and previously soft-deleted)
+		//  2. in_reply_to_post_id, repost_of_id, and quote_of_id of targetID's live posts
+		//  3. likedPostIDs and bookmarkedPostIDs from Phase 1a
+		//  4. other users' live bare reposts targeting targetID's posts
+		ownedRows, err := listOwnedPostRowsTx(ctx, tx, targetID)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("pre-scan owned posts: %w", err)
+		}
+
+		lockSet := make(map[int64]struct{}, len(ownedRows)*2+len(likedPostIDs)+len(bookmarkedPostIDs))
+		scanOwnedIDs := make([]int64, 0, len(ownedRows))
+		for _, r := range ownedRows {
+			if r.id > 0 {
+				lockSet[r.id] = struct{}{}
+				scanOwnedIDs = append(scanOwnedIDs, r.id)
+			}
+			if r.isLive {
+				if r.replyTo != nil && *r.replyTo > 0 {
+					lockSet[*r.replyTo] = struct{}{}
+				}
+				if r.repostOf != nil && *r.repostOf > 0 {
+					lockSet[*r.repostOf] = struct{}{}
+				}
+				if r.quoteOf != nil && *r.quoteOf > 0 {
+					lockSet[*r.quoteOf] = struct{}{}
+				}
+			}
+		}
+		for _, pid := range likedPostIDs {
+			if pid > 0 {
+				lockSet[pid] = struct{}{}
+			}
+		}
+		for _, pid := range bookmarkedPostIDs {
+			if pid > 0 {
+				lockSet[pid] = struct{}{}
+			}
+		}
+
+		if len(scanOwnedIDs) > 0 {
+			scanRepostIDs, err := queryInt64ListTx(ctx, tx, `
+				SELECT id
+				FROM posts
+				WHERE repost_of_id = ANY($1::bigint[])
+				  AND author_id <> $2
+				  AND deleted_at IS NULL
+			`, scanOwnedIDs, targetID)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("pre-scan cascaded bare reposts: %w", err)
+			}
+			for _, rid := range scanRepostIDs {
+				if rid > 0 {
+					lockSet[rid] = struct{}{}
+				}
+			}
+		}
+
+		// Acquire ALL posts row locks in ONE SINGLE strictly-ascending pass before any posts DML.
+		if len(lockSet) > 0 {
+			lockIDs := make([]int64, 0, len(lockSet))
+			for pid := range lockSet {
+				lockIDs = append(lockIDs, pid)
+			}
+			slices.Sort(lockIDs)
+
+			if _, err := queryInt64ListTx(ctx, tx, `
+				SELECT id
+				FROM posts
+				WHERE id = ANY($1::bigint[])
+				ORDER BY id ASC
+				FOR UPDATE
+			`, lockIDs); err != nil {
+				return nil, nil, nil, fmt.Errorf("lock touched posts in ascending order: %w", err)
+			}
+		}
+
+		// Re-check under the held FOR UPDATE locks that no new owned post, referenced target,
+		// or live bare repost appeared in the micro-window between pre-scan and FOR UPDATE.
+		curOwnedRows, err := listOwnedPostRowsTx(ctx, tx, targetID)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("re-check owned posts under lock: %w", err)
+		}
+
+		missing := false
+		curOwnedAll := make([]int64, 0, len(curOwnedRows))
+		curLiveOwned := make([]int64, 0, len(curOwnedRows))
+		for _, r := range curOwnedRows {
+			if r.id > 0 {
+				if _, ok := lockSet[r.id]; !ok {
+					missing = true
+					break
+				}
+				curOwnedAll = append(curOwnedAll, r.id)
+			}
+			if r.isLive {
+				if r.replyTo != nil && *r.replyTo > 0 {
+					if _, ok := lockSet[*r.replyTo]; !ok {
+						missing = true
+						break
+					}
+				}
+				if r.repostOf != nil && *r.repostOf > 0 {
+					if _, ok := lockSet[*r.repostOf]; !ok {
+						missing = true
+						break
+					}
+				}
+				if r.quoteOf != nil && *r.quoteOf > 0 {
+					if _, ok := lockSet[*r.quoteOf]; !ok {
+						missing = true
+						break
+					}
+				}
+				if r.id > 0 {
+					curLiveOwned = append(curLiveOwned, r.id)
+				}
+			}
+		}
+
+		var curLiveReposts []int64
+		if !missing && len(curOwnedAll) > 0 {
+			curLiveReposts, err = queryInt64ListTx(ctx, tx, `
+				SELECT id
+				FROM posts
+				WHERE repost_of_id = ANY($1::bigint[])
+				  AND author_id <> $2
+				  AND deleted_at IS NULL
+			`, curOwnedAll, targetID)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("re-check cascaded bare reposts under lock: %w", err)
+			}
+			for _, rid := range curLiveReposts {
+				if rid > 0 {
+					if _, ok := lockSet[rid]; !ok {
+						missing = true
+						break
+					}
+				}
+			}
+		}
+
+		if missing {
+			if _, err := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT before_post_locks`); err != nil {
+				return nil, nil, nil, fmt.Errorf("rollback to post-lock savepoint: %w", err)
+			}
+			continue
+		}
+
+		if _, err := tx.Exec(ctx, `RELEASE SAVEPOINT before_post_locks`); err != nil {
+			return nil, nil, nil, fmt.Errorf("release post-lock savepoint: %w", err)
+		}
+		ownedAllIDs = curOwnedAll
+		liveOwnedIDs = curLiveOwned
+		liveRepostIDs = curLiveReposts
+		lockedAll = true
+		break
+	}
+	if !lockedAll {
+		return nil, nil, nil, fmt.Errorf("lock touched posts: exceeded %d retries due to concurrent post updates", maxPostLockAttempts)
+	}
 
 	type postDelta struct {
 		likeDec     int
@@ -1277,73 +1459,120 @@ func reconcileSurvivingPostsTx(ctx context.Context, tx pgx.Tx, targetID int64, l
 		}
 	}
 
-	for rows.Next() {
-		var replyTo, repostOf, quoteOf *int64
-		if scanErr := rows.Scan(&replyTo, &repostOf, &quoteOf); scanErr != nil {
-			return nil, scanErr
+	// Soft-delete targetID's still-live posts (all already locked FOR UPDATE above),
+	// re-checking deleted_at IS NULL so concurrently soft-deleted posts never double-decrement.
+	if len(liveOwnedIDs) > 0 {
+		slices.Sort(liveOwnedIDs)
+		rows, err := tx.Query(ctx, `
+			UPDATE posts
+			SET deleted_at = NOW()
+			WHERE id = ANY($1::bigint[])
+			  AND author_id = $2
+			  AND deleted_at IS NULL
+			RETURNING in_reply_to_post_id, repost_of_id, quote_of_id
+		`, liveOwnedIDs, targetID)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("soft-delete owned posts: %w", err)
 		}
-		if replyTo != nil && *replyTo > 0 {
-			getDelta(*replyTo).replyDec++
+		for rows.Next() {
+			var replyTo, repostOf, quoteOf *int64
+			if scanErr := rows.Scan(&replyTo, &repostOf, &quoteOf); scanErr != nil {
+				rows.Close()
+				return nil, nil, nil, scanErr
+			}
+			if replyTo != nil && *replyTo > 0 {
+				getDelta(*replyTo).replyDec++
+			}
+			if repostOf != nil && *repostOf > 0 {
+				getDelta(*repostOf).repostDec++
+			}
+			if quoteOf != nil && *quoteOf > 0 {
+				getDelta(*quoteOf).quoteDec++
+			}
 		}
-		if repostOf != nil && *repostOf > 0 {
-			getDelta(*repostOf).repostDec++
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, nil, nil, err
 		}
-		if quoteOf != nil && *quoteOf > 0 {
-			getDelta(*quoteOf).quoteDec++
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+		rows.Close()
 	}
 
-	if len(deltas) == 0 {
-		return nil, nil
-	}
+	// Reconcile surviving posts' denormalized counters (every surviving post in deltas
+	// is already locked FOR UPDATE in id ASC order above).
+	var affectedPostIDs []int64
+	if len(deltas) > 0 {
+		postIDs := make([]int64, 0, len(deltas))
+		for pid := range deltas {
+			postIDs = append(postIDs, pid)
+		}
+		slices.Sort(postIDs)
 
-	postIDs := make([]int64, 0, len(deltas))
-	for pid := range deltas {
-		postIDs = append(postIDs, pid)
-	}
-	slices.Sort(postIDs)
+		likeDecs := make([]int, len(postIDs))
+		bookmarkDecs := make([]int, len(postIDs))
+		replyDecs := make([]int, len(postIDs))
+		repostDecs := make([]int, len(postIDs))
+		quoteDecs := make([]int, len(postIDs))
+		for i, pid := range postIDs {
+			d := deltas[pid]
+			likeDecs[i] = d.likeDec
+			bookmarkDecs[i] = d.bookmarkDec
+			replyDecs[i] = d.replyDec
+			repostDecs[i] = d.repostDec
+			quoteDecs[i] = d.quoteDec
+		}
 
-	likeDecs := make([]int, len(postIDs))
-	bookmarkDecs := make([]int, len(postIDs))
-	replyDecs := make([]int, len(postIDs))
-	repostDecs := make([]int, len(postIDs))
-	quoteDecs := make([]int, len(postIDs))
-	for i, pid := range postIDs {
-		d := deltas[pid]
-		likeDecs[i] = d.likeDec
-		bookmarkDecs[i] = d.bookmarkDec
-		replyDecs[i] = d.replyDec
-		repostDecs[i] = d.repostDec
-		quoteDecs[i] = d.quoteDec
-	}
-
-	return queryInt64ListTx(ctx, tx, `
-		WITH deltas AS (
-			SELECT pid, l_cnt, bm_cnt, r_cnt, rp_cnt, q_cnt
+		var err error
+		affectedPostIDs, err = queryInt64ListTx(ctx, tx, `
+			UPDATE posts p
+			SET like_count     = GREATEST(p.like_count     - v.l_cnt,  0),
+			    bookmark_count = GREATEST(p.bookmark_count - v.bm_cnt, 0),
+			    reply_count    = GREATEST(p.reply_count    - v.r_cnt,  0),
+			    repost_count   = GREATEST(p.repost_count   - v.rp_cnt, 0),
+			    quote_count    = GREATEST(p.quote_count    - v.q_cnt,  0)
 			FROM unnest($1::bigint[], $2::int[], $3::int[], $4::int[], $5::int[], $6::int[])
 			AS v(pid, l_cnt, bm_cnt, r_cnt, rp_cnt, q_cnt)
-		),
-		locked AS (
-			SELECT p.id, d.l_cnt, d.bm_cnt, d.r_cnt, d.rp_cnt, d.q_cnt
-			FROM posts p
-			JOIN deltas d ON d.pid = p.id
-			WHERE p.author_id <> $7
-			ORDER BY p.id ASC
-			FOR UPDATE OF p
-		)
-		UPDATE posts p
-		SET like_count     = GREATEST(p.like_count     - l.l_cnt,  0),
-		    bookmark_count = GREATEST(p.bookmark_count - l.bm_cnt, 0),
-		    reply_count    = GREATEST(p.reply_count    - l.r_cnt,  0),
-		    repost_count   = GREATEST(p.repost_count   - l.rp_cnt, 0),
-		    quote_count    = GREATEST(p.quote_count    - l.q_cnt,  0)
-		FROM locked l
-		WHERE p.id = l.id
-		RETURNING p.id
-	`, postIDs, likeDecs, bookmarkDecs, replyDecs, repostDecs, quoteDecs, targetID)
+			WHERE p.id = v.pid
+			  AND p.author_id <> $7
+			RETURNING p.id
+		`, postIDs, likeDecs, bookmarkDecs, replyDecs, repostDecs, quoteDecs, targetID)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("decrement surviving posts counters: %w", err)
+		}
+	}
+
+	// Soft-delete other users' live bare reposts targeting targetID's posts (already locked
+	// FOR UPDATE above); Phase 2's DELETE FROM users cascades hard-deletion of these rows
+	// via posts(repost_of_id) ON DELETE CASCADE without triggering FK cascades during Phase 1.
+	var cascadedReposts []cascadedRepost
+	if len(liveRepostIDs) > 0 {
+		slices.Sort(liveRepostIDs)
+		rows, err := tx.Query(ctx, `
+			UPDATE posts
+			SET deleted_at = NOW()
+			WHERE id = ANY($1::bigint[])
+			  AND author_id <> $2
+			  AND deleted_at IS NULL
+			RETURNING id, author_id
+		`, liveRepostIDs, targetID)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("soft-delete cascaded bare reposts: %w", err)
+		}
+		for rows.Next() {
+			var cr cascadedRepost
+			if scanErr := rows.Scan(&cr.PostID, &cr.ReposterID); scanErr != nil {
+				rows.Close()
+				return nil, nil, nil, scanErr
+			}
+			cascadedReposts = append(cascadedReposts, cr)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, nil, nil, err
+		}
+		rows.Close()
+	}
+
+	return affectedPostIDs, cascadedReposts, ownedAllIDs, nil
 }
 
 func queryInt64ListTx(ctx context.Context, tx pgx.Tx, query string, args ...any) ([]int64, error) {
@@ -1365,45 +1594,6 @@ func queryInt64ListTx(ctx context.Context, tx pgx.Tx, query string, args ...any)
 		return nil, err
 	}
 	return ids, nil
-}
-
-func deleteCascadedRepostsTx(ctx context.Context, tx pgx.Tx, userID int64) ([]cascadedRepost, error) {
-	rows, err := tx.Query(ctx, `
-		WITH doomed_reposts AS (
-			SELECT id
-			FROM posts
-			WHERE repost_of_id IN (SELECT id FROM posts WHERE author_id = $1)
-			  AND author_id <> $1
-			  AND deleted_at IS NULL
-			ORDER BY id ASC
-			FOR UPDATE
-		),
-		del AS (
-			DELETE FROM posts p
-			USING doomed_reposts dr
-			WHERE p.id = dr.id
-			  AND p.deleted_at IS NULL
-			RETURNING p.id, p.author_id
-		)
-		SELECT id, author_id FROM del
-	`, userID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var out []cascadedRepost
-	for rows.Next() {
-		var cr cascadedRepost
-		if err := rows.Scan(&cr.PostID, &cr.ReposterID); err != nil {
-			return nil, err
-		}
-		out = append(out, cr)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, nil
 }
 
 func deleteUserSessionsTx(ctx context.Context, tx pgx.Tx, userID int64) ([][]byte, error) {

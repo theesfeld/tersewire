@@ -340,15 +340,8 @@ func (s *Service) PinList(ctx context.Context, userID, listID int64) error {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// Lock user row to serialize concurrent pin cap checks for the same user.
-	var lockID int64
-	if err := tx.QueryRow(ctx, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, userID).Scan(&lockID); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return model.ErrNotFound("User not found")
-		}
-		return fmt.Errorf("lock user for pin list: %w", err)
-	}
-
+	// Acquire FOR SHARE on the target list BEFORE locking users FOR UPDATE so global
+	// lock ordering (posts -> lists -> users) matches DeleteUserAccount and UpdateList.
 	var listOwnerID int64
 	var isPrivate bool
 	err = tx.QueryRow(ctx, `SELECT owner_id, is_private FROM lists WHERE id = $1 FOR SHARE`, listID).Scan(&listOwnerID, &isPrivate)
@@ -360,6 +353,15 @@ func (s *Service) PinList(ctx context.Context, userID, listID int64) error {
 	}
 	if isPrivate && listOwnerID != userID {
 		return model.ErrForbidden("Cannot pin a private list owned by another user")
+	}
+
+	// Lock user row to serialize concurrent pin cap checks for the same user.
+	var lockID int64
+	if err := tx.QueryRow(ctx, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, userID).Scan(&lockID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return model.ErrNotFound("User not found")
+		}
+		return fmt.Errorf("lock user for pin list: %w", err)
 	}
 
 	// Idempotent if already pinned.

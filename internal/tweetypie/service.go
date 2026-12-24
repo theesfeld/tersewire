@@ -438,6 +438,56 @@ func (s *Service) CreatePost(ctx context.Context, authorID int64, req CreatePost
 		quotedAuthorID = qAuthorID
 	}
 
+	// Lock referenced parent/quoted posts in strict global posts.id ASC order BEFORE
+	// INSERT INTO posts (which acquires FK FOR KEY SHARE locks on users(author_id) and
+	// users(in_reply_to_user_id)). This enforces global posts (id ASC) -> users order
+	// against DeleteUserAccount and prevents AB-BA deadlocks and orphan replies/quotes.
+	if inReplyToPostID != nil || quoteOfID != nil {
+		lockPostIDs := make([]int64, 0, 2)
+		if inReplyToPostID != nil {
+			lockPostIDs = append(lockPostIDs, *inReplyToPostID)
+		}
+		if quoteOfID != nil && (inReplyToPostID == nil || *quoteOfID != *inReplyToPostID) {
+			lockPostIDs = append(lockPostIDs, *quoteOfID)
+		}
+		slices.Sort(lockPostIDs)
+
+		lockRows, err := tx.Query(ctx, `
+			SELECT id, deleted_at
+			FROM posts
+			WHERE id = ANY($1::bigint[])
+			ORDER BY id ASC
+			FOR NO KEY UPDATE
+		`, lockPostIDs)
+		if err != nil {
+			return nil, fmt.Errorf("lock referenced posts: %w", err)
+		}
+		livePosts := make(map[int64]bool, len(lockPostIDs))
+		for lockRows.Next() {
+			var (
+				pid       int64
+				deletedAt *time.Time
+			)
+			if scanErr := lockRows.Scan(&pid, &deletedAt); scanErr != nil {
+				lockRows.Close()
+				return nil, fmt.Errorf("scan locked referenced post: %w", scanErr)
+			}
+			livePosts[pid] = deletedAt == nil
+		}
+		if err := lockRows.Err(); err != nil {
+			lockRows.Close()
+			return nil, fmt.Errorf("iterate locked referenced posts: %w", err)
+		}
+		lockRows.Close()
+
+		if inReplyToPostID != nil && !livePosts[*inReplyToPostID] {
+			return nil, model.ErrNotFound("Parent post not found")
+		}
+		if quoteOfID != nil && !livePosts[*quoteOfID] {
+			return nil, model.ErrNotFound("Quoted post not found")
+		}
+	}
+
 	var createdAt time.Time
 	err = tx.QueryRow(ctx, `
 		INSERT INTO posts (
@@ -451,8 +501,7 @@ func (s *Service) CreatePost(ctx context.Context, authorID int64, req CreatePost
 		return nil, fmt.Errorf("insert post: %w", err)
 	}
 
-	// Update referenced parent/quoted posts in strict global posts.id ASC lock order
-	// (and strictly before updating users.post_count below).
+	// Update referenced parent/quoted posts (already locked FOR NO KEY UPDATE in id ASC order above).
 	if inReplyToPostID != nil && quoteOfID != nil {
 		replyID := *inReplyToPostID
 		quoteID := *quoteOfID

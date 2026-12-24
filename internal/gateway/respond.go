@@ -237,6 +237,12 @@ func parseSnowflakeParam(r *http.Request, name string) (int64, error) {
 }
 
 func extractAuthToken(r *http.Request) string {
+	authz := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(authz) > 7 && strings.EqualFold(authz[:7], "Bearer ") {
+		if tok := strings.TrimSpace(authz[7:]); tok != "" {
+			return tok
+		}
+	}
 	if c, err := r.Cookie(SessionCookieName); err == nil {
 		if v := strings.TrimSpace(c.Value); v != "" {
 			return v
@@ -246,10 +252,6 @@ func extractAuthToken(r *http.Request) string {
 		if v := strings.TrimSpace(c.Value); v != "" {
 			return v
 		}
-	}
-	authz := strings.TrimSpace(r.Header.Get("Authorization"))
-	if len(authz) > 7 && strings.EqualFold(authz[:7], "Bearer ") {
-		return strings.TrimSpace(authz[7:])
 	}
 	return ""
 }

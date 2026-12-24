@@ -179,6 +179,29 @@ func TestCookieAuthCSRFAndStrictJSONContentType(t *testing.T) {
 		t.Fatalf("expected 201 for Bearer-authenticated POST with cross-site headers, got %d: %s", resp.StatusCode, string(raw))
 	}
 
+	// 9b. Valid Bearer token takes precedence over a stale/expired session cookie.
+	bearerWithStaleCookieReq := httptest.NewRequest(http.MethodPost, "http://internal.local/api/v1/posts", bytes.NewBufferString(`{"body":"bearer over stale cookie"}`))
+	bearerWithStaleCookieReq.Header.Set("Content-Type", "application/json")
+	bearerWithStaleCookieReq.Header.Set("Authorization", "Bearer "+aliceTok)
+	bearerWithStaleCookieReq.AddCookie(&http.Cookie{Name: SessionCookieName, Value: "stale-invalid-session-token"})
+	bearerWithStaleCookieRec := httptest.NewRecorder()
+	handler.ServeHTTP(bearerWithStaleCookieRec, bearerWithStaleCookieReq)
+	if bearerWithStaleCookieRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for valid Bearer token alongside stale session cookie, got %d: %s", bearerWithStaleCookieRec.Code, bearerWithStaleCookieRec.Body.String())
+	}
+
+	// 9c. Valid session cookie + bogus Authorization: Bearer + evil Origin must NOT authenticate via cookie.
+	bogusBearerWithCookieReq := httptest.NewRequest(http.MethodPost, "http://internal.local/api/v1/posts", bytes.NewBufferString(`{"body":"bogus bearer bypass"}`))
+	bogusBearerWithCookieReq.Header.Set("Content-Type", "application/json")
+	bogusBearerWithCookieReq.Header.Set("Authorization", "Bearer bogus-token-x")
+	bogusBearerWithCookieReq.Header.Set("Origin", "https://evil.example")
+	bogusBearerWithCookieReq.AddCookie(&http.Cookie{Name: SessionCookieName, Value: aliceTok})
+	bogusBearerWithCookieRec := httptest.NewRecorder()
+	handler.ServeHTTP(bogusBearerWithCookieRec, bogusBearerWithCookieReq)
+	if bogusBearerWithCookieRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for bogus Bearer header alongside valid cookie, got %d: %s", bogusBearerWithCookieRec.Code, bogusBearerWithCookieRec.Body.String())
+	}
+
 	// 10. Trusted proxy effective origin matches X-Forwarded-Proto/Host only for trusted peers.
 	proxyReq := httptest.NewRequest(http.MethodPost, "http://internal.local/api/v1/posts", bytes.NewBufferString(`{"body":"via trusted proxy"}`))
 	proxyReq.RemoteAddr = "127.0.0.1:43210"

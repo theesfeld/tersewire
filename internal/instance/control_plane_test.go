@@ -5,17 +5,23 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"net"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 
+	"github.com/theesfeld/tersewire/internal/config"
+	"github.com/theesfeld/tersewire/internal/engagement"
 	"github.com/theesfeld/tersewire/internal/model"
+	"github.com/theesfeld/tersewire/internal/snowflake"
+	"github.com/theesfeld/tersewire/internal/tweetypie"
 )
 
 func strSlicePtr(v []string) *[]string { return &v }
@@ -1323,6 +1329,301 @@ func TestDeleteUserAccountConcurrentEPQAndLockOrdering(t *testing.T) {
 		}
 	}
 }
+
+func TestDeleteUserAccountConcurrentPostsGlobalLockOrder(t *testing.T) {
+	iso := setupIsolatedDB(t)
+	ctx := context.Background()
+
+	// Use an isolated Redis DB index for views:dirty so FlushViews never collides
+	// with parallel tests in other packages sharing Redis DB 0.
+	rdbOpts := *iso.rdb.Options()
+	rdbOpts.DB = 14
+	testRDB := redis.NewClient(&rdbOpts)
+	if err := testRDB.FlushDB(ctx).Err(); err != nil {
+		t.Fatalf("flush isolated test redis db: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = testRDB.FlushDB(context.Background()).Err()
+		_ = testRDB.Close()
+	})
+
+	svc, err := New(ctx, iso.pool, t.TempDir(), "", "external", "external", "", 256, false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	svc.SetRedis(testRDB)
+
+	sf, err := snowflake.New(2, 22)
+	if err != nil {
+		t.Fatalf("snowflake.New: %v", err)
+	}
+	tpSvc := tweetypie.New(
+		iso.pool,
+		testRDB,
+		sf,
+		&config.Config{PostMaxChars: 256, MaxMediaPerPost: 4},
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+	)
+	engSvc := engagement.New(iso.pool, testRDB, nil, nil)
+
+	// Superadmin (id=800).
+	if _, err := iso.pool.Exec(ctx, `
+		INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role)
+		VALUES (800, 'sa800', 'sa800', 'sa800@local.test', 'h', 'SA', 'superadmin')
+	`); err != nil {
+		t.Fatalf("seed superadmin: %v", err)
+	}
+
+	// Each round sets up the exact overlapping post ID layout that previously caused
+	// posts.id ASC inversions in DeleteUserAccount AND posts<->users inversions in CreatePost:
+	//   survLowID    (base+100) — surviving post replied-to & quoted by doomedChildID (500) and liked by doomed
+	//   doomedRootID (base+200) — doomed's root post reposted by cascRepostID (300) and targeted by concurrent CreatePost
+	//   cascRepostID (base+300) — reposter's bare repost of doomedRootID (200), ID < survHighID (700)
+	//   doomedChildID(base+500) — doomed's reply+quote targeting survLowID (100), ID > survLowID (100)
+	//   survHighID   (base+700) — surviving post liked & bookmarked by doomed, ID > cascRepostID (300)
+	const rounds = 12
+	for round := 0; round < rounds; round++ {
+		baseUID := int64(810 + round*10)
+		// Surviving users have IDs < doomedID to stress users.id ASC ordering as well.
+		survivorID := baseUID + 1
+		reposterID := baseUID + 2
+		writerID := baseUID + 3
+		doomedID := baseUID + 5
+
+		basePID := int64(1100000 + round*1000)
+		survLowID := basePID + 100
+		doomedRootID := basePID + 200
+		cascRepostID := basePID + 300
+		doomedChildID := basePID + 500
+		survHighID := basePID + 700
+
+		hSurv := fmt.Sprintf("gl_sv_%d", round)
+		hRep := fmt.Sprintf("gl_rp_%d", round)
+		hWrt := fmt.Sprintf("gl_wr_%d", round)
+		hDoom := fmt.Sprintf("gl_dm_%d", round)
+
+		_, err := iso.pool.Exec(ctx, `
+			INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role, follower_count, following_count, post_count)
+			VALUES
+				($1, $5, $5, $9,  'h', 'Survivor', 'user', 0, 0, 2),
+				($2, $6, $6, $10, 'h', 'Reposter', 'user', 0, 1, 3),
+				($3, $7, $7, $11, 'h', 'Writer',   'user', 0, 1, 0),
+				($4, $8, $8, $12, 'h', 'Doomed',   'user', 2, 0, 2)
+		`,
+			survivorID, reposterID, writerID, doomedID,
+			hSurv, hRep, hWrt, hDoom,
+			hSurv+"@local.test", hRep+"@local.test", hWrt+"@local.test", hDoom+"@local.test",
+		)
+		if err != nil {
+			t.Fatalf("round %d seed users: %v", round, err)
+		}
+
+		// Both reposter and writer follow doomed so DeleteUserAccount locks users {reposter, writer, doomed}.
+		_, err = iso.pool.Exec(ctx, `
+			INSERT INTO flock_edges (source_id, destination_id, edge_type, state, position)
+			VALUES
+				($1, $3, 'FOLLOW', 1, 1),
+				($2, $3, 'FOLLOW', 1, 2)
+		`, reposterID, writerID, doomedID)
+		if err != nil {
+			t.Fatalf("round %d seed flock_edges: %v", round, err)
+		}
+
+		// Seed overlapping posts with exact initial denormalized counters.
+		// survLowID: like_count=1 (doomed), reply_count=2 (doomedChildID + 1 other), quote_count=2 (doomedChildID + 1 other).
+		// survHighID: like_count=2 (doomed + 1 other), bookmark_count=2 (doomed + 1 other).
+		_, err = iso.pool.Exec(ctx, `
+			INSERT INTO posts (id, author_id, body, conversation_id, like_count, bookmark_count, reply_count, repost_count, quote_count)
+			VALUES
+				($1, $3, 'surviving low',  $1, 1, 0, 2, 0, 2),
+				($2, $3, 'surviving high', $2, 2, 2, 0, 0, 0)
+		`, survLowID, survHighID, survivorID)
+		if err != nil {
+			t.Fatalf("round %d seed surviving posts: %v", round, err)
+		}
+		_, err = iso.pool.Exec(ctx, `
+			INSERT INTO posts (id, author_id, body, conversation_id, repost_count)
+			VALUES ($1, $2, 'doomed root', $1, 1)
+		`, doomedRootID, doomedID)
+		if err != nil {
+			t.Fatalf("round %d seed doomed root: %v", round, err)
+		}
+		_, err = iso.pool.Exec(ctx, `
+			INSERT INTO posts (id, author_id, body, conversation_id, in_reply_to_post_id, in_reply_to_user_id, quote_of_id)
+			VALUES ($1, $2, 'doomed child reply+quote', $3, $3, $4, $3)
+		`, doomedChildID, doomedID, survLowID, survivorID)
+		if err != nil {
+			t.Fatalf("round %d seed doomed child: %v", round, err)
+		}
+		_, err = iso.pool.Exec(ctx, `
+			INSERT INTO posts (id, author_id, body, conversation_id, repost_of_id)
+			VALUES ($1, $2, '', $1, $3)
+		`, cascRepostID, reposterID, doomedRootID)
+		if err != nil {
+			t.Fatalf("round %d seed cascaded repost: %v", round, err)
+		}
+
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO likes (user_id, post_id) VALUES ($1, $2), ($1, $3)
+		`, doomedID, survLowID, survHighID); err != nil {
+			t.Fatalf("round %d seed likes: %v", round, err)
+		}
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO bookmarks (user_id, post_id) VALUES ($1, $2)
+		`, doomedID, survHighID); err != nil {
+			t.Fatalf("round %d seed bookmark: %v", round, err)
+		}
+
+		// Queue pending view deltas for all 5 overlapping posts so FlushViews locks [100,200,300,500,700] in id ASC order.
+		pipe := testRDB.Pipeline()
+		for _, pid := range []int64{survLowID, doomedRootID, cascRepostID, doomedChildID, survHighID} {
+			pipe.HIncrBy(ctx, tweetypie.ViewsDirtyKey, strconv.FormatInt(pid, 10), 5)
+		}
+		if _, err := pipe.Exec(ctx); err != nil {
+			t.Fatalf("round %d seed views:dirty: %v", round, err)
+		}
+
+		startCh := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan error, 6)
+		var writerCreated atomic.Bool
+
+		// 1. DeleteUserAccount(doomedID)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if delErr := svc.DeleteUserAccount(ctx, 800, doomedID); delErr != nil {
+				errCh <- fmt.Errorf("DeleteUserAccount: %w", delErr)
+			}
+		}()
+
+		// 2. Concurrent DeletePost(doomedID, doomedChildID) — locks survLowID (100) -> doomedChildID (500) -> users(doomed)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if dErr := tpSvc.DeletePost(ctx, doomedID, doomedChildID); dErr != nil && !isAppErr(dErr, http.StatusNotFound, model.ErrCodeNotFound) {
+				errCh <- fmt.Errorf("DeletePost: %w", dErr)
+			}
+		}()
+
+		// 3. Concurrent Unrepost(reposterID, doomedRootID) — locks doomedRootID (200) -> cascRepostID (300) -> users(reposter)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if uErr := tpSvc.Unrepost(ctx, reposterID, doomedRootID); uErr != nil {
+				errCh <- fmt.Errorf("Unrepost: %w", uErr)
+			}
+		}()
+
+		// 4. Concurrent CreatePost(writerID, reply to doomedRootID (200) + quote survLowID (100))
+		//    Locks survLowID (100) -> doomedRootID (200) FOR NO KEY UPDATE BEFORE INSERT INTO posts!
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			replyTarget := doomedRootID
+			quoteTarget := survLowID
+			_, cErr := tpSvc.CreatePost(ctx, writerID, tweetypie.CreatePostInput{
+				Body:            fmt.Sprintf("concurrent reply+quote round %d", round),
+				InReplyToPostID: &replyTarget,
+				QuoteOfID:       &quoteTarget,
+			})
+			if cErr == nil {
+				writerCreated.Store(true)
+			} else if !isAppErr(cErr, http.StatusNotFound, model.ErrCodeNotFound) {
+				errCh <- fmt.Errorf("CreatePost: %w", cErr)
+			}
+		}()
+
+		// 5. Concurrent FlushViews locking [100, 200, 300, 500, 700] in id ASC order.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if _, fErr := engSvc.FlushViews(ctx); fErr != nil {
+				errCh <- fmt.Errorf("FlushViews: %w", fErr)
+			}
+		}()
+
+		close(startCh)
+		wg.Wait()
+		close(errCh)
+
+		for gErr := range errCh {
+			t.Fatalf("round %d unexpected concurrent error (deadlock or failure): %v", round, gErr)
+		}
+
+		// Verify doomed user and all doomed/cascaded posts are gone.
+		var remainingDoomed int
+		if err := iso.pool.QueryRow(ctx, `
+			SELECT COUNT(*) FROM posts WHERE id = ANY($1::bigint[])
+		`, []int64{doomedRootID, doomedChildID, cascRepostID}).Scan(&remainingDoomed); err != nil {
+			t.Fatalf("round %d query doomed posts: %v", round, err)
+		}
+		if remainingDoomed != 0 {
+			t.Fatalf("round %d expected 0 doomed/cascaded posts remaining, got %d", round, remainingDoomed)
+		}
+
+		// Verify exact counter integrity on survLowID.
+		var lowLikes, lowReplies, lowQuotes int
+		var lowViews int64
+		if err := iso.pool.QueryRow(ctx, `
+			SELECT like_count, reply_count, quote_count, view_count FROM posts WHERE id = $1
+		`, survLowID).Scan(&lowLikes, &lowReplies, &lowQuotes, &lowViews); err != nil {
+			t.Fatalf("round %d query survLowID: %v", round, err)
+		}
+		wantLowQuotes := 1
+		if writerCreated.Load() {
+			wantLowQuotes = 2
+		}
+		if lowLikes != 0 || lowReplies != 1 || lowQuotes != wantLowQuotes || lowViews != 5 {
+			t.Fatalf("round %d survLowID counters = (like=%d reply=%d quote=%d view=%d), want (0, 1, %d, 5)",
+				round, lowLikes, lowReplies, lowQuotes, lowViews, wantLowQuotes)
+		}
+
+		// Verify exact counter integrity on survHighID.
+		var highLikes, highBMs int
+		var highViews int64
+		if err := iso.pool.QueryRow(ctx, `
+			SELECT like_count, bookmark_count, view_count FROM posts WHERE id = $1
+		`, survHighID).Scan(&highLikes, &highBMs, &highViews); err != nil {
+			t.Fatalf("round %d query survHighID: %v", round, err)
+		}
+		if highLikes != 1 || highBMs != 1 || highViews != 5 {
+			t.Fatalf("round %d survHighID counters = (like=%d bm=%d view=%d), want (1, 1, 5)",
+				round, highLikes, highBMs, highViews)
+		}
+
+		// Verify exact counter integrity on reposter and writer.
+		var repFollowing, repPosts int
+		if err := iso.pool.QueryRow(ctx, `SELECT following_count, post_count FROM users WHERE id = $1`, reposterID).Scan(&repFollowing, &repPosts); err != nil {
+			t.Fatalf("round %d query reposter: %v", round, err)
+		}
+		if repFollowing != 0 || repPosts != 2 {
+			t.Fatalf("round %d reposter counters = (following=%d post=%d), want (0, 2)", round, repFollowing, repPosts)
+		}
+
+		var wrtFollowing, wrtPosts int
+		if err := iso.pool.QueryRow(ctx, `SELECT following_count, post_count FROM users WHERE id = $1`, writerID).Scan(&wrtFollowing, &wrtPosts); err != nil {
+			t.Fatalf("round %d query writer: %v", round, err)
+		}
+		wantWrtPosts := 0
+		if writerCreated.Load() {
+			wantWrtPosts = 1
+		}
+		if wrtFollowing != 0 || wrtPosts != wantWrtPosts {
+			t.Fatalf("round %d writer counters = (following=%d post=%d), want (0, %d)", round, wrtFollowing, wrtPosts, wantWrtPosts)
+		}
+	}
+}
+
 
 
 

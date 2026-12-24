@@ -153,21 +153,104 @@ func (s *Service) RunAutoDelete(ctx context.Context) (int64, error) {
 		return 0, nil
 	}
 
-	lockPostIDs := make([]int64, 0, len(lockPostSet))
-	for pid := range lockPostSet {
-		lockPostIDs = append(lockPostIDs, pid)
-	}
-	slices.Sort(lockPostIDs)
+	// 2. Discover live bare reposts targeting candidateIDs and acquire ALL post row locks
+	// (candidates + referenced parent/target posts + live cascaded bare reposts) in ONE
+	// strictly ascending posts.id ASC FOR UPDATE pass so RunAutoDelete can never invert
+	// posts.id ordering against concurrent FlushViews, ClearBookmarks, or DeleteUserAccount.
+	const maxAutoDeleteLockAttempts = 8
+	var repostCandidateIDs []int64
+	lockedAllPosts := false
+	for attempt := 0; attempt < maxAutoDeleteLockAttempts; attempt++ {
+		if _, err := tx.Exec(ctx, `SAVEPOINT before_auto_delete_post_locks`); err != nil {
+			return 0, fmt.Errorf("create auto-delete post-lock savepoint: %w", err)
+		}
 
-	// 2. Acquire row locks on all candidate posts and their parent/target posts in strict id ASC order.
-	if _, err := tx.Exec(ctx, `
-		SELECT id
-		FROM posts
-		WHERE id = ANY($1::bigint[])
-		ORDER BY id ASC
-		FOR UPDATE
-	`, lockPostIDs); err != nil {
-		return 0, fmt.Errorf("lock posts for auto-delete: %w", err)
+		repostCandRows, err := tx.Query(ctx, `
+			SELECT id
+			FROM posts
+			WHERE repost_of_id = ANY($1::bigint[])
+			  AND deleted_at IS NULL
+		`, candidateIDs)
+		if err != nil {
+			return 0, fmt.Errorf("select auto-delete bare repost candidates: %w", err)
+		}
+		repostCandidateIDs = repostCandidateIDs[:0]
+		for repostCandRows.Next() {
+			var rid int64
+			if scanErr := repostCandRows.Scan(&rid); scanErr != nil {
+				repostCandRows.Close()
+				return 0, fmt.Errorf("scan auto-delete bare repost candidate: %w", scanErr)
+			}
+			repostCandidateIDs = append(repostCandidateIDs, rid)
+			lockPostSet[rid] = struct{}{}
+		}
+		if err := repostCandRows.Err(); err != nil {
+			repostCandRows.Close()
+			return 0, fmt.Errorf("iterate auto-delete bare repost candidates: %w", err)
+		}
+		repostCandRows.Close()
+
+		lockPostIDs := make([]int64, 0, len(lockPostSet))
+		for pid := range lockPostSet {
+			lockPostIDs = append(lockPostIDs, pid)
+		}
+		slices.Sort(lockPostIDs)
+
+		if _, err := tx.Exec(ctx, `
+			SELECT id
+			FROM posts
+			WHERE id = ANY($1::bigint[])
+			ORDER BY id ASC
+			FOR UPDATE
+		`, lockPostIDs); err != nil {
+			return 0, fmt.Errorf("lock posts for auto-delete: %w", err)
+		}
+
+		// With all candidate posts now locked FOR UPDATE, no new bare repost targeting them
+		// can commit. Verify no concurrent bare repost slipped in between the snapshot read
+		// and FOR UPDATE; if one did, release locks via savepoint and re-lock in ascending order.
+		recheckRows, err := tx.Query(ctx, `
+			SELECT id
+			FROM posts
+			WHERE repost_of_id = ANY($1::bigint[])
+			  AND deleted_at IS NULL
+		`, candidateIDs)
+		if err != nil {
+			return 0, fmt.Errorf("recheck auto-delete bare repost candidates: %w", err)
+		}
+		missingRepost := false
+		for recheckRows.Next() {
+			var rid int64
+			if scanErr := recheckRows.Scan(&rid); scanErr != nil {
+				recheckRows.Close()
+				return 0, fmt.Errorf("scan rechecked bare repost candidate: %w", scanErr)
+			}
+			if _, ok := lockPostSet[rid]; !ok {
+				lockPostSet[rid] = struct{}{}
+				missingRepost = true
+			}
+		}
+		if err := recheckRows.Err(); err != nil {
+			recheckRows.Close()
+			return 0, fmt.Errorf("iterate rechecked bare repost candidates: %w", err)
+		}
+		recheckRows.Close()
+
+		if missingRepost {
+			if _, err := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT before_auto_delete_post_locks`); err != nil {
+				return 0, fmt.Errorf("rollback auto-delete post-lock savepoint: %w", err)
+			}
+			continue
+		}
+
+		if _, err := tx.Exec(ctx, `RELEASE SAVEPOINT before_auto_delete_post_locks`); err != nil {
+			return 0, fmt.Errorf("release auto-delete post-lock savepoint: %w", err)
+		}
+		lockedAllPosts = true
+		break
+	}
+	if !lockedAllPosts {
+		return 0, fmt.Errorf("lock posts for auto-delete: exceeded %d retries due to concurrent reposts", maxAutoDeleteLockAttempts)
 	}
 
 	// 3. Soft-delete all still-eligible candidate posts (re-checking deleted_at and pinned_post_id).
@@ -253,23 +336,17 @@ func (s *Service) RunAutoDelete(ctx context.Context) (int64, error) {
 	}
 	rows.Close()
 
-	// 4. Cascade soft-delete any live bare reposts targeting the doomed posts (locked in id ASC order).
-	if len(doomedPostIDs) > 0 {
+	// 4. Cascade soft-delete any still-live pre-locked bare reposts targeting the doomed posts.
+	// Every row in repostCandidateIDs was already locked in Step 2's single posts.id ASC pass.
+	if len(doomedPostIDs) > 0 && len(repostCandidateIDs) > 0 {
 		repostRows, err := tx.Query(ctx, `
-			WITH doomed_reposts AS (
-				SELECT id
-				FROM posts
-				WHERE repost_of_id = ANY($1::bigint[])
-				  AND deleted_at IS NULL
-				ORDER BY id ASC
-				FOR UPDATE
-			)
-			UPDATE posts p
+			UPDATE posts
 			SET deleted_at = NOW()
-			FROM doomed_reposts dr
-			WHERE p.id = dr.id
-			RETURNING p.id, p.author_id, p.repost_of_id
-		`, doomedPostIDs)
+			WHERE id = ANY($1::bigint[])
+			  AND repost_of_id = ANY($2::bigint[])
+			  AND deleted_at IS NULL
+			RETURNING id, author_id, repost_of_id
+		`, repostCandidateIDs, doomedPostIDs)
 		if err != nil {
 			return 0, fmt.Errorf("cascade auto-delete bare reposts: %w", err)
 		}

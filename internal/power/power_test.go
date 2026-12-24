@@ -1659,23 +1659,256 @@ func TestPublishDueScheduledSingleConnPoolNoDeadlock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateDraft suspended: %v", err)
 	}
+	dExpiredLease, err := svc1.CreateDraft(env.ctx, alice, power.DraftInput{Body: "Expired lease draft", ScheduledAt: &future})
+	if err != nil {
+		t.Fatalf("CreateDraft expired lease: %v", err)
+	}
+	dActiveLease, err := svc1.CreateDraft(env.ctx, alice, power.DraftInput{Body: "Active lease draft", ScheduledAt: &future})
+	if err != nil {
+		t.Fatalf("CreateDraft active lease: %v", err)
+	}
 	if _, err := pool1.Exec(env.ctx, `
 		UPDATE post_drafts SET scheduled_at = NOW() - INTERVAL '2 minutes' WHERE id = ANY($1::bigint[])
-	`, []int64{dAct.ID, dSusp.ID}); err != nil {
+	`, []int64{dAct.ID, dSusp.ID, dExpiredLease.ID, dActiveLease.ID}); err != nil {
 		t.Fatalf("backdate drafts: %v", err)
 	}
+	// Mark dExpiredLease with a stale (>5m) lease and dActiveLease with a fresh lease.
+	if _, err := pool1.Exec(env.ctx, `
+		UPDATE post_drafts SET claimed_at = NOW() - INTERVAL '6 minutes' WHERE id = $1
+	`, dExpiredLease.ID); err != nil {
+		t.Fatalf("set expired lease: %v", err)
+	}
+	if _, err := pool1.Exec(env.ctx, `
+		UPDATE post_drafts SET claimed_at = NOW() WHERE id = $1
+	`, dActiveLease.ID); err != nil {
+		t.Fatalf("set active lease: %v", err)
+	}
 
-	callCtx, cancel := context.WithTimeout(env.ctx, 5*time.Second)
-	defer cancel()
-	published, pubErr := svc1.PublishDueScheduled(callCtx, func(_ context.Context, _ model.PostDraft) (int64, error) {
-		return env.sf.MustNextID(), nil
+	// Pass an unbounded context (simulating StartScheduler's bgCtx) and verify publishFn
+	// receives a bounded deadline AND can open a nested tx on the SAME MaxConns=1 pool!
+	var (
+		gotDeadlines int
+		createdPosts = map[int64]int64{}
+	)
+	published, pubErr := svc1.PublishDueScheduled(context.Background(), func(pubCtx context.Context, d model.PostDraft) (int64, error) {
+		if _, ok := pubCtx.Deadline(); ok {
+			gotDeadlines++
+		}
+		// Open a full transaction on the SAME 1-connection pool (mirrors tweetypie.CreatePost).
+		// If claimAndPublishOne held Tx 1 open across publishFn, this would immediately self-deadlock!
+		tx, beginErr := pool1.Begin(pubCtx)
+		if beginErr != nil {
+			return 0, fmt.Errorf("begin publish tx on MaxConns=1 pool: %w", beginErr)
+		}
+		defer func() { _ = tx.Rollback(pubCtx) }()
+
+		pid := env.sf.MustNextID()
+		if _, insErr := tx.Exec(pubCtx, `
+			INSERT INTO posts (id, author_id, body, conversation_id)
+			VALUES ($1, $2, $3, $1)
+		`, pid, d.AuthorID, d.Body); insErr != nil {
+			return 0, insErr
+		}
+		if _, updErr := tx.Exec(pubCtx, `
+			UPDATE users SET post_count = post_count + 1 WHERE id = $1
+		`, d.AuthorID); updErr != nil {
+			return 0, updErr
+		}
+		if commitErr := tx.Commit(pubCtx); commitErr != nil {
+			return 0, commitErr
+		}
+		createdPosts[d.ID] = pid
+		return pid, nil
 	})
-	if published != 1 {
-		t.Fatalf("expected 1 published draft on MaxConns=1 pool, got %d (err=%v)", published, pubErr)
+	if published != 2 {
+		t.Fatalf("expected 2 published drafts (active + expired lease) on MaxConns=1 pool, got %d (err=%v)", published, pubErr)
+	}
+	if gotDeadlines != 2 {
+		t.Fatalf("expected publishFn to receive bounded deadline on both calls, got %d", gotDeadlines)
 	}
 	if !isAppErr(pubErr, http.StatusForbidden, model.ErrCodeAccountSuspended) {
 		t.Fatalf("expected ACCOUNT_SUSPENDED for suspended user's draft, got %v", pubErr)
 	}
+	if createdPosts[dAct.ID] <= 0 || createdPosts[dExpiredLease.ID] <= 0 {
+		t.Fatalf("expected posts created for active and expired-lease drafts, got %v", createdPosts)
+	}
+	if _, doubleClaimed := createdPosts[dActiveLease.ID]; doubleClaimed {
+		t.Fatalf("actively leased draft %d must NOT be double-claimed", dActiveLease.ID)
+	}
+
+	// Verify UpdateDraft clears claimed_at so editing a leased/rescheduled draft makes it claimable again.
+	if _, err := svc1.UpdateDraft(env.ctx, alice, dActiveLease.ID, power.DraftInput{
+		Body:        "Edited active lease draft",
+		ScheduledAt: &future,
+	}); err != nil {
+		t.Fatalf("UpdateDraft clearing lease: %v", err)
+	}
+	var claimedAt *time.Time
+	if err := pool1.QueryRow(env.ctx, `SELECT claimed_at FROM post_drafts WHERE id = $1`, dActiveLease.ID).Scan(&claimedAt); err != nil {
+		t.Fatalf("query claimed_at after UpdateDraft: %v", err)
+	}
+	if claimedAt != nil {
+		t.Fatalf("expected UpdateDraft to clear claimed_at, got %v", claimedAt)
+	}
 }
+
+func TestRunAutoDeleteSinglePassLockOrderInterleavedBareRepost(t *testing.T) {
+	env := setupPowerEnv(t)
+	alice := env.createUser(t, "alice_interleaved_ad", func(o *userOpts) { o.autoDeleteDays = 30 })
+	bob := env.createUser(t, "bob_interleaved_ad")
+
+	now := time.Now().UTC()
+	oldTime := now.Add(-45 * 24 * time.Hour)
+
+	// Create p1 < bobRepost < p2 so the cascaded bare repost ID lies strictly between
+	// two auto-delete candidate post IDs (mirroring 100 < 200 < 500).
+	p1 := env.createPost(t, alice, "Alice old post 1", oldTime)
+
+	bobRepost := env.sf.MustNextID()
+	if _, err := env.pool.Exec(env.ctx, `
+		INSERT INTO posts (id, author_id, body, entities, conversation_id, repost_of_id, created_at)
+		VALUES ($1, $2, '', '{"mentions":[],"hashtags":[],"urls":[]}'::jsonb, $1, $3, $4)
+	`, bobRepost, bob, p1, now.Add(-1*time.Hour)); err != nil {
+		t.Fatalf("insert interleaved bare repost: %v", err)
+	}
+	if _, err := env.pool.Exec(env.ctx, `UPDATE users SET post_count = post_count + 1 WHERE id = $1`, bob); err != nil {
+		t.Fatalf("increment bob post_count: %v", err)
+	}
+
+	p2 := env.createPost(t, alice, "Alice old post 2", oldTime)
+
+	if !(p1 < bobRepost && bobRepost < p2) {
+		t.Fatalf("expected strict ID ordering p1 < bobRepost < p2, got %d, %d, %d", p1, bobRepost, p2)
+	}
+
+	// Deterministic lock-order proof against concurrent ascending-ID locker (e.g., FlushViews / ClearBookmarks):
+	// Tx B locks bobRepost (200) FIRST, lets RunAutoDelete reach its FOR UPDATE pass, and THEN locks p2 (500).
+	// Under two-pass locking ([100, 500] then [200]), RunAutoDelete holds 500 and waits on 200 -> 40P01 deadlock!
+	// Under single-pass ascending locking ([100, 200, 500]), RunAutoDelete blocks on 200 BEFORE touching 500 -> zero deadlock!
+	txB, err := env.pool.Begin(env.ctx)
+	if err != nil {
+		t.Fatalf("begin txB: %v", err)
+	}
+	defer func() { _ = txB.Rollback(env.ctx) }()
+
+	var lockedID int64
+	if err := txB.QueryRow(env.ctx, `SELECT id FROM posts WHERE id = $1 FOR UPDATE`, bobRepost).Scan(&lockedID); err != nil {
+		t.Fatalf("txB lock bobRepost: %v", err)
+	}
+
+	var (
+		hookMu   sync.Mutex
+		hookSeen = map[int64]int64{}
+	)
+	env.svc.SetAutoDeleteHook(func(_ context.Context, postID, authorID int64, _ []int64) {
+		hookMu.Lock()
+		defer hookMu.Unlock()
+		hookSeen[postID] = authorID
+	})
+
+	type adResult struct {
+		deleted int64
+		err     error
+	}
+	adCh := make(chan adResult, 1)
+	go func() {
+		n, adErr := env.svc.RunAutoDelete(env.ctx)
+		adCh <- adResult{deleted: n, err: adErr}
+	}()
+
+	// Give RunAutoDelete time to enter its FOR UPDATE pass and block on bobRepost.
+	time.Sleep(60 * time.Millisecond)
+
+	// Now txB locks p2 (> bobRepost) in ascending posts.id order and commits.
+	if err := txB.QueryRow(env.ctx, `SELECT id FROM posts WHERE id = $1 FOR UPDATE`, p2).Scan(&lockedID); err != nil {
+		t.Fatalf("txB lock p2 (deadlock indicates RunAutoDelete inverted posts.id ASC lock order!): %v", err)
+	}
+	if err := txB.Commit(env.ctx); err != nil {
+		t.Fatalf("commit txB: %v", err)
+	}
+
+	res := <-adCh
+	if res.err != nil {
+		t.Fatalf("RunAutoDelete failed under interleaved bare repost contention: %v", res.err)
+	}
+	if res.deleted != 3 {
+		t.Fatalf("expected 3 soft-deleted posts (p1, bobRepost, p2), got %d", res.deleted)
+	}
+
+	var liveCount int
+	if err := env.pool.QueryRow(env.ctx, `
+		SELECT COUNT(*) FROM posts WHERE id = ANY($1::bigint[]) AND deleted_at IS NULL
+	`, []int64{p1, bobRepost, p2}).Scan(&liveCount); err != nil {
+		t.Fatalf("count live posts: %v", err)
+	}
+	if liveCount != 0 {
+		t.Fatalf("expected 0 live posts after RunAutoDelete, got %d", liveCount)
+	}
+
+	var alicePC, bobPC int
+	_ = env.pool.QueryRow(env.ctx, `SELECT post_count FROM users WHERE id = $1`, alice).Scan(&alicePC)
+	_ = env.pool.QueryRow(env.ctx, `SELECT post_count FROM users WHERE id = $1`, bob).Scan(&bobPC)
+	if alicePC != 0 || bobPC != 0 {
+		t.Fatalf("expected post_counts alice=0 bob=0, got alice=%d bob=%d", alicePC, bobPC)
+	}
+
+	hookMu.Lock()
+	defer hookMu.Unlock()
+	if hookSeen[p1] != alice || hookSeen[bobRepost] != bob || hookSeen[p2] != alice {
+		t.Fatalf("unexpected AutoDeleteHook invocations: %+v", hookSeen)
+	}
+}
+
+func TestPinListLocksListBeforeUserNoDeadlock(t *testing.T) {
+	env := setupPowerEnv(t)
+	alice := env.createUser(t, "alice_pin_order")
+	bob := env.createUser(t, "bob_pin_order")
+
+	pubList, err := env.svc.CreateList(env.ctx, alice, "Lock Order List", "Public", false)
+	if err != nil {
+		t.Fatalf("CreateList: %v", err)
+	}
+
+	// Deterministic lock-order proof against DeleteUserAccount's lists -> users order:
+	// Tx A locks lists(pubList) FOR UPDATE FIRST, lets PinList(bob, pubList) start,
+	// and THEN locks users(bob) FOR UPDATE.
+	// If PinList locked users(bob) before lists(pubList), PostgreSQL aborts with 40P01 deadlock!
+	txA, err := env.pool.Begin(env.ctx)
+	if err != nil {
+		t.Fatalf("begin txA: %v", err)
+	}
+	defer func() { _ = txA.Rollback(env.ctx) }()
+
+	var lockedID int64
+	if err := txA.QueryRow(env.ctx, `SELECT id FROM lists WHERE id = $1 FOR UPDATE`, pubList.ID).Scan(&lockedID); err != nil {
+		t.Fatalf("txA lock list: %v", err)
+	}
+
+	pinCh := make(chan error, 1)
+	go func() {
+		pinCh <- env.svc.PinList(env.ctx, bob, pubList.ID)
+	}()
+
+	// Give PinList time to reach its first lock (lists FOR SHARE) and block behind txA.
+	time.Sleep(60 * time.Millisecond)
+
+	// Now txA locks users(bob) FOR UPDATE (matching global lists -> users order) and commits.
+	if err := txA.QueryRow(env.ctx, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, bob).Scan(&lockedID); err != nil {
+		t.Fatalf("txA lock user (deadlock indicates PinList inverted lists -> users lock order!): %v", err)
+	}
+	if err := txA.Commit(env.ctx); err != nil {
+		t.Fatalf("commit txA: %v", err)
+	}
+
+	if err := <-pinCh; err != nil {
+		t.Fatalf("PinList failed after lock-order contention: %v", err)
+	}
+
+	pinned, err := env.svc.ListPinnedLists(env.ctx, bob)
+	if err != nil || len(pinned) != 1 || pinned[0].ID != pubList.ID {
+		t.Fatalf("expected bob to have pubList %d pinned, got %+v (err=%v)", pubList.ID, pinned, err)
+	}
+}
+
 
 

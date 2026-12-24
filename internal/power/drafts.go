@@ -26,6 +26,9 @@ const (
 	maxDraftPublishAttempts  = 3
 	maxDraftLastErrorLen     = 1000
 	draftSchedulePastGrace   = 1 * time.Minute
+	draftClaimTimeout        = 10 * time.Second
+	draftPublishTimeout      = 30 * time.Second
+	draftFinalizeTimeout     = 10 * time.Second
 )
 
 // DraftInput holds the payload for creating or updating a post draft or scheduled post.
@@ -198,6 +201,7 @@ func (s *Service) UpdateDraft(ctx context.Context, authorID, draftID int64, in D
 		    publish_attempts    = 0,
 		    last_error          = '',
 		    failed_at           = NULL,
+		    claimed_at          = NULL,
 		    updated_at          = NOW()
 		WHERE id = $8
 		  AND author_id = $9
@@ -266,9 +270,10 @@ func (s *Service) ListDrafts(ctx context.Context, authorID int64) ([]model.PostD
 }
 
 // PublishDueScheduled safely claims due scheduled drafts (scheduled_at <= NOW() AND published_post_id IS NULL AND failed_at IS NULL)
-// using FOR UPDATE SKIP LOCKED so concurrent callers never double-publish, invokes publishFn,
-// and marks published_post_id atomically. Repeatedly failing or permanently invalid drafts are
-// quarantined with failed_at so they can never starve other scheduled posts.
+// via a short-lived FOR UPDATE SKIP LOCKED claim-lease transaction so concurrent callers never
+// double-publish and no PostgreSQL transaction or lock is ever held across publishFn.
+// Repeatedly failing or permanently invalid drafts are quarantined with failed_at so they can
+// never starve other scheduled posts.
 func (s *Service) PublishDueScheduled(ctx context.Context, publishFn func(ctx context.Context, d model.PostDraft) (int64, error)) (int, error) {
 	if publishFn == nil {
 		return 0, model.ErrValidation("publishFn is required")
@@ -326,12 +331,22 @@ func truncateDraftError(msg string) string {
 	return string(runes[:maxDraftLastErrorLen])
 }
 
-func (s *Service) claimAndPublishOne(ctx context.Context, skippedIDs []int64, publishFn func(ctx context.Context, d model.PostDraft) (int64, error)) (draftID int64, found bool, err error) {
-	tx, err := s.db.Begin(ctx)
+// claimNextDueDraft runs Short Tx 1: selects 1 due unleased draft with FOR UPDATE SKIP LOCKED,
+// verifies author suspension (quarantining suspended/missing authors immediately), stamps a
+// 5-minute claimed_at lease token, and commits so zero DB locks or connections are held across publishFn.
+func (s *Service) claimNextDueDraft(ctx context.Context, skippedIDs []int64) (draft *model.PostDraft, leaseToken time.Time, found bool, err error) {
+	claimCtx, claimCancel := context.WithTimeout(ctx, draftClaimTimeout)
+	defer claimCancel()
+
+	tx, err := s.db.Begin(claimCtx)
 	if err != nil {
-		return 0, false, fmt.Errorf("begin scheduled publish tx: %w", err)
+		return nil, time.Time{}, false, fmt.Errorf("begin scheduled publish claim tx: %w", err)
 	}
+	committed := false
 	defer func() {
+		if committed {
+			return
+		}
 		rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer rbCancel()
 		_ = tx.Rollback(rbCtx)
@@ -339,7 +354,7 @@ func (s *Service) claimAndPublishOne(ctx context.Context, skippedIDs []int64, pu
 
 	var row pgx.Row
 	if len(skippedIDs) == 0 {
-		row = tx.QueryRow(ctx, `
+		row = tx.QueryRow(claimCtx, `
 			SELECT id, author_id, body, media_ids, in_reply_to_post_id, quote_of_id,
 			       poll_options, poll_duration_min, scheduled_at, published_post_id,
 			       updated_at, created_at
@@ -348,12 +363,13 @@ func (s *Service) claimAndPublishOne(ctx context.Context, skippedIDs []int64, pu
 			  AND failed_at IS NULL
 			  AND scheduled_at IS NOT NULL
 			  AND scheduled_at <= NOW()
+			  AND (claimed_at IS NULL OR claimed_at < NOW() - INTERVAL '5 minutes')
 			ORDER BY scheduled_at ASC, id ASC
 			LIMIT 1
 			FOR UPDATE SKIP LOCKED
 		`)
 	} else {
-		row = tx.QueryRow(ctx, `
+		row = tx.QueryRow(claimCtx, `
 			SELECT id, author_id, body, media_ids, in_reply_to_post_id, quote_of_id,
 			       poll_options, poll_duration_min, scheduled_at, published_post_id,
 			       updated_at, created_at
@@ -362,6 +378,7 @@ func (s *Service) claimAndPublishOne(ctx context.Context, skippedIDs []int64, pu
 			  AND failed_at IS NULL
 			  AND scheduled_at IS NOT NULL
 			  AND scheduled_at <= NOW()
+			  AND (claimed_at IS NULL OR claimed_at < NOW() - INTERVAL '5 minutes')
 			  AND NOT (id = ANY($1::bigint[]))
 			ORDER BY scheduled_at ASC, id ASC
 			LIMIT 1
@@ -369,42 +386,34 @@ func (s *Service) claimAndPublishOne(ctx context.Context, skippedIDs []int64, pu
 		`, skippedIDs)
 	}
 
-	draft, err := scanDraft(row)
+	draft, err = scanDraft(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return 0, false, nil
+			return nil, time.Time{}, false, nil
 		}
-		return 0, false, fmt.Errorf("claim due scheduled draft: %w", err)
+		return nil, time.Time{}, false, fmt.Errorf("claim due scheduled draft: %w", err)
 	}
 
 	var (
-		postID      int64
-		pubErr      error
 		suspendedAt *time.Time
+		preErr      error
 	)
-	if suspErr := tx.QueryRow(ctx, `SELECT suspended_at FROM users WHERE id = $1`, draft.AuthorID).Scan(&suspendedAt); suspErr != nil {
+	if suspErr := tx.QueryRow(claimCtx, `SELECT suspended_at FROM users WHERE id = $1`, draft.AuthorID).Scan(&suspendedAt); suspErr != nil {
 		if errors.Is(suspErr, pgx.ErrNoRows) {
-			pubErr = model.ErrNotFound("Author not found")
+			preErr = model.ErrNotFound("Author not found")
 		} else {
-			pubErr = fmt.Errorf("check scheduled draft author suspension: %w", suspErr)
+			preErr = fmt.Errorf("check scheduled draft author suspension: %w", suspErr)
 		}
 	} else if suspendedAt != nil {
-		pubErr = model.ErrAccountSuspended()
-	} else {
-		postID, pubErr = publishFn(ctx, *draft)
-		if pubErr == nil && postID <= 0 {
-			pubErr = fmt.Errorf("publishFn returned invalid post ID %d", postID)
-		}
+		preErr = model.ErrAccountSuspended()
 	}
 
-	// Use a shutdown-safe context for persisting either failure state or published_post_id
-	// so graceful cancellation right after publishFn never rolls back the state transition.
-	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
+	if preErr != nil {
+		commitCtx, commitCancel := context.WithTimeout(context.WithoutCancel(ctx), draftFinalizeTimeout)
+		defer commitCancel()
 
-	if pubErr != nil {
-		permanent := isPermanentPublishError(pubErr)
-		errMsg := truncateDraftError(pubErr.Error())
+		permanent := isPermanentPublishError(preErr)
+		errMsg := truncateDraftError(preErr.Error())
 		if _, updErr := tx.Exec(commitCtx, `
 			UPDATE post_drafts
 			SET publish_attempts = publish_attempts + 1,
@@ -413,28 +422,92 @@ func (s *Service) claimAndPublishOne(ctx context.Context, skippedIDs []int64, pu
 			        WHEN $3::boolean OR publish_attempts + 1 >= $4 THEN NOW()
 			        ELSE failed_at
 			    END,
+			    claimed_at       = NULL,
 			    updated_at       = NOW()
 			WHERE id = $1
 		`, draft.ID, errMsg, permanent, maxDraftPublishAttempts); updErr != nil {
-			return draft.ID, true, fmt.Errorf("record scheduled draft %d failure (%v): %w", draft.ID, pubErr, updErr)
+			return draft, time.Time{}, true, fmt.Errorf("record scheduled draft %d pre-check failure (%v): %w", draft.ID, preErr, updErr)
 		}
 		if commitErr := tx.Commit(commitCtx); commitErr != nil {
-			return draft.ID, true, fmt.Errorf("commit scheduled draft %d failure (%v): %w", draft.ID, pubErr, commitErr)
+			return draft, time.Time{}, true, fmt.Errorf("commit scheduled draft %d pre-check failure (%v): %w", draft.ID, preErr, commitErr)
+		}
+		committed = true
+		return draft, time.Time{}, true, fmt.Errorf("publish scheduled draft %d: %w", draft.ID, preErr)
+	}
+
+	if err := tx.QueryRow(claimCtx, `
+		UPDATE post_drafts
+		SET claimed_at = NOW(),
+		    updated_at = NOW()
+		WHERE id = $1
+		RETURNING claimed_at
+	`, draft.ID).Scan(&leaseToken); err != nil {
+		return draft, time.Time{}, true, fmt.Errorf("lease scheduled draft %d: %w", draft.ID, err)
+	}
+
+	if err := tx.Commit(claimCtx); err != nil {
+		return draft, time.Time{}, true, fmt.Errorf("commit scheduled draft %d lease: %w", draft.ID, err)
+	}
+	committed = true
+
+	return draft, leaseToken, true, nil
+}
+
+func (s *Service) claimAndPublishOne(ctx context.Context, skippedIDs []int64, publishFn func(ctx context.Context, d model.PostDraft) (int64, error)) (draftID int64, found bool, err error) {
+	// 1. Short Tx 1: acquire a durable claimed_at lease and commit immediately.
+	draft, leaseToken, ok, err := s.claimNextDueDraft(ctx, skippedIDs)
+	if !ok {
+		return 0, false, err
+	}
+	if err != nil {
+		return draft.ID, true, err
+	}
+
+	// 2. Publish completely outside any DB transaction with a bounded per-draft timeout
+	// so concurrent DeleteUserAccount or MaxConns=1 pools can never deadlock.
+	pubCtx, pubCancel := context.WithTimeout(ctx, draftPublishTimeout)
+	postID, pubErr := publishFn(pubCtx, *draft)
+	pubCancel()
+	if pubErr == nil && postID <= 0 {
+		pubErr = fmt.Errorf("publishFn returned invalid post ID %d", postID)
+	}
+
+	// 3. Short Tx 2 (finalize): use a shutdown-safe context so graceful cancellation right
+	// after publishFn succeeds still records published_post_id (or failure state) cleanly.
+	finalizeCtx, finalizeCancel := context.WithTimeout(context.WithoutCancel(ctx), draftFinalizeTimeout)
+	defer finalizeCancel()
+
+	if pubErr != nil {
+		permanent := isPermanentPublishError(pubErr)
+		errMsg := truncateDraftError(pubErr.Error())
+		if _, updErr := s.db.Exec(finalizeCtx, `
+			UPDATE post_drafts
+			SET publish_attempts = publish_attempts + 1,
+			    last_error       = $2,
+			    failed_at        = CASE
+			        WHEN $3::boolean OR publish_attempts + 1 >= $4 THEN NOW()
+			        ELSE failed_at
+			    END,
+			    claimed_at       = NULL,
+			    updated_at       = NOW()
+			WHERE id = $1
+			  AND published_post_id IS NULL
+			  AND claimed_at = $5
+		`, draft.ID, errMsg, permanent, maxDraftPublishAttempts, leaseToken); updErr != nil {
+			return draft.ID, true, fmt.Errorf("record scheduled draft %d failure (%v): %w", draft.ID, pubErr, updErr)
 		}
 		return draft.ID, true, fmt.Errorf("publish scheduled draft %d: %w", draft.ID, pubErr)
 	}
 
-	if _, err := tx.Exec(commitCtx, `
+	if _, err := s.db.Exec(finalizeCtx, `
 		UPDATE post_drafts
 		SET published_post_id = $2,
+		    claimed_at        = NULL,
 		    updated_at        = NOW()
 		WHERE id = $1
+		  AND published_post_id IS NULL
 	`, draft.ID, postID); err != nil {
 		return draft.ID, true, fmt.Errorf("mark scheduled draft %d published: %w", draft.ID, err)
-	}
-
-	if err := tx.Commit(commitCtx); err != nil {
-		return draft.ID, true, fmt.Errorf("commit scheduled draft %d: %w", draft.ID, err)
 	}
 
 	return draft.ID, true, nil

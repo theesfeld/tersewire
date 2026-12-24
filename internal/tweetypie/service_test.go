@@ -951,3 +951,220 @@ func TestDynamicMaxCharsFunc(t *testing.T) {
 	assertAppErrorCode(t, err, http.StatusUnprocessableEntity, model.ErrCodePostTooLong)
 }
 
+func TestCreatePostReplyAndQuoteLockOrderingAndDeletedTargets(t *testing.T) {
+	env := setupTweetypieEnv(t)
+	alice := env.createUser(t, "alice")
+	bob := env.createUser(t, "bob")
+	carol := env.createUser(t, "carol")
+
+	pEarly, err := env.svc.CreatePost(env.ctx, alice.ID, tweetypie.CreatePostInput{Body: "Earlier post"})
+	if err != nil {
+		t.Fatalf("create pEarly: %v", err)
+	}
+	pLate, err := env.svc.CreatePost(env.ctx, bob.ID, tweetypie.CreatePostInput{Body: "Later post"})
+	if err != nil {
+		t.Fatalf("create pLate: %v", err)
+	}
+	if pEarly.ID >= pLate.ID {
+		t.Fatalf("expected pEarly.ID (%d) < pLate.ID (%d)", pEarly.ID, pLate.ID)
+	}
+
+	readPostCounts := func(postID int64) (replyCnt, quoteCnt int) {
+		t.Helper()
+		if err := env.db.QueryRow(env.ctx, `SELECT reply_count, quote_count FROM posts WHERE id = $1`, postID).Scan(&replyCnt, &quoteCnt); err != nil {
+			t.Fatalf("query post %d counters: %v", postID, err)
+		}
+		return replyCnt, quoteCnt
+	}
+	readUserPosts := func(userID int64) int {
+		t.Helper()
+		var cnt int
+		if err := env.db.QueryRow(env.ctx, `SELECT post_count FROM users WHERE id = $1`, userID).Scan(&cnt); err != nil {
+			t.Fatalf("query user %d post_count: %v", userID, err)
+		}
+		return cnt
+	}
+
+	// 1. Reply to earlier post while quoting later post (inReplyToPostID < quoteOfID).
+	rq1, err := env.svc.CreatePost(env.ctx, carol.ID, tweetypie.CreatePostInput{
+		Body:            "Reply early, quote late",
+		InReplyToPostID: &pEarly.ID,
+		QuoteOfID:       &pLate.ID,
+	})
+	if err != nil {
+		t.Fatalf("CreatePost reply-early+quote-late: %v", err)
+	}
+	if rq1.ConversationID != pEarly.ID || rq1.InReplyToPostID == nil || *rq1.InReplyToPostID != pEarly.ID || rq1.QuoteOfID == nil || *rq1.QuoteOfID != pLate.ID {
+		t.Fatalf("unexpected rq1 refs: %+v", rq1)
+	}
+	if r, q := readPostCounts(pEarly.ID); r != 1 || q != 0 {
+		t.Fatalf("pEarly counters after rq1 = (%d,%d), want (1,0)", r, q)
+	}
+	if r, q := readPostCounts(pLate.ID); r != 0 || q != 1 {
+		t.Fatalf("pLate counters after rq1 = (%d,%d), want (0,1)", r, q)
+	}
+
+	// 2. Reply to later post while quoting earlier post (inReplyToPostID > quoteOfID).
+	rq2, err := env.svc.CreatePost(env.ctx, carol.ID, tweetypie.CreatePostInput{
+		Body:            "Reply late, quote early",
+		InReplyToPostID: &pLate.ID,
+		QuoteOfID:       &pEarly.ID,
+	})
+	if err != nil {
+		t.Fatalf("CreatePost reply-late+quote-early: %v", err)
+	}
+	if rq2.ConversationID != pLate.ID || rq2.InReplyToPostID == nil || *rq2.InReplyToPostID != pLate.ID || rq2.QuoteOfID == nil || *rq2.QuoteOfID != pEarly.ID {
+		t.Fatalf("unexpected rq2 refs: %+v", rq2)
+	}
+	if r, q := readPostCounts(pEarly.ID); r != 1 || q != 1 {
+		t.Fatalf("pEarly counters after rq2 = (%d,%d), want (1,1)", r, q)
+	}
+	if r, q := readPostCounts(pLate.ID); r != 1 || q != 1 {
+		t.Fatalf("pLate counters after rq2 = (%d,%d), want (1,1)", r, q)
+	}
+
+	// 3. Reply to and quote the exact same post (deduplicated lock).
+	rq3, err := env.svc.CreatePost(env.ctx, carol.ID, tweetypie.CreatePostInput{
+		Body:            "Reply and quote same post",
+		InReplyToPostID: &pEarly.ID,
+		QuoteOfID:       &pEarly.ID,
+	})
+	if err != nil {
+		t.Fatalf("CreatePost reply+quote same post: %v", err)
+	}
+	if rq3.InReplyToPostID == nil || *rq3.InReplyToPostID != pEarly.ID || rq3.QuoteOfID == nil || *rq3.QuoteOfID != pEarly.ID {
+		t.Fatalf("unexpected rq3 refs: %+v", rq3)
+	}
+	if r, q := readPostCounts(pEarly.ID); r != 2 || q != 2 {
+		t.Fatalf("pEarly counters after rq3 = (%d,%d), want (2,2)", r, q)
+	}
+	if got := readUserPosts(carol.ID); got != 3 {
+		t.Fatalf("carol post_count after rq3 = %d, want 3", got)
+	}
+
+	// 4. Concurrent opposite-direction reply+quote storm must never deadlock (40P01).
+	const pairs = 6
+	startCh := make(chan struct{})
+	var wg sync.WaitGroup
+	errCh := make(chan error, pairs*2)
+	for i := 0; i < pairs; i++ {
+		wg.Add(2)
+		go func(idx int) {
+			defer wg.Done()
+			<-startCh
+			if _, err := env.svc.CreatePost(env.ctx, carol.ID, tweetypie.CreatePostInput{
+				Body:            fmt.Sprintf("concurrent early->late %d", idx),
+				InReplyToPostID: &pEarly.ID,
+				QuoteOfID:       &pLate.ID,
+			}); err != nil {
+				errCh <- err
+			}
+		}(i)
+		go func(idx int) {
+			defer wg.Done()
+			<-startCh
+			if _, err := env.svc.CreatePost(env.ctx, carol.ID, tweetypie.CreatePostInput{
+				Body:            fmt.Sprintf("concurrent late->early %d", idx),
+				InReplyToPostID: &pLate.ID,
+				QuoteOfID:       &pEarly.ID,
+			}); err != nil {
+				errCh <- err
+			}
+		}(i)
+	}
+	close(startCh)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent reply+quote failed (deadlock or error): %v", err)
+	}
+
+	if r, q := readPostCounts(pEarly.ID); r != 2+pairs || q != 2+pairs {
+		t.Fatalf("pEarly counters after concurrent storm = (%d,%d), want (%d,%d)", r, q, 2+pairs, 2+pairs)
+	}
+	if r, q := readPostCounts(pLate.ID); r != 1+pairs || q != 1+pairs {
+		t.Fatalf("pLate counters after concurrent storm = (%d,%d), want (%d,%d)", r, q, 1+pairs, 1+pairs)
+	}
+	if got := readUserPosts(carol.ID); got != 3+pairs*2 {
+		t.Fatalf("carol post_count after concurrent storm = %d, want %d", got, 3+pairs*2)
+	}
+
+	// 5. Reject when either parent or quoted post is soft-deleted, leaving counters untouched.
+	pDeleted, err := env.svc.CreatePost(env.ctx, bob.ID, tweetypie.CreatePostInput{Body: "Soon deleted"})
+	if err != nil {
+		t.Fatalf("create pDeleted: %v", err)
+	}
+	if err := env.svc.DeletePost(env.ctx, bob.ID, pDeleted.ID); err != nil {
+		t.Fatalf("delete pDeleted: %v", err)
+	}
+
+	_, err = env.svc.CreatePost(env.ctx, carol.ID, tweetypie.CreatePostInput{
+		Body:            "reply to deleted + quote live",
+		InReplyToPostID: &pDeleted.ID,
+		QuoteOfID:       &pEarly.ID,
+	})
+	assertAppErrorCode(t, err, http.StatusNotFound, model.ErrCodeNotFound)
+
+	_, err = env.svc.CreatePost(env.ctx, carol.ID, tweetypie.CreatePostInput{
+		Body:            "reply to live + quote deleted",
+		InReplyToPostID: &pEarly.ID,
+		QuoteOfID:       &pDeleted.ID,
+	})
+	assertAppErrorCode(t, err, http.StatusNotFound, model.ErrCodeNotFound)
+
+	if r, q := readPostCounts(pEarly.ID); r != 2+pairs || q != 2+pairs {
+		t.Fatalf("pEarly counters changed after rejected reply/quote: got (%d,%d)", r, q)
+	}
+	if got := readUserPosts(carol.ID); got != 3+pairs*2 {
+		t.Fatalf("carol post_count changed after rejected reply/quote: got %d", got)
+	}
+
+	// 6. Race CreatePost(reply to pRace + quote pEarly) against DeletePost(pRace).
+	earlyR, earlyQ := readPostCounts(pEarly.ID)
+	carolPosts := readUserPosts(carol.ID)
+	for round := 0; round < 8; round++ {
+		pRace, err := env.svc.CreatePost(env.ctx, bob.ID, tweetypie.CreatePostInput{Body: fmt.Sprintf("race target %d", round)})
+		if err != nil {
+			t.Fatalf("round %d create pRace: %v", round, err)
+		}
+
+		rStart := make(chan struct{})
+		var rwg sync.WaitGroup
+		var createErr, deleteErr error
+		rwg.Add(2)
+		go func() {
+			defer rwg.Done()
+			<-rStart
+			_, createErr = env.svc.CreatePost(env.ctx, carol.ID, tweetypie.CreatePostInput{
+				Body:            fmt.Sprintf("racing reply+quote %d", round),
+				InReplyToPostID: &pRace.ID,
+				QuoteOfID:       &pEarly.ID,
+			})
+		}()
+		go func() {
+			defer rwg.Done()
+			<-rStart
+			deleteErr = env.svc.DeletePost(env.ctx, bob.ID, pRace.ID)
+		}()
+		close(rStart)
+		rwg.Wait()
+
+		if deleteErr != nil {
+			t.Fatalf("round %d DeletePost failed: %v", round, deleteErr)
+		}
+		if createErr == nil {
+			earlyQ++
+			carolPosts++
+		} else {
+			assertAppErrorCode(t, createErr, http.StatusNotFound, model.ErrCodeNotFound)
+		}
+
+		gotR, gotQ := readPostCounts(pEarly.ID)
+		if gotR != earlyR || gotQ != earlyQ {
+			t.Fatalf("round %d pEarly counters = (%d,%d), want (%d,%d)", round, gotR, gotQ, earlyR, earlyQ)
+		}
+		if got := readUserPosts(carol.ID); got != carolPosts {
+			t.Fatalf("round %d carol post_count = %d, want %d", round, got, carolPosts)
+		}
+	}
+}
