@@ -485,3 +485,114 @@ func TestDummyArgon2HashIsValidPHC(t *testing.T) {
 		t.Fatal("dummyArgon2Hash must never authenticate a real password")
 	}
 }
+
+func TestGizmoduckRoleAndSuspension(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+	suf := uniqueSuffix()
+
+	// "setup" handle must be reserved.
+	if _, _, err := env.svc.Register(ctx, "setup", "setup."+suf+"@tersewire.local", "password123", "Setup"); !isAppErr(err, model.ErrCodeValidationError) {
+		t.Fatalf("expected VALIDATION_ERROR for reserved handle 'setup', got %v", err)
+	}
+
+	u, token, err := env.svc.Register(ctx, "AdminTest_"+suf, "adm."+suf+"@tersewire.local", "password123", "Admin Candidate")
+	if err != nil {
+		t.Fatalf("Register failed: %v", err)
+	}
+	cleanupUsers(t, env.pool, env.rdb, []int64{u.ID}, []string{u.Handle})
+
+	if u.Role != "" || u.IsSuperadmin() {
+		t.Fatalf("normal user should have empty Role, got %q", u.Role)
+	}
+
+	// Reject invalid role and unknown user.
+	if err := env.svc.SetUserRole(ctx, u.ID, "owner"); !isAppErr(err, model.ErrCodeValidationError) {
+		t.Fatalf("expected VALIDATION_ERROR for invalid role, got %v", err)
+	}
+	if err := env.svc.SetUserRole(ctx, 999999999999, model.RoleSuperadmin); !isAppErr(err, model.ErrCodeNotFound) {
+		t.Fatalf("expected NOT_FOUND for unknown user, got %v", err)
+	}
+
+	// Promote to moderator and verify IsModerator/IsStaff + PublicCopy strips internal role.
+	if err := env.svc.SetUserRole(ctx, u.ID, model.RoleModerator); err != nil {
+		t.Fatalf("SetUserRole moderator: %v", err)
+	}
+	modUser, err := env.svc.GetByID(ctx, u.ID)
+	if err != nil || !modUser.IsModerator() || !modUser.IsStaff() || modUser.IsSuperadmin() {
+		t.Fatalf("expected moderator from GetByID, got %+v err=%v", modUser, err)
+	}
+	if pub := modUser.PublicCopy(); pub.Role != "" || pub.IsStaff() {
+		t.Fatalf("expected PublicCopy to strip moderator role, got %+v", pub)
+	}
+
+	// Promote to superadmin and verify cache invalidation + GetByID / GetByHandle / AuthenticateToken / Login.
+	if err := env.svc.SetUserRole(ctx, u.ID, model.RoleSuperadmin); err != nil {
+		t.Fatalf("SetUserRole superadmin: %v", err)
+	}
+	byID, err := env.svc.GetByID(ctx, u.ID)
+	if err != nil || !byID.IsSuperadmin() {
+		t.Fatalf("expected superadmin from GetByID, got %+v err=%v", byID, err)
+	}
+	byHandle, err := env.svc.GetByHandle(ctx, u.Handle)
+	if err != nil || !byHandle.IsSuperadmin() {
+		t.Fatalf("expected superadmin from GetByHandle, got %+v err=%v", byHandle, err)
+	}
+	authed, err := env.svc.AuthenticateToken(ctx, token)
+	if err != nil || !authed.IsSuperadmin() {
+		t.Fatalf("expected superadmin from AuthenticateToken, got %+v err=%v", authed, err)
+	}
+	loggedIn, loginTok, err := env.svc.Login(ctx, u.Handle, "password123")
+	if err != nil || !loggedIn.IsSuperadmin() {
+		t.Fatalf("expected superadmin from Login, got %+v err=%v", loggedIn, err)
+	}
+
+	// Batch hydration for public timelines must NEVER expose internal role.
+	batchByID, err := env.svc.BatchGetByIDs(ctx, []int64{u.ID})
+	if err != nil || batchByID[u.ID] == nil {
+		t.Fatalf("BatchGetByIDs failed: %v", err)
+	}
+	if batchByID[u.ID].Role != "" {
+		t.Fatalf("BatchGetByIDs must strip internal role, got %q", batchByID[u.ID].Role)
+	}
+	batchByHandle, err := env.svc.BatchGetByHandles(ctx, []string{u.Handle})
+	if err != nil || batchByHandle[strings.ToLower(u.Handle)] == nil {
+		t.Fatalf("BatchGetByHandles failed: %v", err)
+	}
+	if batchByHandle[strings.ToLower(u.Handle)].Role != "" {
+		t.Fatalf("BatchGetByHandles must strip internal role, got %q", batchByHandle[strings.ToLower(u.Handle)].Role)
+	}
+
+	// Demote back to normal user.
+	if err := env.svc.SetUserRole(ctx, u.ID, model.RoleUser); err != nil {
+		t.Fatalf("SetUserRole user: %v", err)
+	}
+	demoted, err := env.svc.GetByID(ctx, u.ID)
+	if err != nil || demoted.Role != "" || demoted.IsSuperadmin() {
+		t.Fatalf("expected normal user after demotion, got %+v err=%v", demoted, err)
+	}
+
+	// Suspend user and verify 403 ACCOUNT_SUSPENDED on Login and AuthenticateToken (cached + uncached).
+	if _, err := env.pool.Exec(ctx, `UPDATE users SET suspended_at = NOW() WHERE id = $1`, u.ID); err != nil {
+		t.Fatalf("suspend user in db: %v", err)
+	}
+	env.svc.InvalidateUserCache(ctx, u.ID)
+
+	if _, _, err := env.svc.Login(ctx, u.Handle, "password123"); !isAppErr(err, model.ErrCodeAccountSuspended) {
+		t.Fatalf("expected ACCOUNT_SUSPENDED on Login, got %v", err)
+	}
+	// Wrong password on suspended account must still return UNAUTHORIZED (don't leak suspension before password check).
+	if _, _, err := env.svc.Login(ctx, u.Handle, "wrong-password-123"); !isAppErr(err, model.ErrCodeUnauthorized) {
+		t.Fatalf("expected UNAUTHORIZED for wrong password on suspended account, got %v", err)
+	}
+	if _, err := env.svc.AuthenticateToken(ctx, loginTok); !isAppErr(err, model.ErrCodeAccountSuspended) {
+		t.Fatalf("expected ACCOUNT_SUSPENDED on cached AuthenticateToken, got %v", err)
+	}
+	// Clear Redis session cache and test PG fallback path.
+	_, hexDigest := hashSessionToken(loginTok)
+	_ = env.rdb.Del(ctx, sessionCacheKey(hexDigest)).Err()
+	if _, err := env.svc.AuthenticateToken(ctx, loginTok); !isAppErr(err, model.ErrCodeAccountSuspended) {
+		t.Fatalf("expected ACCOUNT_SUSPENDED on PG-fallback AuthenticateToken, got %v", err)
+	}
+}
+

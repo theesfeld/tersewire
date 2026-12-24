@@ -393,10 +393,11 @@ func (g *gateway) execGQLRootField(ctx context.Context, opType, name string, arg
 			}
 			return nil, "", err
 		}
+		pub := user.PublicCopy()
 		if viewerID != nil && g.svc.Flock != nil {
-			_ = g.svc.Flock.AnnotateUsers(ctx, viewerID, []*model.User{user})
+			_ = g.svc.Flock.AnnotateUsers(ctx, viewerID, []*model.User{pub})
 		}
-		return user, "User", nil
+		return pub, "User", nil
 
 	case "searchPosts":
 		q, _ := gqlStringArg(args, "query", "q")

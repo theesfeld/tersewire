@@ -72,13 +72,22 @@ var codeFileExtensions = map[string]struct{}{
 //   - Zero URLs, schemes, www prefixes, punycode domains, IPv4 addresses,
 //     bare domains, or obfuscated dot domains (returns 422 BIO_LINKS_FORBIDDEN).
 func ValidateBio(bio string) error {
+	return ValidateBioWithLimit(bio, MaxBioGraphemes)
+}
+
+// ValidateBioWithLimit enforces Tersewire's strict no-bio-links invariant with a configurable
+// maximum grapheme length (clamped to 1..160 to fit the database column).
+func ValidateBioWithLimit(bio string, maxGraphemes int) error {
 	if bio == "" {
 		return nil
 	}
+	if maxGraphemes < 1 || maxGraphemes > MaxBioGraphemes {
+		maxGraphemes = MaxBioGraphemes
+	}
 
 	nfc := norm.NFC.String(bio)
-	if uniseg.GraphemeClusterCount(nfc) > MaxBioGraphemes {
-		return model.ErrValidation("Bio must be at most 160 characters")
+	if uniseg.GraphemeClusterCount(nfc) > maxGraphemes {
+		return model.ErrValidation("Bio must be at most " + strconv.Itoa(maxGraphemes) + " characters")
 	}
 
 	if containsBioLink(nfc) {

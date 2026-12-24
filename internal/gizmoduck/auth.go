@@ -154,6 +154,10 @@ func (s *Service) AuthenticateToken(ctx context.Context, rawToken string) (*mode
 			if userID, parseErr := strconv.ParseInt(cached, 10, 64); parseErr == nil && userID > 0 {
 				user, getErr := s.GetByID(ctx, userID)
 				if getErr == nil {
+					if user.SuspendedAt != nil {
+						_ = s.rdb.Del(ctx, cacheKey).Err()
+						return nil, model.ErrAccountSuspended()
+					}
 					return user, nil
 				}
 				var appErr *model.AppError
@@ -191,14 +195,6 @@ func (s *Service) AuthenticateToken(ctx context.Context, rawToken string) (*mode
 		return nil, model.ErrUnauthorized("Session expired")
 	}
 
-	if s.rdb != nil {
-		cacheTTL := remaining
-		if cacheTTL > sessionCacheMaxTTL {
-			cacheTTL = sessionCacheMaxTTL
-		}
-		_ = s.rdb.Set(ctx, cacheKey, strconv.FormatInt(userID, 10), cacheTTL).Err()
-	}
-
 	user, err := s.GetByID(ctx, userID)
 	if err != nil {
 		var appErr *model.AppError
@@ -207,6 +203,21 @@ func (s *Service) AuthenticateToken(ctx context.Context, rawToken string) (*mode
 		}
 		return nil, err
 	}
+	if user.SuspendedAt != nil {
+		if s.rdb != nil {
+			_ = s.rdb.Del(ctx, cacheKey).Err()
+		}
+		return nil, model.ErrAccountSuspended()
+	}
+
+	if s.rdb != nil {
+		cacheTTL := remaining
+		if cacheTTL > sessionCacheMaxTTL {
+			cacheTTL = sessionCacheMaxTTL
+		}
+		_ = s.rdb.Set(ctx, cacheKey, strconv.FormatInt(userID, 10), cacheTTL).Err()
+	}
+
 	return user, nil
 }
 

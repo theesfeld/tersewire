@@ -1,15 +1,18 @@
-.PHONY: up down logs build build-web build-go run dev seed test bench lint clean tidy
+.PHONY: up up-deps down logs build build-web build-go run dev seed test bench lint clean tidy
 
 BINARY := bin/tersewire
 
 up:
+	docker compose up -d
+
+up-deps:
 	docker compose up -d postgres redis
 
 down:
 	docker compose down
 
 logs:
-	docker compose logs -f postgres redis
+	docker compose logs -f
 
 tidy:
 	go mod tidy
@@ -19,11 +22,11 @@ build-web:
 
 build-go:
 	@mkdir -p bin
-	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o $(BINARY) ./cmd/tersewire
+	CGO_ENABLED=0 go build -tags embedweb -trimpath -ldflags="-s -w" -o $(BINARY) ./cmd/tersewire
 
 build: build-web build-go
 
-run: build-go
+run: build
 	./$(BINARY)
 
 dev:

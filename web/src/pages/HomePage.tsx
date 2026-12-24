@@ -36,6 +36,7 @@ function mergeUniqueIds(primary: string[], secondary: string[]): string[] {
  * - Infinite scroll via IntersectionObserver + "Load more" fallback with Snowflake cursor.
  */
 export function HomePage() {
+  const config = useAppStore((s) => s.config);
   const currentUser = useAppStore((s) => s.currentUser);
   const authChecked = useAppStore((s) => s.authChecked);
   const postsById = useAppStore((s) => s.posts);
@@ -43,6 +44,8 @@ export function HomePage() {
   const upsertPosts = useAppStore((s) => s.upsertPosts);
   const clearPendingNewPosts = useAppStore((s) => s.clearPendingNewPosts);
   const openAuthModal = useAppStore((s) => s.openAuthModal);
+
+  const showLatestTab = config.enable_global_latest_tab !== false || !currentUser;
 
   const [activeTab, setActiveTab] = useState<FeedKey>('latest');
   const [userChoseTab, setUserChoseTab] = useState(false);
@@ -60,15 +63,23 @@ export function HomePage() {
   const currentUserId = currentUser?.id ?? null;
   const followingCount = currentUser?.following_count ?? 0;
 
-  // Choose default tab once auth settles: Following if signed in & following >= 1, else Latest
+  // Force Following tab if global Latest tab is disabled while signed in
+  useEffect(() => {
+    if (!authChecked) return;
+    if (!showLatestTab && activeTab === 'latest') {
+      setActiveTab('following');
+    }
+  }, [authChecked, showLatestTab, activeTab]);
+
+  // Choose default tab once auth settles: Following if Latest disabled or signed in & following >= 1
   useEffect(() => {
     if (!authChecked || userChoseTab) return;
-    if (currentUserId && followingCount > 0) {
+    if (!showLatestTab || (currentUserId && followingCount > 0)) {
       setActiveTab('following');
     } else {
       setActiveTab('latest');
     }
-  }, [authChecked, currentUserId, followingCount, userChoseTab]);
+  }, [authChecked, showLatestTab, currentUserId, followingCount, userChoseTab]);
 
   // Reset user tab choice on sign-in / sign-out transitions
   const prevUserIdRef = useRef<string | null | undefined>(undefined);
@@ -232,7 +243,7 @@ export function HomePage() {
 
   return (
     <div className="flex flex-1 flex-col">
-      {/* Sticky 53px Translucent Header with TWO EQUAL TABS ONLY: Following | Latest */}
+      {/* Sticky 53px Translucent Header: Following | Latest (or Following-only when Latest disabled) */}
       <div
         role="tablist"
         aria-label="Home timelines"
@@ -259,26 +270,28 @@ export function HomePage() {
           )}
         </button>
 
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'latest'}
-          title="Reverse-chronological · Newest first"
-          onClick={() => handleSelectTab('latest')}
-          className={`relative flex flex-1 items-center justify-center border-0 bg-transparent px-4 text-[15px] leading-5 transition-colors hover:bg-[var(--bg-hover)] ${
-            activeTab === 'latest'
-              ? 'font-bold text-[var(--text-primary)]'
-              : 'font-medium text-[var(--text-secondary)]'
-          }`}
-        >
-          <span>Latest</span>
-          {activeTab === 'latest' && (
-            <span
-              aria-hidden="true"
-              className="absolute bottom-0 h-[4px] min-w-[56px] rounded-full bg-[var(--accent)]"
-            />
-          )}
-        </button>
+        {showLatestTab && (
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'latest'}
+            title="Reverse-chronological · Newest first"
+            onClick={() => handleSelectTab('latest')}
+            className={`relative flex flex-1 items-center justify-center border-0 bg-transparent px-4 text-[15px] leading-5 transition-colors hover:bg-[var(--bg-hover)] ${
+              activeTab === 'latest'
+                ? 'font-bold text-[var(--text-primary)]'
+                : 'font-medium text-[var(--text-secondary)]'
+            }`}
+          >
+            <span>Latest</span>
+            {activeTab === 'latest' && (
+              <span
+                aria-hidden="true"
+                className="absolute bottom-0 h-[4px] min-w-[56px] rounded-full bg-[var(--accent)]"
+              />
+            )}
+          </button>
+        )}
       </div>
 
       {/* Inline Composer below header when signed in (desktop/tablet; mobile uses FAB) */}
@@ -320,13 +333,15 @@ export function HomePage() {
             >
               Sign in
             </button>
-            <button
-              type="button"
-              onClick={() => handleSelectTab('latest')}
-              className="inline-flex h-[44px] items-center justify-center rounded-full border border-[var(--border-subtle)] bg-transparent px-5 text-[15px] font-bold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
-            >
-              Browse Latest
-            </button>
+            {showLatestTab && (
+              <button
+                type="button"
+                onClick={() => handleSelectTab('latest')}
+                className="inline-flex h-[44px] items-center justify-center rounded-full border border-[var(--border-subtle)] bg-transparent px-5 text-[15px] font-bold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+              >
+                Browse Latest
+              </button>
+            )}
           </div>
         </div>
       ) : loading ? (
@@ -347,20 +362,23 @@ export function HomePage() {
         activeTab === 'following' ? (
           <div className="mx-auto flex max-w-[380px] flex-col items-start px-6 py-12">
             <h1 className="m-0 text-[31px] font-extrabold leading-[36px] text-[var(--text-primary)]">
-              Welcome to Tersewire
+              Welcome to {config.name || 'Tersewire'}
             </h1>
             <p className="mb-0 mt-2 text-[15px] leading-5 text-[var(--text-secondary)]">
-              Your Following timeline is strictly chronological. Switch to Latest or explore
-              accounts to start following people.
+              {showLatestTab
+                ? 'Your Following timeline is strictly chronological. Switch to Latest or explore accounts to start following people.'
+                : 'Your Following timeline is strictly chronological. Explore accounts to start following people.'}
             </p>
             <div className="mt-6 flex flex-wrap items-center gap-3">
-              <button
-                type="button"
-                onClick={() => handleSelectTab('latest')}
-                className="inline-flex h-[44px] items-center justify-center rounded-full border-0 bg-[var(--accent)] px-6 text-[15px] font-bold text-[var(--accent-text-on)] transition-colors hover:bg-[var(--accent-hover)]"
-              >
-                Switch to Latest
-              </button>
+              {showLatestTab && (
+                <button
+                  type="button"
+                  onClick={() => handleSelectTab('latest')}
+                  className="inline-flex h-[44px] items-center justify-center rounded-full border-0 bg-[var(--accent)] px-6 text-[15px] font-bold text-[var(--accent-text-on)] transition-colors hover:bg-[var(--accent-hover)]"
+                >
+                  Switch to Latest
+                </button>
+              )}
               <Link
                 to="/explore"
                 className="inline-flex h-[44px] items-center justify-center rounded-full border border-[var(--border-subtle)] px-5 text-[15px] font-bold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"

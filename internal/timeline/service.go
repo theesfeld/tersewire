@@ -84,6 +84,56 @@ func (s *Service) OnUnfollow(ctx context.Context, followerID, targetID int64) er
 	return s.fanout.OnUnfollow(ctx, followerID, targetID)
 }
 
+// RebuildGlobalTimeline rebuilds the Redis timeline:global ZSET directly from PostgreSQL's
+// latest live non-reply posts and returns the number of posts indexed.
+func (s *Service) RebuildGlobalTimeline(ctx context.Context) (int64, error) {
+	if s.db == nil {
+		return 0, errors.New("timeline rebuild requires database pool")
+	}
+
+	rows, err := s.db.Query(ctx, `
+		SELECT id
+		FROM posts
+		WHERE deleted_at IS NULL
+		  AND in_reply_to_post_id IS NULL
+		ORDER BY id DESC
+		LIMIT $1
+	`, GlobalTimelineLimit)
+	if err != nil {
+		return 0, fmt.Errorf("query posts for global timeline rebuild: %w", err)
+	}
+	defer rows.Close()
+
+	members := make([]redis.Z, 0, 256)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return 0, fmt.Errorf("scan post id for global timeline rebuild: %w", err)
+		}
+		members = append(members, redis.Z{
+			Score:  float64(id),
+			Member: strconv.FormatInt(id, 10),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("iterate global timeline rebuild: %w", err)
+	}
+
+	if s.rdb != nil {
+		pipe := s.rdb.Pipeline()
+		pipe.Del(ctx, globalTimelineKey)
+		if len(members) > 0 {
+			pipe.ZAdd(ctx, globalTimelineKey, members...)
+		}
+		pipe.Set(ctx, globalTimelineWarm, "1", timelineWarmTTL)
+		if _, err := pipe.Exec(ctx); err != nil {
+			return 0, fmt.Errorf("write rebuilt global timeline to redis: %w", err)
+		}
+	}
+
+	return int64(len(members)), nil
+}
+
 // GetFollowingTimeline returns the viewer's strictly reverse-chronological Following feed.
 // It reads timeline:home:{viewerID}, pull-merges followed celebrity accounts from
 // timeline:user:{cid} via k-way descending merge, and falls back seamlessly to PostgreSQL

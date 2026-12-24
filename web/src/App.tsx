@@ -1,5 +1,5 @@
-import { useEffect } from 'react';
-import { BrowserRouter, Link, Navigate, Route, Routes } from 'react-router-dom';
+import { lazy, Suspense, useEffect } from 'react';
+import { BrowserRouter, Link, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { subscribeToStream } from './api/stream';
 import { AppShell } from './components/AppShell';
 import { AuthModal } from './components/AuthModal';
@@ -7,6 +7,7 @@ import { ComposeModal } from './components/ComposeModal';
 import { DisplayModal } from './components/DisplayModal';
 import { TersewireLogo } from './components/Icons';
 import { LightboxModal } from './components/LightboxModal';
+import { ReportModal } from './components/ReportModal';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { ToastContainer } from './components/ToastContainer';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
@@ -14,10 +15,31 @@ import { BookmarksPage } from './pages/BookmarksPage';
 import { ExplorePage } from './pages/ExplorePage';
 import { HomePage } from './pages/HomePage';
 import { NotificationsPage } from './pages/NotificationsPage';
-import { ProfilePage } from './pages/ProfilePage';
-import { SettingsPage } from './pages/SettingsPage';
 import { ThreadPage } from './pages/ThreadPage';
 import { useAppStore } from './store/useAppStore';
+
+const SetupPage = lazy(() => import('./pages/SetupPage').then((m) => ({ default: m.SetupPage })));
+const AdminPage = lazy(() => import('./pages/AdminPage').then((m) => ({ default: m.AdminPage })));
+const ProfilePage = lazy(() =>
+  import('./pages/ProfilePage').then((m) => ({ default: m.ProfilePage })),
+);
+const SettingsPage = lazy(() =>
+  import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })),
+);
+const WelcomePage = lazy(() =>
+  import('./pages/WelcomePage').then((m) => ({ default: m.WelcomePage })),
+);
+const RulesPage = lazy(() => import('./pages/RulesPage').then((m) => ({ default: m.RulesPage })));
+
+const GUEST_GATED_PATHS = new Set(['/home', '/explore', '/search', '/notifications', '/bookmarks']);
+
+function RouteFallback() {
+  return (
+    <div className="flex min-h-[50dvh] flex-1 items-center justify-center">
+      <div className="h-7 w-7 animate-spin rounded-full border-2 border-[var(--border-primary)] border-t-[var(--accent)]" />
+    </div>
+  );
+}
 
 function NotFoundPage() {
   return (
@@ -40,13 +62,22 @@ function NotFoundPage() {
 }
 
 function AppContent() {
+  const location = useLocation();
   const bootstrap = useAppStore((s) => s.bootstrap);
+  const config = useAppStore((s) => s.config);
+  const currentUser = useAppStore((s) => s.currentUser);
+  const authChecked = useAppStore((s) => s.authChecked);
+  const openAuthModal = useAppStore((s) => s.openAuthModal);
   const shortcutsModalOpen = useAppStore((s) => s.shortcutsModalOpen);
   const setShortcutsModalOpen = useAppStore((s) => s.setShortcutsModalOpen);
   const lightbox = useAppStore((s) => s.lightbox);
   const closeLightbox = useAppStore((s) => s.closeLightbox);
   const toasts = useAppStore((s) => s.toasts);
   const dismissToast = useAppStore((s) => s.dismissToast);
+
+  const isSetupRoute = location.pathname === '/setup';
+  const isRootRoute = location.pathname === '/';
+  const isRulesRoute = location.pathname === '/rules';
 
   // Register global X-style keyboard shortcuts inside Router context
   useKeyboardShortcuts();
@@ -56,8 +87,26 @@ function AppContent() {
     void bootstrap();
   }, [bootstrap]);
 
+  // Keep document.title synced with live instance name
+  useEffect(() => {
+    document.title = config.name?.trim() || 'Tersewire';
+  }, [config.name]);
+
+  // If visitor arrives with ?invite=<code> while logged out on a configured instance, open Sign Up
+  useEffect(() => {
+    if (!authChecked || !config.setup_completed || currentUser || isSetupRoute) return;
+    const params = new URLSearchParams(location.search);
+    if (params.get('invite')?.trim()) {
+      openAuthModal('signup');
+    }
+  }, [authChecked, config.setup_completed, currentUser, isSetupRoute, location.search, openAuthModal]);
+
   // Connect live SSE stream for new posts, notifications, and post deletions
   useEffect(() => {
+    if (isSetupRoute || (authChecked && !config.setup_completed)) {
+      return;
+    }
+
     const unsubscribe = subscribeToStream((event) => {
       const state = useAppStore.getState();
 
@@ -95,31 +144,115 @@ function AppContent() {
     });
 
     return unsubscribe;
-  }, []);
+  }, [isSetupRoute, authChecked, config.setup_completed]);
+
+  // Redirect any non-/setup route to /setup when instance setup is incomplete
+  if (authChecked && config.setup_completed === false && !isSetupRoute) {
+    return <Navigate to="/setup" replace />;
+  }
+
+  // Standalone /setup route without AppShell chrome
+  if (isSetupRoute) {
+    return (
+      <>
+        <Suspense fallback={<RouteFallback />}>
+          <Routes>
+            <Route path="/setup" element={<SetupPage />} />
+          </Routes>
+        </Suspense>
+        <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+      </>
+    );
+  }
+
+  // Enforce guest-browsing gate on protected browsing routes while keeping /rules & /setup open
+  if (
+    authChecked &&
+    !currentUser &&
+    config.allow_guest_browsing === false &&
+    GUEST_GATED_PATHS.has(location.pathname)
+  ) {
+    return <Navigate to="/" replace />;
+  }
+
+  // Root `/` renders standalone full-bleed WelcomePage when logged out, or /home when logged in
+  if (isRootRoute) {
+    if (!authChecked) {
+      return (
+        <div className="flex min-h-[100dvh] items-center justify-center bg-[var(--bg-primary)]">
+          <RouteFallback />
+        </div>
+      );
+    }
+    if (currentUser) {
+      return <Navigate to="/home" replace />;
+    }
+    return (
+      <>
+        <Suspense
+          fallback={
+            <div className="flex min-h-[100dvh] items-center justify-center bg-[var(--bg-primary)]">
+              <RouteFallback />
+            </div>
+          }
+        >
+          <WelcomePage />
+        </Suspense>
+        <AuthModal />
+        <DisplayModal />
+        <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+      </>
+    );
+  }
+
+  // Standalone clean `/rules` view when visiting as guest (inside AppShell when signed in)
+  if (isRulesRoute && authChecked && !currentUser) {
+    return (
+      <>
+        <Suspense
+          fallback={
+            <div className="flex min-h-[100dvh] items-center justify-center bg-[var(--bg-primary)]">
+              <RouteFallback />
+            </div>
+          }
+        >
+          <RulesPage />
+        </Suspense>
+        <AuthModal />
+        <DisplayModal />
+        <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+      </>
+    );
+  }
 
   return (
     <>
       <AppShell>
-        <Routes>
-          <Route path="/" element={<Navigate to="/home" replace />} />
-          <Route path="/home" element={<HomePage />} />
-          <Route path="/explore" element={<ExplorePage />} />
-          <Route path="/search" element={<ExplorePage />} />
-          <Route path="/notifications" element={<NotificationsPage />} />
-          <Route path="/bookmarks" element={<BookmarksPage />} />
-          <Route path="/settings" element={<SettingsPage />} />
-          <Route path="/:handle/status/:id" element={<ThreadPage />} />
-          <Route path="/post/:id" element={<ThreadPage />} />
-          <Route path="/:handle/followers" element={<ProfilePage initialView="followers" />} />
-          <Route path="/:handle/following" element={<ProfilePage initialView="following" />} />
-          <Route path="/:handle" element={<ProfilePage />} />
-          <Route path="*" element={<NotFoundPage />} />
-        </Routes>
+        <Suspense fallback={<RouteFallback />}>
+          <Routes>
+            <Route path="/" element={<Navigate to="/home" replace />} />
+            <Route path="/home" element={<HomePage />} />
+            <Route path="/explore" element={<ExplorePage />} />
+            <Route path="/search" element={<ExplorePage />} />
+            <Route path="/notifications" element={<NotificationsPage />} />
+            <Route path="/bookmarks" element={<BookmarksPage />} />
+            <Route path="/rules" element={<RulesPage />} />
+            <Route path="/settings" element={<SettingsPage />} />
+            <Route path="/admin" element={<AdminPage />} />
+            <Route path="/:handle/status/:id" element={<ThreadPage />} />
+            <Route path="/post/:id" element={<ThreadPage />} />
+            <Route path="/:handle/followers" element={<ProfilePage initialView="followers" />} />
+            <Route path="/:handle/following" element={<ProfilePage initialView="following" />} />
+            <Route path="/:handle" element={<ProfilePage />} />
+            <Route path="*" element={<NotFoundPage />} />
+          </Routes>
+        </Suspense>
       </AppShell>
 
       {/* Global Portals & Overlays */}
       <AuthModal />
       <ComposeModal />
+      <ReportModal />
       <DisplayModal />
       <ShortcutsModal
         open={shortcutsModalOpen}

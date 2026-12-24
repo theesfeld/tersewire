@@ -2,13 +2,16 @@ package gateway
 
 import (
 	"compress/gzip"
+	"context"
 	"hash/fnv"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -21,9 +24,11 @@ import (
 	"github.com/theesfeld/tersewire/internal/engagement"
 	"github.com/theesfeld/tersewire/internal/flock"
 	"github.com/theesfeld/tersewire/internal/gizmoduck"
+	"github.com/theesfeld/tersewire/internal/instance"
 	"github.com/theesfeld/tersewire/internal/media"
 	"github.com/theesfeld/tersewire/internal/model"
 	"github.com/theesfeld/tersewire/internal/notifications"
+	"github.com/theesfeld/tersewire/internal/seed"
 	"github.com/theesfeld/tersewire/internal/timeline"
 	"github.com/theesfeld/tersewire/internal/tweetypie"
 )
@@ -33,6 +38,8 @@ type Services struct {
 	Config        *config.Config
 	DB            *pgxpool.Pool
 	Redis         *redis.Client
+	Instance      *instance.Service
+	SeedFunc      func(ctx context.Context) (*seed.Summary, error)
 	Gizmoduck     *gizmoduck.Service
 	Flock         *flock.Service
 	Media         *media.Service
@@ -46,14 +53,22 @@ type Services struct {
 type gateway struct {
 	svc     Services
 	limiter *rateLimiter
+	setupMu sync.Mutex
+}
+
+func (g *gateway) isTrustProxy() bool {
+	return (g.svc.Config != nil && g.svc.Config.TrustProxy) ||
+		(g.svc.Instance != nil && g.svc.Instance.TrustProxy())
 }
 
 // New constructs the full Tersewire HTTP handler (REST /api/v1/*, GraphQL /graphql,
-// SSE /api/v1/stream, local media /media/*, and static SPA fallback).
+// SSE /api/v1/stream, local media /media/*, and static/embedded SPA fallback).
 func New(svc Services) http.Handler {
 	rps := 100.0
 	if svc.Config != nil && svc.Config.RateLimitRPS > 0 {
 		rps = svc.Config.RateLimitRPS
+	} else if svc.Instance != nil && svc.Instance.Policies().RateLimitRPS > 0 {
+		rps = float64(svc.Instance.Policies().RateLimitRPS)
 	}
 
 	g := &gateway{
@@ -62,10 +77,12 @@ func New(svc Services) http.Handler {
 	}
 
 	r := chi.NewRouter()
-	if svc.Config != nil && svc.Config.TrustProxy {
-		r.Use(middleware.RealIP)
-	}
+	r.Use(g.dynamicRealIPMiddleware)
+	r.Use(g.ipBlockMiddleware)
 	r.Use(middleware.RequestID)
+	if svc.Config != nil && svc.Config.AccessLog {
+		r.Use(accessLogMiddleware)
+	}
 	r.Use(g.recoverMiddleware)
 	r.Use(securityHeadersMiddleware)
 	r.Use(gzipMiddleware)
@@ -74,9 +91,52 @@ func New(svc Services) http.Handler {
 
 	// REST API v1
 	r.Route("/api/v1", func(api chi.Router) {
-		// Health & Config
+		// Health, Config & Public Instance Rules
 		api.Get("/health", g.handleHealth)
 		api.Get("/config", g.handleConfig)
+		api.Get("/rules", g.handleRules)
+
+		// Moderation Reports (authenticated users)
+		api.Post("/reports", g.handleCreateReport)
+
+		// First-run Setup Wizard
+		api.Get("/setup/status", g.handleSetupStatus)
+		api.Post("/setup/test-db", g.handleSetupTestDB)
+		api.Post("/setup/test-cache", g.handleSetupTestCache)
+		api.Post("/setup/complete", g.handleSetupComplete)
+
+		// Superadmin & Moderation Control Plane
+		api.Route("/admin", func(admin chi.Router) {
+			// Moderation reports queue (accessible to superadmin and moderator staff)
+			admin.Group(func(staff chi.Router) {
+				staff.Use(g.requireStaff)
+				staff.Get("/reports", g.handleAdminListReports)
+				staff.Post("/reports/{id}/resolve", g.handleAdminResolveReport)
+			})
+
+			// Superadmin-only instance control plane
+			admin.Group(func(sa chi.Router) {
+				sa.Use(g.requireSuperadmin)
+				sa.Get("/overview", g.handleAdminOverview)
+				sa.Get("/settings", g.handleAdminGetSettings)
+				sa.Patch("/settings", g.handleAdminUpdateSettings)
+				sa.Post("/test-smtp", g.handleAdminTestSMTP)
+				sa.Get("/invites", g.handleAdminListInvites)
+				sa.Post("/invites", g.handleAdminCreateInvite)
+				sa.Delete("/invites/{code}", g.handleAdminRevokeInvite)
+				sa.Get("/users", g.handleAdminListUsers)
+				sa.Post("/users/{handle}/suspend", g.handleAdminSuspendUser)
+				sa.Post("/users/{handle}/restore", g.handleAdminRestoreUser)
+				sa.Post("/users/{handle}/role", g.handleAdminSetUserRole)
+				sa.Post("/users/{handle}/force-logout", g.handleAdminForceLogoutUser)
+				sa.Delete("/users/{handle}", g.handleAdminDeleteUser)
+				sa.Post("/maintenance/flush-views", g.handleAdminFlushViews)
+				sa.Post("/maintenance/rebuild-timelines", g.handleAdminRebuildTimelines)
+				sa.Post("/maintenance/prune-sessions", g.handleAdminPruneSessions)
+				sa.Get("/export-config", g.handleAdminExportConfig)
+				sa.Get("/audit-logs", g.handleAdminListAuditLogs)
+			})
+		})
 
 		// Auth (Gizmoduck)
 		api.Post("/auth/register", g.handleRegister)
@@ -155,7 +215,7 @@ func New(svc Services) http.Handler {
 	r.Get("/media/{filename}", g.handleServeMedia)
 	r.Head("/media/{filename}", g.handleServeMedia)
 
-	// Built SPA static assets + client-side fallback
+	// Built SPA static assets (disk override or embedded web/dist) + client-side fallback
 	staticDir := "./web/dist"
 	if svc.Config != nil && strings.TrimSpace(svc.Config.StaticDir) != "" {
 		staticDir = svc.Config.StaticDir
@@ -163,7 +223,70 @@ func New(svc Services) http.Handler {
 	spaHandler := newSPAHandler(staticDir)
 	r.NotFound(spaHandler.ServeHTTP)
 
+	if svc.Config != nil && svc.Config.BasePath != "" {
+		return basePathHandler(svc.Config.BasePath, r)
+	}
+
 	return r
+}
+
+func basePathHandler(basePath string, next http.Handler) http.Handler {
+	prefix := basePath + "/"
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == basePath {
+			r2 := r.Clone(r.Context())
+			r2.URL.Path = "/"
+			if r2.URL.RawPath != "" {
+				r2.URL.RawPath = "/"
+			}
+			next.ServeHTTP(w, r2)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, prefix) {
+			r2 := r.Clone(r.Context())
+			r2.URL.Path = strings.TrimPrefix(r2.URL.Path, basePath)
+			if r2.URL.RawPath != "" && strings.HasPrefix(r2.URL.RawPath, prefix) {
+				r2.URL.RawPath = strings.TrimPrefix(r2.URL.RawPath, basePath)
+			}
+			next.ServeHTTP(w, r2)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (g *gateway) dynamicRealIPMiddleware(next http.Handler) http.Handler {
+	realIPNext := middleware.RealIP(next)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if g.isTrustProxy() {
+			realIPNext.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (g *gateway) ipBlockMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if g.svc.Instance != nil && g.svc.Instance.IsIPBlocked(clientIP(r)) {
+			writeError(w, model.ErrForbidden("Access denied by instance IP policy"))
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func accessLogMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+		next.ServeHTTP(ww, r)
+		status := ww.Status()
+		if status == 0 {
+			status = http.StatusOK
+		}
+		log.Printf("%s %s -> %d (%s)", r.Method, r.URL.RequestURI(), status, time.Since(start).Round(time.Microsecond))
+	})
 }
 
 func (g *gateway) recoverMiddleware(next http.Handler) http.Handler {
@@ -260,31 +383,37 @@ type rateShard struct {
 }
 
 type rateLimiter struct {
-	rps    float64
-	burst  float64
-	shards [rateLimitShards]rateShard
+	rpsBits   atomic.Uint64
+	burstBits atomic.Uint64
+	shards    [rateLimitShards]rateShard
 }
 
 func newRateLimiter(rps float64) *rateLimiter {
-	if rps <= 0 {
-		rps = 100
-	}
-	// Burst allows smooth SPA parallel fetches while capping sustained floods.
-	burst := math.Max(rps*2, 2)
-	if rps >= 20 {
-		burst = math.Max(burst, 50)
-	}
-	rl := &rateLimiter{
-		rps:   rps,
-		burst: burst,
-	}
+	rl := &rateLimiter{}
+	rl.SetRPS(rps)
 	for i := range rl.shards {
 		rl.shards[i].buckets = make(map[string]*tokenBucket, 64)
 	}
 	return rl
 }
 
+// SetRPS hot-updates the live rate limit RPS and burst capacity without restarting the server.
+func (rl *rateLimiter) SetRPS(rps float64) {
+	if rps <= 0 {
+		rps = 100
+	}
+	burst := math.Max(rps*2, 2)
+	if rps >= 20 {
+		burst = math.Max(burst, 50)
+	}
+	rl.rpsBits.Store(math.Float64bits(rps))
+	rl.burstBits.Store(math.Float64bits(burst))
+}
+
 func (rl *rateLimiter) allow(key string) bool {
+	rps := math.Float64frombits(rl.rpsBits.Load())
+	burst := math.Float64frombits(rl.burstBits.Load())
+
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(key))
 	shard := &rl.shards[h.Sum32()%rateLimitShards]
@@ -314,7 +443,7 @@ func (rl *rateLimiter) allow(key string) bool {
 	b, ok := shard.buckets[key]
 	if !ok {
 		shard.buckets[key] = &tokenBucket{
-			tokens:   rl.burst - 1,
+			tokens:   burst - 1,
 			lastSeen: now,
 		}
 		return true
@@ -322,7 +451,7 @@ func (rl *rateLimiter) allow(key string) bool {
 
 	elapsed := now.Sub(b.lastSeen).Seconds()
 	if elapsed > 0 {
-		b.tokens = math.Min(rl.burst, b.tokens+elapsed*rl.rps)
+		b.tokens = math.Min(burst, b.tokens+elapsed*rps)
 		b.lastSeen = now
 	}
 	if b.tokens < 1 {

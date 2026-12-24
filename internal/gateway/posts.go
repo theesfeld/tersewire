@@ -364,6 +364,11 @@ func (g *gateway) handleClearBookmarks(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *gateway) handleRecordViews(w http.ResponseWriter, r *http.Request) {
+	if g.svc.Instance != nil && !g.svc.Instance.Policies().EnableViewCounters {
+		writeJSON(w, http.StatusAccepted, recordViewsResponse{Accepted: 0})
+		return
+	}
+
 	var req recordViewsRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)

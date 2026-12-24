@@ -126,9 +126,67 @@ Single source of truth for REST (`/api/v1/*`), GraphQL (`/graphql`), Media (`/me
   "max_post_chars": 256,
   "max_media_per_post": 4,
   "bio_links_allowed": false,
-  "feed_order": "reverse_chronological"
+  "feed_order": "reverse_chronological",
+  "setup_completed": true,
+  "public_url": "https://wire.example.com",
+  "public_domain": "wire.example.com",
+  "base_path": "",
+  "registration_mode": "open",
+  "db_mode": "embedded_postgres",
+  "cache_mode": "embedded_redis",
+  "trust_proxy": true,
+  "auto_tls": false
 }
 ```
+*`registration_mode` enum: `open`, `invite_only`, `closed`.*
+
+### `SetupStatus`
+```json
+{
+  "setup_completed": false,
+  "setup_token_required": true,
+  "detected_origin": "http://localhost:8080",
+  "detected_host": "localhost:8080",
+  "instance_name": "Tersewire",
+  "public_url": "",
+  "public_domain": "",
+  "max_post_chars": 256,
+  "registration_mode": "open",
+  "trust_proxy": false,
+  "auto_tls": false,
+  "db_mode": "embedded_postgres",
+  "cache_mode": "embedded_redis"
+}
+```
+
+### `InviteCode`
+```json
+{
+  "code": "TW7K-9Q4M-X2HP",
+  "created_by": "1871520193847193600",
+  "note": "Founding cohort",
+  "max_uses": 5,
+  "use_count": 1,
+  "expires_at": "2027-01-01T00:00:00Z",
+  "revoked_at": null,
+  "created_at": "2026-12-23T23:58:00Z"
+}
+```
+
+### `AdminOverview`
+```json
+{
+  "total_users": 8,
+  "active_posts": 32,
+  "media_file_count": 24,
+  "media_disk_bytes": 184320,
+  "db_mode": "embedded_postgres",
+  "cache_mode": "embedded_redis",
+  "uptime_seconds": 3600,
+  "go_version": "go1.24.0"
+}
+```
+*Strictly operational telemetry only — zero user reach, impression, or engagement analytics.*
 
 ### `APIError`
 ```json
@@ -144,15 +202,20 @@ Single source of truth for REST (`/api/v1/*`), GraphQL (`/graphql`), Media (`/me
 | Code | HTTP Status | Description |
 |---|---|---|
 | `BIO_LINKS_FORBIDDEN` | `422` | Bio contains a URL, scheme, `www.`, or bare domain |
-| `POST_TOO_LONG` | `422` | Post body exceeds `max_post_chars` NFC grapheme clusters |
+| `POST_TOO_LONG` | `422` | Post body exceeds live `max_post_chars` NFC grapheme clusters |
 | `POST_EMPTY` | `422` | Post has no text, no media, and no `quote_of_id` |
 | `UNAUTHORIZED` | `401` | Missing, invalid, or expired session |
-| `FORBIDDEN` | `403` | Viewer lacks permission (e.g. deleting another user's post) |
-| `NOT_FOUND` | `404` | Target user, post, or media does not exist or is soft-deleted |
+| `FORBIDDEN` | `403` | Viewer lacks permission (e.g. non-superadmin calling `/admin/*` or deleting another user's post) |
+| `NOT_FOUND` | `404` | Target user, post, invite, or media does not exist or is soft-deleted |
 | `CONFLICT` | `409` | Duplicate handle, email, or idempotency conflict |
 | `RATE_LIMITED` | `429` | Per-IP or per-user rate limit exceeded |
 | `VALIDATION_ERROR` | `422` | Malformed request payload or invalid parameter |
 | `BLOCKED` | `403` | Bidirectional block prevents interaction |
+| `REGISTRATION_CLOSED` | `403` | Registration attempted while `registration_mode` is `closed` |
+| `INVALID_INVITE` | `422` | Missing, unknown, revoked, expired, or exhausted invite code in `invite_only` mode |
+| `SETUP_COMPLETED` | `409` | `/api/v1/setup/complete` called after initial setup already succeeded |
+| `INVALID_SETUP_TOKEN` | `403` | Invalid one-time setup token submitted to `/api/v1/setup/complete` |
+| `ACCOUNT_SUSPENDED` | `403` | Account has been suspended by the instance superadmin |
 | `INTERNAL_ERROR` | `500` | Unexpected server failure |
 
 ---
@@ -163,18 +226,73 @@ Single source of truth for REST (`/api/v1/*`), GraphQL (`/graphql`), Media (`/me
 - `GET /api/v1/health` → `200 { "status": "ok", "postgres": "ok", "redis": "ok" }`
 - `GET /api/v1/config` → `200 ServerConfig`
 
+### Guided First-Run Setup (`/api/v1/setup/*`)
+- `GET /api/v1/setup/status`
+  - Public first-run discovery endpoint. Returns `200 SetupStatus` with detected host/origin, storage engine modes, and whether setup has been completed.
+- `POST /api/v1/setup/complete`
+  - One-time endpoint creating the initial `superadmin` account, persisting live instance settings, permanently invalidating the setup token, optionally seeding starter demo content, and signing the superadmin in via `Set-Cookie: tersewire_session`.
+  - Body (`SetupCompleteRequest`):
+    ```json
+    {
+      "setup_token": "<one-time-token>",
+      "handle": "operator",
+      "email": "operator@example.com",
+      "password": "strong-password",
+      "display_name": "Instance Operator",
+      "instance_name": "Tersewire",
+      "public_url": "https://wire.example.com",
+      "public_domain": "wire.example.com",
+      "max_post_chars": 256,
+      "registration_mode": "open",
+      "trust_proxy": true,
+      "auto_tls": false,
+      "seed_demo": true
+    }
+    ```
+  - Responses:
+    - `201 { "user": User, "token": "<opaque>", "config": ServerConfig, "seeded"?: SeedSummary }`
+    - `403 INVALID_SETUP_TOKEN` on bad token
+    - `409 SETUP_COMPLETED` if setup was already completed
+
+### Superadmin Console (`/api/v1/admin/*`)
+*All `/api/v1/admin/*` endpoints require an authenticated session with internal `role = "superadmin"` (`401 UNAUTHORIZED` when unauthenticated, `403 FORBIDDEN` for standard users). `role` is strictly an internal authorization field and is omitted from public timelines/profiles.*
+
+- `GET /api/v1/admin/overview` *(Superadmin)*
+  - Response: `200 AdminOverview` (strictly operational counts, media disk usage, DB/cache modes, uptime, Go runtime version).
+- `PATCH /api/v1/admin/settings` *(Superadmin)*
+  - Body (partial `AdminSettingsPatch`): `{ "instance_name"?, "public_url"?, "public_domain"?, "max_post_chars"? (64..512), "registration_mode"? ("open"|"invite_only"|"closed"), "trust_proxy"?, "auto_tls"? }`
+  - Updates live runtime configuration immediately (including `max_post_chars` and `trust_proxy`) without restarting the server.
+  - Response: `200 { "settings": InstanceSettings, "config": ServerConfig }`
+- `GET /api/v1/admin/invites` *(Superadmin)*
+  - Response: `200 { "invites": InviteCode[] }`
+- `POST /api/v1/admin/invites` *(Superadmin)*
+  - Body: `{ "note"?: string, "max_uses"?: int (1..10000, default 1), "ttl_hours"?: int (0..8760, 0 = never expires) }`
+  - Response: `201 { "invite": InviteCode }`
+- `DELETE /api/v1/admin/invites/{code}` *(Superadmin)*
+  - Permanently revokes an invite code.
+  - Response: `204 No Content`
+- `GET /api/v1/admin/users?q=&limit=50` *(Superadmin)*
+  - Lists accounts ordered newest-first, optionally filtered by handle or display name (`limit` max `200`). Includes internal `role` (when `"superadmin"`) and `suspended_at`.
+  - Response: `200 { "users": User[] }`
+- `POST /api/v1/admin/users/{handle}/suspend` *(Superadmin)*
+  - Suspends a non-superadmin account, revokes all active sessions, and evicts cached profile state. Rejects suspending self or another superadmin.
+  - Response: `200 { "user": User }`
+- `POST /api/v1/admin/users/{handle}/restore` *(Superadmin)*
+  - Clears `suspended_at` on the target account and invalidates cached profile state.
+  - Response: `200 { "user": User }`
+
 ### Auth (Gizmoduck)
 - `POST /api/v1/auth/register`
-  - Body: `{ "handle": "ada", "email": "ada@tersewire.com", "password": "...", "display_name": "Ada Lovelace" }`
-  - Rules: `handle` `^[A-Za-z0-9_]{3,30}$`, `password` >= 8 chars, `display_name` 1..50 chars.
+  - Body: `{ "handle": "ada", "email": "ada@tersewire.com", "password": "...", "display_name": "Ada Lovelace", "invite_code"?: "..." }`
+  - Rules: `handle` `^[A-Za-z0-9_]{3,30}$`, `password` >= 8 chars, `display_name` 1..50 chars. Enforces live `registration_mode` (`closed` → `403 REGISTRATION_CLOSED`; `invite_only` → requires valid `invite_code` or returns `422 INVALID_INVITE`).
   - Response: `201 { "user": User, "token": "<opaque>" }` + sets `Set-Cookie: tersewire_session`
 - `POST /api/v1/auth/login`
-  - Body: `{ "identifier": "ada", "password": "..." }` (`identifier` accepts handle or email)
+  - Body: `{ "identifier": "ada", "password": "..." }` (`identifier` accepts handle or email; suspended accounts return `403 ACCOUNT_SUSPENDED`)
   - Response: `200 { "user": User, "token": "<opaque>" }` + sets session cookie
 - `POST /api/v1/auth/logout` *(Auth)*
   - Response: `204 No Content` + clears session cookie
-- `GET /api/v1/auth/me` *(Auth)*
-  - Response: `200 { "user": User }`
+- `GET /api/v1/auth/me`
+  - Response: `200 { "user": User }` when signed in (includes internal `"role": "superadmin"` only for superadmins), or `200 { "user": null }` when unauthenticated (avoids noisy `401` logs on guest loads).
 
 ### Users & Profiles (Gizmoduck)
 - `GET /api/v1/users/{handle}` → `200 { "user": User }`

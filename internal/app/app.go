@@ -13,9 +13,12 @@ import (
 	"github.com/theesfeld/tersewire/internal/engagement"
 	"github.com/theesfeld/tersewire/internal/flock"
 	"github.com/theesfeld/tersewire/internal/gizmoduck"
+	"github.com/theesfeld/tersewire/internal/instance"
 	"github.com/theesfeld/tersewire/internal/media"
 	"github.com/theesfeld/tersewire/internal/model"
 	"github.com/theesfeld/tersewire/internal/notifications"
+	"github.com/theesfeld/tersewire/internal/seed"
+	"github.com/theesfeld/tersewire/internal/selfhost"
 	"github.com/theesfeld/tersewire/internal/snowflake"
 	"github.com/theesfeld/tersewire/internal/storage"
 	"github.com/theesfeld/tersewire/internal/timeline"
@@ -23,13 +26,16 @@ import (
 )
 
 // App is the shared application container wiring PostgreSQL, Redis, Snowflake,
-// all domain services, lifecycle hooks, and background workers for both the
-// HTTP server (cmd/tersewire) and database seeder (cmd/seed).
+// live instance configuration, all domain services, lifecycle hooks, and
+// background workers for both the HTTP server (cmd/tersewire) and seeder (cmd/seed).
 type App struct {
 	Config        *config.Config
 	DB            *pgxpool.Pool
 	Redis         *redis.Client
 	Snowflake     *snowflake.Generator
+	Instance      *instance.Service
+	DBMode        string
+	CacheMode     string
 	Gizmoduck     *gizmoduck.Service
 	Flock         *flock.Service
 	Media         *media.Service
@@ -39,6 +45,8 @@ type App struct {
 	Timeline      *timeline.Service
 	Earlybird     *earlybird.Service
 
+	managedPG     *selfhost.ManagedPostgres
+	managedRedis  *selfhost.ManagedRedis
 	flusherCancel context.CancelFunc
 	flusherDone   <-chan struct{}
 	closeOnce     sync.Once
@@ -65,8 +73,10 @@ func (h *postLifecycleHook) OnPostDeleted(_ context.Context, post *model.Post) {
 	h.timeline.EnqueuePostDeleted(post.ID, post.AuthorID)
 }
 
-// New initializes storage pools, runs idempotent SQL migrations, instantiates
-// every domain service, wires hooks, and starts background workers.
+// New initializes storage engines (starting self-managed embedded PostgreSQL
+// and/or in-process Redis when external URLs are unset), runs idempotent SQL
+// migrations, instantiates every domain service, wires hooks, and starts
+// background workers.
 func New(ctx context.Context, cfg *config.Config) (*App, error) {
 	if cfg == nil {
 		var err error
@@ -76,36 +86,109 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 		}
 	}
 
-	db, err := storage.NewPostgresPool(ctx, cfg.DatabaseURL)
+	var (
+		managedPG    *selfhost.ManagedPostgres
+		managedRedis *selfhost.ManagedRedis
+		db           *pgxpool.Pool
+		rdb          *redis.Client
+	)
+
+	cleanup := func() {
+		if rdb != nil {
+			_ = rdb.Close()
+		}
+		if db != nil {
+			db.Close()
+		}
+		if managedRedis != nil {
+			_ = managedRedis.Close()
+		}
+		if managedPG != nil {
+			_ = managedPG.Close()
+		}
+	}
+
+	var (
+		dbDSN  string
+		dbMode string
+		err    error
+	)
+	if cfg.UseEmbeddedPostgres() {
+		managedPG, err = selfhost.StartPostgres(ctx, cfg.DataDir)
+		if err != nil {
+			cleanup()
+			return nil, fmt.Errorf("start embedded postgres: %w", err)
+		}
+		dbDSN = managedPG.DSN()
+		dbMode = "embedded_postgres"
+	} else {
+		dbDSN = cfg.DatabaseURL
+		dbMode = "external_postgres"
+	}
+
+	db, err = storage.NewPostgresPool(ctx, dbDSN)
 	if err != nil {
+		cleanup()
 		return nil, fmt.Errorf("connect postgres: %w", err)
 	}
 
-	rdb, err := storage.NewRedisClient(ctx, cfg.RedisURL)
+	var (
+		redisURL  string
+		cacheMode string
+	)
+	if cfg.UseEmbeddedRedis() {
+		managedRedis, err = selfhost.StartRedis(ctx)
+		if err != nil {
+			cleanup()
+			return nil, fmt.Errorf("start embedded redis: %w", err)
+		}
+		redisURL = managedRedis.URL()
+		cacheMode = "embedded_redis"
+	} else {
+		redisURL = cfg.RedisURL
+		cacheMode = "external_redis"
+	}
+
+	rdb, err = storage.NewRedisClient(ctx, redisURL)
 	if err != nil {
-		db.Close()
+		cleanup()
 		return nil, fmt.Errorf("connect redis: %w", err)
 	}
 
 	if err := storage.RunMigrations(ctx, db); err != nil {
-		_ = rdb.Close()
-		db.Close()
+		cleanup()
 		return nil, fmt.Errorf("run migrations: %w", err)
 	}
 
 	sf, err := snowflake.New(cfg.DatacenterID, cfg.WorkerID)
 	if err != nil {
-		_ = rdb.Close()
-		db.Close()
+		cleanup()
 		return nil, fmt.Errorf("init snowflake generator: %w", err)
 	}
 
 	mediaSvc, err := media.New(db, sf, cfg.MediaDir)
 	if err != nil {
-		_ = rdb.Close()
-		db.Close()
+		cleanup()
 		return nil, fmt.Errorf("init media service: %w", err)
 	}
+
+	instSvc, err := instance.New(
+		ctx,
+		db,
+		cfg.DataDir,
+		cfg.SetupToken,
+		dbMode,
+		cacheMode,
+		cfg.MediaDir,
+		cfg.PostMaxChars,
+		cfg.TrustProxy,
+	)
+	if err != nil {
+		cleanup()
+		return nil, fmt.Errorf("init instance service: %w", err)
+	}
+	instSvc.SetRedis(rdb)
+	instSvc.SetSnowflake(sf)
 
 	gizmoSvc := gizmoduck.New(db, rdb, sf, cfg)
 	flockSvc := flock.New(db, rdb)
@@ -115,11 +198,14 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 	timelineSvc := timeline.New(db, rdb, flockSvc, tweetSvc, cfg)
 	earlybirdSvc := earlybird.New(db, rdb, flockSvc, tweetSvc)
 
-	// Wire cross-service dependencies and lifecycle hooks.
+	// Wire cross-service dependencies, live policy checkers, and lifecycle hooks.
 	notifSvc.SetDependencies(gizmoSvc, tweetSvc, flockSvc)
 	tweetSvc.SetNotifyHook(notifSvc)
 	engageSvc.SetNotifyHook(notifSvc)
 	tweetSvc.SetPostHook(&postLifecycleHook{timeline: timelineSvc})
+	tweetSvc.SetMaxCharsFunc(instSvc.MaxPostChars)
+	tweetSvc.SetPolicyChecker(instSvc)
+	gizmoSvc.SetPolicyChecker(instSvc)
 
 	// Start write-behind view counter flusher on a dedicated background context.
 	flusherCtx, flusherCancel := context.WithCancel(context.Background())
@@ -130,6 +216,9 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 		DB:            db,
 		Redis:         rdb,
 		Snowflake:     sf,
+		Instance:      instSvc,
+		DBMode:        dbMode,
+		CacheMode:     cacheMode,
 		Gizmoduck:     gizmoSvc,
 		Flock:         flockSvc,
 		Media:         mediaSvc,
@@ -138,14 +227,36 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 		Engagement:    engageSvc,
 		Timeline:      timelineSvc,
 		Earlybird:     earlybirdSvc,
+		managedPG:     managedPG,
+		managedRedis:  managedRedis,
 		flusherCancel: flusherCancel,
 		flusherDone:   flusherDone,
 	}, nil
 }
 
+// SeedDeps returns the domain service bundle required by internal/seed.Run.
+func (a *App) SeedDeps() seed.Deps {
+	mediaDir := ""
+	if a.Config != nil {
+		mediaDir = a.Config.MediaDir
+	}
+	return seed.Deps{
+		DB:            a.DB,
+		Redis:         a.Redis,
+		Gizmoduck:     a.Gizmoduck,
+		Flock:         a.Flock,
+		Media:         a.Media,
+		Tweetypie:     a.Tweetypie,
+		Engagement:    a.Engagement,
+		Timeline:      a.Timeline,
+		Notifications: a.Notifications,
+		MediaDir:      mediaDir,
+	}
+}
+
 // Close drains background timeline fan-out workers and the engagement view
-// counter flusher before closing Redis and PostgreSQL connections. Safe to call
-// multiple times.
+// counter flusher before closing Redis, PostgreSQL pools, and any self-managed
+// embedded storage processes. Safe to call multiple times.
 func (a *App) Close(ctx context.Context) error {
 	if a == nil {
 		return nil
@@ -184,6 +295,18 @@ func (a *App) Close(ctx context.Context) error {
 		}
 		if a.DB != nil {
 			a.DB.Close()
+		}
+
+		// Stop any self-managed embedded Redis and PostgreSQL engines cleanly.
+		if a.managedRedis != nil {
+			if err := a.managedRedis.Close(); err != nil && closeErr == nil {
+				closeErr = err
+			}
+		}
+		if a.managedPG != nil {
+			if err := a.managedPG.Close(); err != nil && closeErr == nil {
+				closeErr = err
+			}
 		}
 	})
 

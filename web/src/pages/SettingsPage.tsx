@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { api, isAPIError } from '../api/client';
 import {
   ArrowLeftIcon,
   BlockIcon,
+  ChevronRightIcon,
   DisplayIcon,
   LogoutIcon,
   MuteIcon,
+  SettingsIcon,
 } from '../components/Icons';
 import { UserRowSkeletonList } from '../components/Skeleton';
 import { UserRow } from '../components/UserRow';
@@ -321,6 +323,81 @@ export function SettingsPage() {
         )}
       </section>
 
+      {/* Staff Control Plane: Superadmin Console or Moderator Queue */}
+      {currentUser?.role === 'superadmin' && (
+        <section
+          aria-labelledby="tw-settings-admin"
+          className="border-b border-[var(--border-primary)] px-4 py-5"
+        >
+          <h2
+            id="tw-settings-admin"
+            className="m-0 text-[18px] font-extrabold leading-6 text-[var(--text-primary)]"
+          >
+            Instance Administration
+          </h2>
+          <p className="mb-0 mt-1 text-[14px] leading-5 text-[var(--text-secondary)]">
+            Manage policies, welcome screen, TLS/proxy configs, invites, moderation, accounts, and audit logs.
+          </p>
+
+          <Link
+            to="/admin"
+            className="mt-4 flex items-center justify-between gap-4 rounded-[16px] border border-[var(--border-primary)] bg-[var(--bg-secondary)] px-4 py-3.5 transition-colors hover:border-[var(--accent)] hover:bg-[var(--bg-hover)]"
+          >
+            <div className="flex min-w-0 items-center gap-3">
+              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[var(--accent-tint)] text-[var(--accent)]">
+                <SettingsIcon size={20} />
+              </span>
+              <div className="min-w-0">
+                <div className="truncate text-[15px] font-bold leading-5 text-[var(--text-primary)]">
+                  Open Superadmin Console
+                </div>
+                <div className="truncate text-[13px] leading-4 text-[var(--text-secondary)]">
+                  Overview · Identity · Network · Content · Moderation · Accounts · Audit
+                </div>
+              </div>
+            </div>
+            <ChevronRightIcon size={20} className="shrink-0 text-[var(--text-secondary)]" />
+          </Link>
+        </section>
+      )}
+
+      {currentUser?.role === 'moderator' && (
+        <section
+          aria-labelledby="tw-settings-moderation"
+          className="border-b border-[var(--border-primary)] px-4 py-5"
+        >
+          <h2
+            id="tw-settings-moderation"
+            className="m-0 text-[18px] font-extrabold leading-6 text-[var(--text-primary)]"
+          >
+            Moderation Queue
+          </h2>
+          <p className="mb-0 mt-1 text-[14px] leading-5 text-[var(--text-secondary)]">
+            Review open user reports and take audited moderation actions.
+          </p>
+
+          <Link
+            to="/admin"
+            className="mt-4 flex items-center justify-between gap-4 rounded-[16px] border border-[var(--border-primary)] bg-[var(--bg-secondary)] px-4 py-3.5 transition-colors hover:border-[var(--accent)] hover:bg-[var(--bg-hover)]"
+          >
+            <div className="flex min-w-0 items-center gap-3">
+              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[var(--accent-tint)] text-[var(--accent)]">
+                <SettingsIcon size={20} />
+              </span>
+              <div className="min-w-0">
+                <div className="truncate text-[15px] font-bold leading-5 text-[var(--text-primary)]">
+                  Open Moderation Queue
+                </div>
+                <div className="truncate text-[13px] leading-4 text-[var(--text-secondary)]">
+                  Review reported posts and accounts
+                </div>
+              </div>
+            </div>
+            <ChevronRightIcon size={20} className="shrink-0 text-[var(--text-secondary)]" />
+          </Link>
+        </section>
+      )}
+
       {/* 4. Account & Guarantees Card */}
       <section aria-labelledby="tw-settings-guarantees" className="px-4 py-5">
         <h2
@@ -361,6 +438,23 @@ export function SettingsPage() {
             <dd className="m-0 font-bold text-[var(--text-primary)]">None</dd>
           </div>
         </dl>
+
+        {config.has_rules && (
+          <Link
+            to="/rules"
+            className="mt-4 flex items-center justify-between gap-4 rounded-[16px] border border-[var(--border-primary)] bg-[var(--bg-secondary)] px-4 py-3.5 transition-colors hover:border-[var(--accent)] hover:bg-[var(--bg-hover)]"
+          >
+            <div className="min-w-0">
+              <div className="truncate text-[15px] font-bold leading-5 text-[var(--text-primary)]">
+                Instance Rules
+              </div>
+              <div className="truncate text-[13px] leading-4 text-[var(--text-secondary)]">
+                Read community rules and operator guidelines for {config.name}
+              </div>
+            </div>
+            <ChevronRightIcon size={20} className="shrink-0 text-[var(--text-secondary)]" />
+          </Link>
+        )}
 
         {/* Session Control */}
         <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-[16px] border border-[var(--border-primary)] px-4 py-3.5">

@@ -53,3 +53,56 @@ func TestSnowflakeIDStringJSONSerialization(t *testing.T) {
 		t.Fatalf("roundtrip mismatch: %+v", decoded)
 	}
 }
+
+func TestUserRoleAndInviteCodeSerialization(t *testing.T) {
+	now := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
+
+	normalUser := &User{ID: 101, Handle: "alice", DisplayName: "Alice", CreatedAt: now}
+	rawNormal, err := json.Marshal(normalUser)
+	if err != nil {
+		t.Fatalf("marshal normal user: %v", err)
+	}
+	if strings.Contains(string(rawNormal), `"role"`) || strings.Contains(string(rawNormal), `"suspended_at"`) {
+		t.Fatalf("normal user JSON must omit role and suspended_at, got: %s", string(rawNormal))
+	}
+
+	adminUser := &User{
+		ID:          102,
+		Handle:      "rootadmin",
+		DisplayName: "Root Admin",
+		CreatedAt:   now,
+		Role:        RoleSuperadmin,
+		SuspendedAt: &now,
+	}
+	if !adminUser.IsSuperadmin() || !adminUser.IsSuspended() {
+		t.Fatalf("expected IsSuperadmin and IsSuspended true for %+v", adminUser)
+	}
+	pub := adminUser.PublicCopy()
+	if pub.IsSuperadmin() || pub.IsSuspended() {
+		t.Fatalf("PublicCopy must strip role and suspended_at, got %+v", pub)
+	}
+	rawPub, err := json.Marshal(pub)
+	if err != nil {
+		t.Fatalf("marshal public copy: %v", err)
+	}
+	if strings.Contains(string(rawPub), `"role"`) || strings.Contains(string(rawPub), `"suspended_at"`) {
+		t.Fatalf("PublicCopy JSON must omit role and suspended_at, got: %s", string(rawPub))
+	}
+
+	inv := InviteCode{
+		Code:      "TW-ABCD-EFGH",
+		CreatedBy: 1871520193847193600,
+		Note:      "Early beta",
+		MaxUses:   5,
+		UseCount:  1,
+		CreatedAt: now,
+	}
+	rawInv, err := json.Marshal(inv)
+	if err != nil {
+		t.Fatalf("marshal invite: %v", err)
+	}
+	if !strings.Contains(string(rawInv), `"created_by":"1871520193847193600"`) {
+		t.Fatalf("expected created_by as JSON string, got: %s", string(rawInv))
+	}
+}
+

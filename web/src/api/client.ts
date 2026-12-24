@@ -2,17 +2,39 @@ import type {
   APIError,
   APIErrorCode,
   ActiveTag,
+  AdminConfigExport,
+  AdminOverview,
+  AdminSettingsPatch,
+  AuditLogEntry,
+  CacheTestResponse,
+  CreateInviteDTO,
   CreatePostRequest,
+  CreateReportDTO,
   CursorPage,
+  DBTestResponse,
+  InstanceSettings,
+  InviteCode,
   LoginRequest,
+  MaintenanceAction,
+  MaintenanceResult,
   Media,
   NotificationPage,
   Post,
+  RegisterDTO,
+  Report,
+  ReportStatus,
+  ResolveReportDTO,
+  RulesResponse,
+  SMTPTestRequest,
+  SMTPTestResponse,
   ServerConfig,
-  SignupRequest,
+  SetupCompleteDTO,
+  SetupCompleteResponse,
+  SetupStatus,
   ThreadResponse,
   UpdateProfileRequest,
   User,
+  UserRole,
 } from '../types/api';
 
 export type ProfileTab = 'posts' | 'replies' | 'media' | 'likes';
@@ -22,6 +44,7 @@ export interface HealthResponse {
   status: string;
   postgres: string;
   redis: string;
+  bootstrap_mode?: boolean;
 }
 
 export interface AuthResponse {
@@ -63,6 +86,10 @@ export interface RecordViewsResponse {
 
 export interface UnreadCountResponse {
   unread_count: number;
+}
+
+export interface ForceLogoutResponse {
+  revoked_sessions: number;
 }
 
 /**
@@ -121,15 +148,17 @@ interface RequestOptions {
   method?: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
   body?: unknown;
   formData?: FormData;
+  headers?: Record<string, string>;
   signal?: AbortSignal;
   keepalive?: boolean;
 }
 
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const { method = 'GET', body, formData, signal, keepalive } = options;
+  const { method = 'GET', body, formData, headers: extraHeaders, signal, keepalive } = options;
 
   const headers: Record<string, string> = {
     Accept: 'application/json',
+    ...extraHeaders,
   };
 
   let fetchBody: BodyInit | undefined;
@@ -189,7 +218,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
 }
 
 /* ============================================================================
- * Health & Config
+ * Health, Config & Public Instance Rules
  * ============================================================================ */
 
 export function getConfig(signal?: AbortSignal): Promise<ServerConfig> {
@@ -200,12 +229,36 @@ export function getHealth(signal?: AbortSignal): Promise<HealthResponse> {
   return request<HealthResponse>('/health', { signal });
 }
 
+export function getRules(signal?: AbortSignal): Promise<RulesResponse> {
+  return request<RulesResponse>('/rules', { signal });
+}
+
+/* ============================================================================
+ * Moderation Reports (Authenticated Users)
+ * ============================================================================ */
+
+export function createReport(dto: CreateReportDTO): Promise<{ report: Report }> {
+  return request<{ report: Report }>('/reports', {
+    method: 'POST',
+    body: dto,
+  });
+}
+
 /* ============================================================================
  * Auth (Gizmoduck)
  * ============================================================================ */
 
-export function register(dto: SignupRequest): Promise<AuthResponse> {
-  return request<AuthResponse>('/auth/register', { method: 'POST', body: dto });
+export function register(dto: RegisterDTO): Promise<AuthResponse> {
+  const payload: RegisterDTO = {
+    handle: dto.handle,
+    display_name: dto.display_name,
+    email: dto.email,
+    password: dto.password,
+  };
+  if (dto.invite_code && dto.invite_code.trim() !== '') {
+    payload.invite_code = dto.invite_code.trim();
+  }
+  return request<AuthResponse>('/auth/register', { method: 'POST', body: payload });
 }
 
 export function login(dto: LoginRequest): Promise<AuthResponse> {
@@ -216,8 +269,16 @@ export function logout(): Promise<void> {
   return request<void>('/auth/logout', { method: 'POST' });
 }
 
-export function getMe(signal?: AbortSignal): Promise<{ user: User }> {
-  return request<{ user: User }>('/auth/me', { signal });
+export async function getMe(signal?: AbortSignal): Promise<User | null> {
+  try {
+    const res = await request<{ user: User | null }>('/auth/me', { signal });
+    return res?.user ?? null;
+  } catch (err) {
+    if (isAPIError(err) && err.status === 401) {
+      return null;
+    }
+    throw err;
+  }
 }
 
 /* ============================================================================
@@ -499,12 +560,182 @@ export function markNotificationsRead(maxId?: string): Promise<UnreadCountRespon
   });
 }
 
+/* ============================================================================
+ * Guided First-Run Setup & Pre-Boot Storage Probes
+ * ============================================================================ */
+
+export function getSetupStatus(signal?: AbortSignal): Promise<SetupStatus> {
+  return request<SetupStatus>('/setup/status', { signal });
+}
+
+export function testSetupDB(databaseUrl: string, setupToken?: string): Promise<DBTestResponse> {
+  const trimmedToken = setupToken?.trim();
+  return request<DBTestResponse>('/setup/test-db', {
+    method: 'POST',
+    body: {
+      database_url: databaseUrl,
+      ...(trimmedToken ? { setup_token: trimmedToken } : {}),
+    },
+    headers: trimmedToken ? { 'X-Setup-Token': trimmedToken } : undefined,
+  });
+}
+
+export function testSetupCache(redisUrl: string, setupToken?: string): Promise<CacheTestResponse> {
+  const trimmedToken = setupToken?.trim();
+  return request<CacheTestResponse>('/setup/test-cache', {
+    method: 'POST',
+    body: {
+      redis_url: redisUrl,
+      ...(trimmedToken ? { setup_token: trimmedToken } : {}),
+    },
+    headers: trimmedToken ? { 'X-Setup-Token': trimmedToken } : undefined,
+  });
+}
+
+export function completeSetup(dto: SetupCompleteDTO): Promise<SetupCompleteResponse> {
+  return request<SetupCompleteResponse>('/setup/complete', {
+    method: 'POST',
+    body: dto,
+  });
+}
+
+/* ============================================================================
+ * Superadmin & Moderation Control Plane (Operational Only)
+ * ============================================================================ */
+
+export function getAdminOverview(signal?: AbortSignal): Promise<AdminOverview> {
+  return request<AdminOverview>('/admin/overview', { signal });
+}
+
+export function getAdminSettings(
+  signal?: AbortSignal,
+): Promise<{ settings: InstanceSettings; config: ServerConfig }> {
+  return request<{ settings: InstanceSettings; config: ServerConfig }>('/admin/settings', {
+    signal,
+  });
+}
+
+export function updateAdminSettings(
+  patch: AdminSettingsPatch,
+): Promise<{ settings: InstanceSettings; config: ServerConfig }> {
+  return request<{ settings: InstanceSettings; config: ServerConfig }>('/admin/settings', {
+    method: 'PATCH',
+    body: patch,
+  });
+}
+
+export function testAdminSMTP(dto: SMTPTestRequest): Promise<SMTPTestResponse> {
+  return request<SMTPTestResponse>('/admin/test-smtp', {
+    method: 'POST',
+    body: dto,
+  });
+}
+
+export function listInvites(signal?: AbortSignal): Promise<{ invites: InviteCode[] }> {
+  return request<{ invites: InviteCode[] }>('/admin/invites', { signal });
+}
+
+export function createInvite(dto: CreateInviteDTO): Promise<{ invite: InviteCode }> {
+  return request<{ invite: InviteCode }>('/admin/invites', {
+    method: 'POST',
+    body: dto,
+  });
+}
+
+export function revokeInvite(code: string): Promise<void> {
+  return request<void>(`/admin/invites/${encodeURIComponent(code)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function listAdminUsers(
+  q?: string,
+  limit?: number,
+  signal?: AbortSignal,
+): Promise<{ users: User[] }> {
+  const qs = buildQuery({ q, limit });
+  return request<{ users: User[] }>(`/admin/users${qs}`, { signal });
+}
+
+export function suspendUser(handle: string): Promise<{ user: User }> {
+  return request<{ user: User }>(`/admin/users/${encodeURIComponent(handle)}/suspend`, {
+    method: 'POST',
+  });
+}
+
+export function restoreUser(handle: string): Promise<{ user: User }> {
+  return request<{ user: User }>(`/admin/users/${encodeURIComponent(handle)}/restore`, {
+    method: 'POST',
+  });
+}
+
+export function setUserRole(handle: string, role: UserRole): Promise<{ user: User }> {
+  return request<{ user: User }>(`/admin/users/${encodeURIComponent(handle)}/role`, {
+    method: 'POST',
+    body: { role },
+  });
+}
+
+export function forceLogoutUser(handle: string): Promise<ForceLogoutResponse> {
+  return request<ForceLogoutResponse>(`/admin/users/${encodeURIComponent(handle)}/force-logout`, {
+    method: 'POST',
+  });
+}
+
+export function deleteAdminUser(handle: string): Promise<void> {
+  return request<void>(`/admin/users/${encodeURIComponent(handle)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function listAdminReports(
+  status?: ReportStatus | 'all',
+  cursor?: string,
+  limit?: number,
+  signal?: AbortSignal,
+): Promise<CursorPage<Report>> {
+  const qs = buildQuery({ status, cursor, limit });
+  return request<CursorPage<Report>>(`/admin/reports${qs}`, { signal });
+}
+
+export function resolveAdminReport(
+  id: string,
+  dto: ResolveReportDTO,
+): Promise<{ report: Report }> {
+  return request<{ report: Report }>(`/admin/reports/${encodeURIComponent(id)}/resolve`, {
+    method: 'POST',
+    body: dto,
+  });
+}
+
+export function runMaintenance(action: MaintenanceAction): Promise<MaintenanceResult> {
+  return request<MaintenanceResult>(`/admin/maintenance/${encodeURIComponent(action)}`, {
+    method: 'POST',
+  });
+}
+
+export function exportAdminConfig(signal?: AbortSignal): Promise<AdminConfigExport> {
+  return request<AdminConfigExport>('/admin/export-config', { signal });
+}
+
+export function listAuditLogs(
+  action?: string,
+  cursor?: string,
+  limit?: number,
+  signal?: AbortSignal,
+): Promise<CursorPage<AuditLogEntry>> {
+  const qs = buildQuery({ action, cursor, limit });
+  return request<CursorPage<AuditLogEntry>>(`/admin/audit-logs${qs}`, { signal });
+}
+
 /**
  * Grouped API client export for ergonomic `api.<method>(...)` usage.
  */
 export const api = {
   getConfig,
   getHealth,
+  getRules,
+  createReport,
   register,
   login,
   logout,
@@ -543,4 +774,26 @@ export const api = {
   getNotifications,
   getUnreadNotificationCount,
   markNotificationsRead,
+  getSetupStatus,
+  testSetupDB,
+  testSetupCache,
+  completeSetup,
+  getAdminOverview,
+  getAdminSettings,
+  updateAdminSettings,
+  testAdminSMTP,
+  listInvites,
+  createInvite,
+  revokeInvite,
+  listAdminUsers,
+  suspendUser,
+  restoreUser,
+  setUserRole,
+  forceLogoutUser,
+  deleteAdminUser,
+  listAdminReports,
+  resolveAdminReport,
+  runMaintenance,
+  exportAdminConfig,
+  listAuditLogs,
 } as const;

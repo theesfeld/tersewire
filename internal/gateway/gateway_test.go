@@ -28,9 +28,12 @@ import (
 	"github.com/theesfeld/tersewire/internal/engagement"
 	"github.com/theesfeld/tersewire/internal/flock"
 	"github.com/theesfeld/tersewire/internal/gizmoduck"
+	"github.com/theesfeld/tersewire/internal/instance"
 	"github.com/theesfeld/tersewire/internal/media"
 	"github.com/theesfeld/tersewire/internal/model"
 	"github.com/theesfeld/tersewire/internal/notifications"
+	"github.com/theesfeld/tersewire/internal/seed"
+	"github.com/theesfeld/tersewire/internal/selfhost"
 	"github.com/theesfeld/tersewire/internal/snowflake"
 	"github.com/theesfeld/tersewire/internal/storage"
 	"github.com/theesfeld/tersewire/internal/timeline"
@@ -74,6 +77,12 @@ func setupTestEnv(t *testing.T, rps float64) *testEnv {
 	cfg, err := config.Load()
 	if err != nil {
 		t.Fatalf("config.Load: %v", err)
+	}
+	if cfg.DatabaseURL == "" {
+		cfg.DatabaseURL = config.DefaultPostgresURL
+	}
+	if cfg.RedisURL == "" {
+		cfg.RedisURL = config.DefaultRedisURL
 	}
 	if rps > 0 {
 		cfg.RateLimitRPS = rps
@@ -381,16 +390,24 @@ func TestGatewayEndToEnd(t *testing.T) {
 	carol, carolTok, _ := env.registerUser("carol", "Carol Net")
 
 	t.Run("AuthAndProfileBioLinks", func(t *testing.T) {
-		// Unauthenticated /auth/me -> 401 UNAUTHORIZED
+		// Unauthenticated /auth/me -> 200 {"user": null} (no noisy 401 on guest page load)
 		resp, data := env.doJSON(http.MethodGet, "/api/v1/auth/me", nil, "")
-		if resp.StatusCode != http.StatusUnauthorized {
-			t.Fatalf("expected 401 on unauth /auth/me, got %d: %s", resp.StatusCode, string(data))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 on unauth /auth/me, got %d: %s", resp.StatusCode, string(data))
+		}
+		var unauthMe userResponse
+		if err := json.Unmarshal(data, &unauthMe); err != nil || unauthMe.User != nil {
+			t.Fatalf("expected {\"user\": null} on unauth /auth/me, got %s", string(data))
 		}
 
 		// Cookie auth works on /auth/me
 		resp, data = env.doJSON(http.MethodGet, "/api/v1/auth/me", nil, "", aliceCookie)
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("expected 200 on cookie /auth/me, got %d: %s", resp.StatusCode, string(data))
+		}
+		var cookieMe userResponse
+		if err := json.Unmarshal(data, &cookieMe); err != nil || cookieMe.User == nil || cookieMe.User.Handle != alice.Handle {
+			t.Fatalf("expected @%s on cookie /auth/me, got %s", alice.Handle, string(data))
 		}
 
 		// Login by handle & logout
@@ -407,10 +424,14 @@ func TestGatewayEndToEnd(t *testing.T) {
 		if logoutResp.StatusCode != http.StatusNoContent {
 			t.Fatalf("expected 204 on logout, got %d", logoutResp.StatusCode)
 		}
-		// Revoked token is rejected
-		afterLogout, _ := env.doJSON(http.MethodGet, "/api/v1/auth/me", nil, loginOut.Token)
-		if afterLogout.StatusCode != http.StatusUnauthorized {
-			t.Fatalf("expected 401 after logout, got %d", afterLogout.StatusCode)
+		// Revoked token is treated as unauthenticated -> 200 {"user": null}
+		afterLogout, afterLogoutData := env.doJSON(http.MethodGet, "/api/v1/auth/me", nil, loginOut.Token)
+		if afterLogout.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 after logout, got %d: %s", afterLogout.StatusCode, string(afterLogoutData))
+		}
+		var postLogoutMe userResponse
+		if err := json.Unmarshal(afterLogoutData, &postLogoutMe); err != nil || postLogoutMe.User != nil {
+			t.Fatalf("expected {\"user\": null} after logout, got %s", string(afterLogoutData))
 		}
 
 		// Bio with link -> 422 BIO_LINKS_FORBIDDEN
@@ -1256,3 +1277,606 @@ func TestTrustProxyRealIPGating(t *testing.T) {
 		}
 	}
 }
+
+func setupIsolatedInstanceEnv(t *testing.T, basePath string) (*testEnv, *instance.Service, string) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	dbURL := strings.TrimSpace(os.Getenv("DATABASE_URL"))
+	if dbURL == "" {
+		dbURL = config.DefaultPostgresURL
+	}
+
+	adminPool, err := storage.NewPostgresPool(ctx, dbURL)
+	if err != nil {
+		t.Fatalf("connect admin postgres: %v", err)
+	}
+	schema := fmt.Sprintf("test_gw_setup_%d", time.Now().UnixNano())
+	if _, err := adminPool.Exec(ctx, fmt.Sprintf("CREATE SCHEMA %s", schema)); err != nil {
+		adminPool.Close()
+		t.Fatalf("create isolated schema %s: %v", schema, err)
+	}
+	_, _ = adminPool.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS pg_trgm`)
+	adminPool.Close()
+
+	poolCfg, err := pgxpool.ParseConfig(dbURL)
+	if err != nil {
+		t.Fatalf("parse db url: %v", err)
+	}
+	if poolCfg.ConnConfig.RuntimeParams == nil {
+		poolCfg.ConnConfig.RuntimeParams = map[string]string{}
+	}
+	poolCfg.ConnConfig.RuntimeParams["search_path"] = schema + ",public"
+	poolCfg.MaxConns = 12
+
+	db, err := pgxpool.NewWithConfig(ctx, poolCfg)
+	if err != nil {
+		t.Fatalf("open isolated pool: %v", err)
+	}
+	if err := storage.RunMigrations(ctx, db); err != nil {
+		db.Close()
+		t.Fatalf("RunMigrations in %s: %v", schema, err)
+	}
+
+	managedRedis, err := selfhost.StartRedis(ctx)
+	if err != nil {
+		db.Close()
+		t.Fatalf("StartRedis: %v", err)
+	}
+	rdb, err := storage.NewRedisClient(ctx, managedRedis.URL())
+	if err != nil {
+		_ = managedRedis.Close()
+		db.Close()
+		t.Fatalf("NewRedisClient: %v", err)
+	}
+
+	dataDir := t.TempDir()
+	mediaDir := filepath.Join(dataDir, "media")
+	spaDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(spaDir, "index.html"), []byte("<!doctype html><html><body>Setup Test SPA</body></html>"), 0o644)
+
+	cfg := &config.Config{
+		Port:                     8080,
+		DataDir:                  dataDir,
+		MediaDir:                 mediaDir,
+		StaticDir:                spaDir,
+		BasePath:                 basePath,
+		PostMaxChars:             256,
+		MaxMediaPerPost:          4,
+		FanoutCelebrityThreshold: 500,
+		SessionTTL:               24 * time.Hour,
+		RateLimitRPS:             500,
+		AccessLog:                false,
+	}
+
+	sf, err := snowflake.New(1, 9)
+	if err != nil {
+		t.Fatalf("snowflake.New: %v", err)
+	}
+	instSvc, err := instance.New(ctx, db, dataDir, "", "external_postgres", "embedded_redis", mediaDir, cfg.PostMaxChars, false)
+	if err != nil {
+		t.Fatalf("instance.New: %v", err)
+	}
+	instSvc.SetRedis(rdb)
+
+	gizmSvc := gizmoduck.New(db, rdb, sf, cfg)
+	flockSvc := flock.New(db, rdb)
+	mediaSvc, err := media.New(db, sf, mediaDir)
+	if err != nil {
+		t.Fatalf("media.New: %v", err)
+	}
+	notifSvc := notifications.New(db, rdb, sf)
+	tpSvc := tweetypie.New(db, rdb, sf, cfg, gizmSvc, flockSvc, mediaSvc, nil, notifSvc)
+	tpSvc.SetMaxCharsFunc(instSvc.MaxPostChars)
+	engSvc := engagement.New(db, rdb, flockSvc, notifSvc)
+	tlSvc := timeline.New(db, rdb, flockSvc, tpSvc, cfg)
+	ebSvc := earlybird.New(db, rdb, flockSvc, tpSvc)
+
+	tpSvc.SetPostHook(timelinePostHook{tl: tlSvc})
+	notifSvc.SetDependencies(gizmSvc, tpSvc, flockSvc)
+
+	var seedCalled bool
+	svc := Services{
+		Config:   cfg,
+		DB:       db,
+		Redis:    rdb,
+		Instance: instSvc,
+		SeedFunc: func(_ context.Context) (*seed.Summary, error) {
+			seedCalled = true
+			return &seed.Summary{UsersCreated: 8, PostsCreated: 32, DemoPassword: seed.DemoPassword}, nil
+		},
+		Gizmoduck:     gizmSvc,
+		Flock:         flockSvc,
+		Media:         mediaSvc,
+		Notifications: notifSvc,
+		Tweetypie:     tpSvc,
+		Engagement:    engSvc,
+		Timeline:      tlSvc,
+		Earlybird:     ebSvc,
+	}
+	_ = seedCalled
+
+	handler := New(svc)
+	srv := httptest.NewServer(handler)
+
+	env := &testEnv{
+		t:        t,
+		db:       db,
+		rdb:      rdb,
+		cfg:      cfg,
+		svc:      svc,
+		handler:  handler,
+		server:   srv,
+		prefix:   "setupgw",
+		mediaDir: mediaDir,
+		spaDir:   spaDir,
+	}
+
+	t.Cleanup(func() {
+		srv.Close()
+		tlSvc.Close()
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cleanCancel()
+		_, _ = db.Exec(cleanCtx, fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", schema))
+		_ = rdb.Close()
+		_ = managedRedis.Close()
+		db.Close()
+	})
+
+	return env, instSvc, instSvc.SetupToken()
+}
+
+func TestSetupAdminRegistrationAndHotReload(t *testing.T) {
+	env, instSvc, setupToken := setupIsolatedInstanceEnv(t, "")
+
+	// 1. Before setup: /api/v1/setup/status reports incomplete & token required,
+	// /api/v1/config reflects setup_completed=false, and /api/v1/auth/register is blocked (409).
+	statusResp, statusData := env.doJSON(http.MethodGet, "/api/v1/setup/status", nil, "")
+	if statusResp.StatusCode != http.StatusOK {
+		t.Fatalf("setup/status failed (%d): %s", statusResp.StatusCode, string(statusData))
+	}
+	var st model.SetupStatus
+	if err := json.Unmarshal(statusData, &st); err != nil {
+		t.Fatalf("unmarshal setup/status: %v", err)
+	}
+	if st.SetupCompleted || !st.SetupTokenRequired || st.DBMode != "external_postgres" || st.CacheMode != "embedded_redis" {
+		t.Fatalf("unexpected initial setup status: %+v", st)
+	}
+	if st.DetectedOrigin == "" || st.DetectedHost == "" {
+		t.Fatalf("expected detected_origin and detected_host, got %+v", st)
+	}
+
+	cfgResp, cfgData := env.doJSON(http.MethodGet, "/api/v1/config", nil, "")
+	if cfgResp.StatusCode != http.StatusOK {
+		t.Fatalf("config failed (%d): %s", cfgResp.StatusCode, string(cfgData))
+	}
+	var sc model.ServerConfig
+	_ = json.Unmarshal(cfgData, &sc)
+	if sc.SetupCompleted {
+		t.Fatalf("expected setup_completed=false in /api/v1/config before setup, got %+v", sc)
+	}
+
+	preRegResp, preRegData := env.doJSON(http.MethodPost, "/api/v1/auth/register", map[string]string{
+		"handle":       "earlybird",
+		"email":        "early@tersewire.local",
+		"password":     "strong-pass-2026!",
+		"display_name": "Early User",
+	}, "")
+	if preRegResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 on register before setup, got %d: %s", preRegResp.StatusCode, string(preRegData))
+	}
+
+	// 2. Bad setup token -> 403 INVALID_SETUP_TOKEN
+	badTokResp, badTokData := env.doJSON(http.MethodPost, "/api/v1/setup/complete", map[string]any{
+		"setup_token":  "wrong-token",
+		"handle":       "founder",
+		"email":        "founder@tersewire.local",
+		"password":     "super-secure-2026!",
+		"display_name": "Founder Admin",
+	}, "")
+	if badTokResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on bad setup token, got %d: %s", badTokResp.StatusCode, string(badTokData))
+	}
+	var apiErr model.APIError
+	if err := json.Unmarshal(badTokData, &apiErr); err != nil || apiErr.Error.Code != model.ErrCodeInvalidSetupToken {
+		t.Fatalf("expected INVALID_SETUP_TOKEN, got %s", string(badTokData))
+	}
+
+	// 3. Invalid max_post_chars during setup -> 422 VALIDATION_ERROR without creating user
+	badCfgResp, badCfgData := env.doJSON(http.MethodPost, "/api/v1/setup/complete", map[string]any{
+		"setup_token":    setupToken,
+		"handle":         "founder",
+		"email":          "founder@tersewire.local",
+		"password":       "super-secure-2026!",
+		"display_name":   "Founder Admin",
+		"max_post_chars": 999,
+	}, "")
+	if badCfgResp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 on invalid setup max_post_chars, got %d: %s", badCfgResp.StatusCode, string(badCfgData))
+	}
+	if instSvc.IsSetupCompleted() {
+		t.Fatal("setup should remain incomplete after validation error")
+	}
+
+	// 4. Valid setup completion -> 201 Created with superadmin user, token, config, seeded summary & HttpOnly cookie
+	okSetupResp, okSetupData := env.doJSON(http.MethodPost, "/api/v1/setup/complete", map[string]any{
+		"setup_token":       setupToken,
+		"handle":            "founder",
+		"email":             "founder@tersewire.local",
+		"password":          "super-secure-2026!",
+		"display_name":      "Founder Admin",
+		"instance_name":     "Wire Alpha",
+		"public_domain":     "wire.example.com",
+		"public_url":        "https://wire.example.com",
+		"max_post_chars":    200,
+		"registration_mode": model.RegistrationOpen,
+		"trust_proxy":       true,
+		"seed_demo":         true,
+	}, "")
+	if okSetupResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 on valid setup/complete, got %d: %s", okSetupResp.StatusCode, string(okSetupData))
+	}
+	var setupOut setupCompleteResponse
+	if err := json.Unmarshal(okSetupData, &setupOut); err != nil {
+		t.Fatalf("unmarshal setup/complete: %v", err)
+	}
+	if setupOut.User == nil || setupOut.User.Handle != "founder" || setupOut.User.Role != model.RoleSuperadmin || setupOut.Token == "" {
+		t.Fatalf("unexpected setup user/token: %+v", setupOut)
+	}
+	if !setupOut.Config.SetupCompleted || setupOut.Config.Name != "Wire Alpha" || setupOut.Config.MaxPostChars != 200 || !setupOut.Config.TrustProxy {
+		t.Fatalf("unexpected setup config: %+v", setupOut.Config)
+	}
+	if setupOut.Seeded == nil || setupOut.Seeded.UsersCreated != 8 {
+		t.Fatalf("expected seeded summary when seed_demo=true, got %+v", setupOut.Seeded)
+	}
+	adminTok := setupOut.Token
+
+	// Repeat setup/complete -> 409 SETUP_COMPLETED
+	repeatResp, repeatData := env.doJSON(http.MethodPost, "/api/v1/setup/complete", map[string]any{
+		"setup_token":  setupToken,
+		"handle":       "second",
+		"email":        "second@tersewire.local",
+		"password":     "super-secure-2026!",
+		"display_name": "Second",
+	}, "")
+	if repeatResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 on repeat setup/complete, got %d: %s", repeatResp.StatusCode, string(repeatData))
+	}
+	_ = json.Unmarshal(repeatData, &apiErr)
+	if apiErr.Error.Code != model.ErrCodeSetupCompleted {
+		t.Fatalf("expected SETUP_COMPLETED error code, got %s", string(repeatData))
+	}
+
+	// Verify X-Forwarded-Proto / X-Forwarded-Host detection on setup/status now that trust_proxy=true
+	fwdReq, _ := http.NewRequest(http.MethodGet, env.server.URL+"/api/v1/setup/status", nil)
+	fwdReq.Header.Set("X-Forwarded-Proto", "https")
+	fwdReq.Header.Set("X-Forwarded-Host", "social.example.org:8443")
+	fwdResp, err := http.DefaultClient.Do(fwdReq)
+	if err != nil {
+		t.Fatalf("forwarded setup/status: %v", err)
+	}
+	var fwdSt model.SetupStatus
+	_ = json.NewDecoder(fwdResp.Body).Decode(&fwdSt)
+	_ = fwdResp.Body.Close()
+	if fwdSt.DetectedOrigin != "https://social.example.org:8443" || fwdSt.DetectedHost != "social.example.org" {
+		t.Fatalf("unexpected forwarded origin/host detection: %+v", fwdSt)
+	}
+
+	// 5. Register a normal user while registration_mode == "open"
+	regResp, regData := env.doJSON(http.MethodPost, "/api/v1/auth/register", map[string]string{
+		"handle":       "member1",
+		"email":        "member1@tersewire.local",
+		"password":     "member-pass-2026!",
+		"display_name": "Member One",
+	}, "")
+	if regResp.StatusCode != http.StatusCreated {
+		t.Fatalf("open registration failed (%d): %s", regResp.StatusCode, string(regData))
+	}
+	var member1Out authResponse
+	_ = json.Unmarshal(regData, &member1Out)
+	member1Tok := member1Out.Token
+
+	// 6. Admin routes: unauthenticated -> 401, non-superadmin -> 403 FORBIDDEN, superadmin -> 200
+	unauthAdminResp, _ := env.doJSON(http.MethodGet, "/api/v1/admin/overview", nil, "")
+	if unauthAdminResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauth /admin/overview, got %d", unauthAdminResp.StatusCode)
+	}
+	nonAdminResp, nonAdminData := env.doJSON(http.MethodGet, "/api/v1/admin/overview", nil, member1Tok)
+	if nonAdminResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-admin /admin/overview, got %d: %s", nonAdminResp.StatusCode, string(nonAdminData))
+	}
+	ovResp, ovData := env.doJSON(http.MethodGet, "/api/v1/admin/overview", nil, adminTok)
+	if ovResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for superadmin /admin/overview, got %d: %s", ovResp.StatusCode, string(ovData))
+	}
+	var ov model.AdminOverview
+	if err := json.Unmarshal(ovData, &ov); err != nil || ov.TotalUsers < 2 || ov.GoVersion == "" {
+		t.Fatalf("unexpected admin overview: %+v (%s)", ov, string(ovData))
+	}
+
+	// 7. Live max_post_chars hot-reload via PATCH /api/v1/admin/settings (no server restart!)
+	patch100Resp, patch100Data := env.doJSON(http.MethodPatch, "/api/v1/admin/settings", map[string]any{
+		"max_post_chars": 100,
+	}, adminTok)
+	if patch100Resp.StatusCode != http.StatusOK {
+		t.Fatalf("patch max_post_chars=100 failed (%d): %s", patch100Resp.StatusCode, string(patch100Data))
+	}
+	var patchOut adminSettingsResponse
+	_ = json.Unmarshal(patch100Data, &patchOut)
+	if patchOut.Settings.MaxPostChars != 100 || patchOut.Config.MaxPostChars != 100 {
+		t.Fatalf("expected max_post_chars=100 in patch response, got %+v", patchOut)
+	}
+
+	// 110-char post rejected immediately with 422 POST_TOO_LONG
+	tooLongResp, tooLongData := env.doJSON(http.MethodPost, "/api/v1/posts", map[string]string{
+		"body": strings.Repeat("a", 110),
+	}, member1Tok)
+	if tooLongResp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 for 110-char post when max=100, got %d: %s", tooLongResp.StatusCode, string(tooLongData))
+	}
+	_ = json.Unmarshal(tooLongData, &apiErr)
+	if apiErr.Error.Code != model.ErrCodePostTooLong {
+		t.Fatalf("expected POST_TOO_LONG, got %s", string(tooLongData))
+	}
+
+	// Raise max_post_chars to 300 -> 280-char post accepted immediately!
+	patch300Resp, _ := env.doJSON(http.MethodPatch, "/api/v1/admin/settings", map[string]any{
+		"max_post_chars": 300,
+	}, adminTok)
+	if patch300Resp.StatusCode != http.StatusOK {
+		t.Fatalf("patch max_post_chars=300 failed: %d", patch300Resp.StatusCode)
+	}
+	okLongResp, okLongData := env.doJSON(http.MethodPost, "/api/v1/posts", map[string]string{
+		"body": strings.Repeat("b", 280),
+	}, member1Tok)
+	if okLongResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 for 280-char post after live raise to 300, got %d: %s", okLongResp.StatusCode, string(okLongData))
+	}
+
+	// 8. Registration mode: "closed" -> 403 REGISTRATION_CLOSED
+	closeRegResp, _ := env.doJSON(http.MethodPatch, "/api/v1/admin/settings", map[string]any{
+		"registration_mode": model.RegistrationClosed,
+	}, adminTok)
+	if closeRegResp.StatusCode != http.StatusOK {
+		t.Fatalf("patch registration_mode=closed failed: %d", closeRegResp.StatusCode)
+	}
+	closedSignupResp, closedSignupData := env.doJSON(http.MethodPost, "/api/v1/auth/register", map[string]string{
+		"handle":       "blockednew",
+		"email":        "blockednew@tersewire.local",
+		"password":     "strong-pass-2026!",
+		"display_name": "Blocked New",
+	}, "")
+	if closedSignupResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when registration_mode=closed, got %d: %s", closedSignupResp.StatusCode, string(closedSignupData))
+	}
+	_ = json.Unmarshal(closedSignupData, &apiErr)
+	if apiErr.Error.Code != model.ErrCodeRegistrationClosed {
+		t.Fatalf("expected REGISTRATION_CLOSED, got %s", string(closedSignupData))
+	}
+
+	// 9. Registration mode: "invite_only" + full invite lifecycle (create, list, consume, exhaust, revoke)
+	invModeResp, _ := env.doJSON(http.MethodPatch, "/api/v1/admin/settings", map[string]any{
+		"registration_mode": model.RegistrationInviteOnly,
+	}, adminTok)
+	if invModeResp.StatusCode != http.StatusOK {
+		t.Fatalf("patch registration_mode=invite_only failed: %d", invModeResp.StatusCode)
+	}
+
+	// Missing invite -> 422 INVALID_INVITE
+	noInvResp, noInvData := env.doJSON(http.MethodPost, "/api/v1/auth/register", map[string]string{
+		"handle":       "noinvite",
+		"email":        "noinvite@tersewire.local",
+		"password":     "strong-pass-2026!",
+		"display_name": "No Invite",
+	}, "")
+	if noInvResp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 without invite code, got %d: %s", noInvResp.StatusCode, string(noInvData))
+	}
+	_ = json.Unmarshal(noInvData, &apiErr)
+	if apiErr.Error.Code != model.ErrCodeInvalidInvite {
+		t.Fatalf("expected INVALID_INVITE, got %s", string(noInvData))
+	}
+
+	// Create single-use invite & a revocable invite
+	createInvResp, createInvData := env.doJSON(http.MethodPost, "/api/v1/admin/invites", map[string]any{
+		"note":      "Beta cohort",
+		"max_uses":  1,
+		"ttl_hours": 24,
+	}, adminTok)
+	if createInvResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create invite failed (%d): %s", createInvResp.StatusCode, string(createInvData))
+	}
+	var invOut adminInviteResponse
+	_ = json.Unmarshal(createInvData, &invOut)
+	if invOut.Invite == nil || invOut.Invite.Code == "" {
+		t.Fatalf("unexpected create invite payload: %s", string(createInvData))
+	}
+
+	createRevResp, createRevData := env.doJSON(http.MethodPost, "/api/v1/admin/invites", map[string]any{
+		"note":     "To revoke",
+		"max_uses": 5,
+	}, adminTok)
+	if createRevResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create second invite failed: %d", createRevResp.StatusCode)
+	}
+	var revInvOut adminInviteResponse
+	_ = json.Unmarshal(createRevData, &revInvOut)
+
+	// List invites
+	listInvResp, listInvData := env.doJSON(http.MethodGet, "/api/v1/admin/invites", nil, adminTok)
+	if listInvResp.StatusCode != http.StatusOK {
+		t.Fatalf("list invites failed: %d", listInvResp.StatusCode)
+	}
+	var invList adminInvitesResponse
+	_ = json.Unmarshal(listInvData, &invList)
+	if len(invList.Invites) < 2 {
+		t.Fatalf("expected at least 2 invites, got %d", len(invList.Invites))
+	}
+
+	// Revoke second invite -> 204, then attempt registration with revoked code -> 422
+	delInvResp, _ := env.doJSON(http.MethodDelete, "/api/v1/admin/invites/"+revInvOut.Invite.Code, nil, adminTok)
+	if delInvResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 on revoke invite, got %d", delInvResp.StatusCode)
+	}
+	revUseResp, _ := env.doJSON(http.MethodPost, "/api/v1/auth/register", map[string]string{
+		"handle":       "revokedtry",
+		"email":        "revokedtry@tersewire.local",
+		"password":     "strong-pass-2026!",
+		"display_name": "Revoked Try",
+		"invite_code":  revInvOut.Invite.Code,
+	}, "")
+	if revUseResp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 for revoked invite, got %d", revUseResp.StatusCode)
+	}
+
+	// Valid single-use invite succeeds -> 201, second use fails -> 422
+	invSignupResp, invSignupData := env.doJSON(http.MethodPost, "/api/v1/auth/register", map[string]string{
+		"handle":       "inviteduser",
+		"email":        "invited@tersewire.local",
+		"password":     "strong-pass-2026!",
+		"display_name": "Invited User",
+		"invite_code":  invOut.Invite.Code,
+	}, "")
+	if invSignupResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 with valid invite, got %d: %s", invSignupResp.StatusCode, string(invSignupData))
+	}
+	exhaustResp, _ := env.doJSON(http.MethodPost, "/api/v1/auth/register", map[string]string{
+		"handle":       "exhaustedtry",
+		"email":        "exhausted@tersewire.local",
+		"password":     "strong-pass-2026!",
+		"display_name": "Exhausted Try",
+		"invite_code":  invOut.Invite.Code,
+	}, "")
+	if exhaustResp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 for exhausted single-use invite, got %d", exhaustResp.StatusCode)
+	}
+
+	// 10. Admin user search, suspend & restore
+	searchUsersResp, searchUsersData := env.doJSON(http.MethodGet, "/api/v1/admin/users?q=member1&limit=10", nil, adminTok)
+	if searchUsersResp.StatusCode != http.StatusOK {
+		t.Fatalf("admin users search failed (%d): %s", searchUsersResp.StatusCode, string(searchUsersData))
+	}
+	var uList adminUsersResponse
+	_ = json.Unmarshal(searchUsersData, &uList)
+	if len(uList.Users) != 1 || uList.Users[0].Handle != "member1" {
+		t.Fatalf("expected 1 match for member1, got %+v", uList.Users)
+	}
+
+	// Suspend member1 -> returns user with suspended_at, revokes active token, blocks login with 403
+	suspResp, suspData := env.doJSON(http.MethodPost, "/api/v1/admin/users/member1/suspend", nil, adminTok)
+	if suspResp.StatusCode != http.StatusOK {
+		t.Fatalf("suspend member1 failed (%d): %s", suspResp.StatusCode, string(suspData))
+	}
+	var suspUser userResponse
+	_ = json.Unmarshal(suspData, &suspUser)
+	if suspUser.User == nil || suspUser.User.SuspendedAt == nil {
+		t.Fatalf("expected suspended_at set on suspended user, got %s", string(suspData))
+	}
+
+	// Existing session is immediately invalidated
+	meSuspResp, meSuspData := env.doJSON(http.MethodGet, "/api/v1/auth/me", nil, member1Tok)
+	if meSuspResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /auth/me after suspension, got %d", meSuspResp.StatusCode)
+	}
+	var meSusp userResponse
+	_ = json.Unmarshal(meSuspData, &meSusp)
+	if meSusp.User != nil {
+		t.Fatalf("expected null user for suspended session token, got %s", string(meSuspData))
+	}
+
+	// Login while suspended -> 403 ACCOUNT_SUSPENDED
+	suspLoginResp, suspLoginData := env.doJSON(http.MethodPost, "/api/v1/auth/login", map[string]string{
+		"identifier": "member1",
+		"password":   "member-pass-2026!",
+	}, "")
+	if suspLoginResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on login while suspended, got %d: %s", suspLoginResp.StatusCode, string(suspLoginData))
+	}
+	_ = json.Unmarshal(suspLoginData, &apiErr)
+	if apiErr.Error.Code != model.ErrCodeAccountSuspended {
+		t.Fatalf("expected ACCOUNT_SUSPENDED, got %s", string(suspLoginData))
+	}
+
+	// Restore member1 -> suspended_at cleared, login works again
+	restResp, restData := env.doJSON(http.MethodPost, "/api/v1/admin/users/member1/restore", nil, adminTok)
+	if restResp.StatusCode != http.StatusOK {
+		t.Fatalf("restore member1 failed (%d): %s", restResp.StatusCode, string(restData))
+	}
+	var restUser userResponse
+	_ = json.Unmarshal(restData, &restUser)
+	if restUser.User == nil || restUser.User.SuspendedAt != nil {
+		t.Fatalf("expected suspended_at cleared after restore, got %s", string(restData))
+	}
+
+	restLoginResp, restLoginData := env.doJSON(http.MethodPost, "/api/v1/auth/login", map[string]string{
+		"identifier": "member1",
+		"password":   "member-pass-2026!",
+	}, "")
+	if restLoginResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on login after restore, got %d: %s", restLoginResp.StatusCode, string(restLoginData))
+	}
+}
+
+func TestBasePathAccessLogAndCookieSecureAutoDetection(t *testing.T) {
+	// Verify BasePath stripping and AccessLog middleware without external services.
+	spaDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(spaDir, "index.html"), []byte("<!doctype html><html><body>Subpath SPA</body></html>"), 0o644)
+
+	h := New(Services{
+		Config: &config.Config{
+			BasePath:     "/wire",
+			StaticDir:    spaDir,
+			AccessLog:    true,
+			RateLimitRPS: 100,
+			TrustProxy:   true,
+		},
+	})
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/wire/api/v1/config")
+	if err != nil {
+		t.Fatalf("GET /wire/api/v1/config: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for prefixed config, got %d", resp.StatusCode)
+	}
+	var sc model.ServerConfig
+	if err := json.NewDecoder(resp.Body).Decode(&sc); err != nil {
+		t.Fatalf("decode config: %v", err)
+	}
+	if sc.BasePath != "/wire" {
+		t.Fatalf("expected base_path=/wire, got %q", sc.BasePath)
+	}
+
+	spaResp, err := http.Get(srv.URL + "/wire")
+	if err != nil {
+		t.Fatalf("GET /wire: %v", err)
+	}
+	spaBody, _ := io.ReadAll(spaResp.Body)
+	_ = spaResp.Body.Close()
+	if spaResp.StatusCode != http.StatusOK || !strings.Contains(string(spaBody), "Subpath SPA") {
+		t.Fatalf("expected SPA index at /wire, got %d: %s", spaResp.StatusCode, string(spaBody))
+	}
+
+	// Verify cookieSecure auto-detection matrix.
+	plainReq := httptest.NewRequest(http.MethodPost, "http://example.com/api/v1/auth/login", nil)
+	if cookieSecure(plainReq, &config.Config{CookieSecure: false}, false) {
+		t.Fatal("expected Secure=false for plain HTTP without proxy")
+	}
+	if !cookieSecure(plainReq, &config.Config{CookieSecure: true}, false) {
+		t.Fatal("expected Secure=true when CookieSecure=true")
+	}
+	xfReq := httptest.NewRequest(http.MethodPost, "http://example.com/api/v1/auth/login", nil)
+	xfReq.Header.Set("X-Forwarded-Proto", "https")
+	if cookieSecure(xfReq, &config.Config{CookieSecure: false}, false) {
+		t.Fatal("expected Secure=false for X-Forwarded-Proto: https when TrustProxy=false")
+	}
+	if !cookieSecure(xfReq, &config.Config{CookieSecure: false}, true) {
+		t.Fatal("expected Secure=true for X-Forwarded-Proto: https when TrustProxy=true")
+	}
+}
+

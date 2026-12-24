@@ -7,8 +7,8 @@ import type {
   FontSizeMode,
   Media,
   Post,
+  RegisterDTO,
   ServerConfig,
-  SignupRequest,
   ThemeMode,
   User,
 } from '../types/api';
@@ -25,6 +25,12 @@ export interface ComposeModalState {
   open: boolean;
   replyTo: Post | null;
   quoteOf: Post | null;
+}
+
+export interface ReportModalState {
+  open: boolean;
+  targetPost: Post | null;
+  targetUser: User | null;
 }
 
 export interface LightboxState {
@@ -44,7 +50,34 @@ export const DEFAULT_SERVER_CONFIG: ServerConfig = {
   max_media_per_post: 4,
   bio_links_allowed: false,
   feed_order: 'reverse_chronological',
+  setup_completed: true,
+  public_url: '',
+  public_domain: '',
+  base_path: '',
+  registration_mode: 'open',
+  db_mode: '',
+  cache_mode: '',
+  trust_proxy: false,
+  auto_tls: false,
+  welcome_headline: 'Happening now.',
+  welcome_subheadline: 'Join today. Reverse-chronological posts, zero algorithms, zero bio links.',
+  instance_description: '',
+  default_theme: 'lights-out',
+  default_accent: 'blue',
+  allow_guest_browsing: true,
+  enable_global_latest_tab: true,
+  enable_view_counters: true,
+  max_bio_chars: 160,
+  allow_post_links: true,
+  contact_email: '',
+  has_rules: false,
+  bootstrap_mode: false,
 };
+
+function applyDocumentTitle(cfg: ServerConfig): void {
+  if (typeof document === 'undefined') return;
+  document.title = cfg.name?.trim() || 'Tersewire';
+}
 
 const STORAGE_KEYS = {
   theme: 'tw_theme',
@@ -68,6 +101,24 @@ const VALID_ACCENTS = new Set<AccentColor>([
   'green',
 ]);
 const VALID_FONT_SIZES = new Set<FontSize>(['compact', 'default', 'large']);
+
+function hasStoredTheme(): boolean {
+  try {
+    const value = localStorage.getItem(STORAGE_KEYS.theme) as ThemeMode | null;
+    return Boolean(value && VALID_THEMES.has(value));
+  } catch {
+    return false;
+  }
+}
+
+function hasStoredAccent(): boolean {
+  try {
+    const value = localStorage.getItem(STORAGE_KEYS.accent) as AccentColor | null;
+    return Boolean(value && VALID_ACCENTS.has(value));
+  } catch {
+    return false;
+  }
+}
 
 function readStoredTheme(): ThemeMode {
   try {
@@ -99,27 +150,31 @@ function readStoredFontSize(): FontSize {
   return 'default';
 }
 
-function applyThemeToDocument(theme: ThemeMode): void {
+function applyThemeToDocument(theme: ThemeMode, persist = true): void {
   if (typeof document === 'undefined') return;
   document.documentElement.dataset.theme = theme;
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) {
     meta.setAttribute('content', THEME_COLORS[theme]);
   }
-  try {
-    localStorage.setItem(STORAGE_KEYS.theme, theme);
-  } catch {
-    // Storage unavailable
+  if (persist) {
+    try {
+      localStorage.setItem(STORAGE_KEYS.theme, theme);
+    } catch {
+      // Storage unavailable
+    }
   }
 }
 
-function applyAccentToDocument(accent: AccentColor): void {
+function applyAccentToDocument(accent: AccentColor, persist = true): void {
   if (typeof document === 'undefined') return;
   document.documentElement.dataset.accent = accent;
-  try {
-    localStorage.setItem(STORAGE_KEYS.accent, accent);
-  } catch {
-    // Storage unavailable
+  if (persist) {
+    try {
+      localStorage.setItem(STORAGE_KEYS.accent, accent);
+    } catch {
+      // Storage unavailable
+    }
   }
 }
 
@@ -138,6 +193,8 @@ function mergeUser(existing: User | undefined, incoming: User): User {
   return {
     ...existing,
     ...incoming,
+    role: incoming.role !== undefined ? incoming.role : existing.role,
+    suspended_at: incoming.suspended_at !== undefined ? incoming.suspended_at : existing.suspended_at,
     is_following: incoming.is_following !== undefined ? incoming.is_following : existing.is_following,
     is_followed_by:
       incoming.is_followed_by !== undefined ? incoming.is_followed_by : existing.is_followed_by,
@@ -246,16 +303,18 @@ export interface AppState {
 
   // Global modals, overlays & focus
   composeModal: ComposeModalState;
+  reportModal: ReportModalState;
   displayModalOpen: boolean;
   shortcutsModalOpen: boolean;
   lightbox: LightboxState | null;
   toasts: ToastItem[];
   focusedPostId: string | null;
 
-  // Auth modal & user setters
+  // Auth modal, config & user setters
   openAuthModal: (mode?: 'login' | 'signup') => void;
   closeAuthModal: () => void;
   setCurrentUser: (user: User | null) => void;
+  setConfig: (cfg: ServerConfig) => void;
 
   // Display setters
   setTheme: (theme: ThemeMode) => void;
@@ -270,7 +329,7 @@ export interface AppState {
   // Lifecycle & auth actions
   bootstrap: () => Promise<void>;
   login: (identifier: string, password: string) => Promise<User>;
-  register: (dto: SignupRequest) => Promise<User>;
+  register: (dto: RegisterDTO) => Promise<User>;
   logout: () => Promise<void>;
 
   // Optimistic post & social actions
@@ -291,6 +350,8 @@ export interface AppState {
   // Global modals, overlays & focus
   openCompose: (opts?: { replyTo?: Post | null; quoteOf?: Post | null }) => void;
   closeCompose: () => void;
+  openReportModal: (opts: { targetPost?: Post | null; targetUser?: User | null }) => void;
+  closeReportModal: () => void;
   setDisplayModalOpen: (v: boolean) => void;
   setShortcutsModalOpen: (v: boolean) => void;
   openLightbox: (media: Media[], index?: number) => void;
@@ -319,6 +380,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   activeTags: [],
 
   composeModal: { open: false, replyTo: null, quoteOf: null },
+  reportModal: { open: false, targetPost: null, targetUser: null },
   displayModalOpen: false,
   shortcutsModalOpen: false,
   lightbox: null,
@@ -346,6 +408,15 @@ export const useAppStore = create<AppState>((set, get) => ({
         usersById,
       };
     }),
+
+  setConfig: (cfg) => {
+    const merged: ServerConfig = {
+      ...DEFAULT_SERVER_CONFIG,
+      ...cfg,
+    };
+    applyDocumentTitle(merged);
+    set({ config: merged });
+  },
 
   setTheme: (theme) => {
     applyThemeToDocument(theme);
@@ -464,13 +535,36 @@ export const useAppStore = create<AppState>((set, get) => ({
       api.getActiveTags(),
     ]);
 
-    const config =
+    const config: ServerConfig =
       configRes.status === 'fulfilled' && configRes.value
-        ? configRes.value
+        ? { ...DEFAULT_SERVER_CONFIG, ...configRes.value }
         : DEFAULT_SERVER_CONFIG;
 
+    applyDocumentTitle(config);
+
+    // Apply operator-configured default theme/accent when visitor hasn't explicitly chosen one
+    let nextTheme: ThemeMode | undefined;
+    if (
+      !hasStoredTheme() &&
+      config.default_theme &&
+      VALID_THEMES.has(config.default_theme as ThemeMode)
+    ) {
+      nextTheme = config.default_theme as ThemeMode;
+      applyThemeToDocument(nextTheme, false);
+    }
+
+    let nextAccent: AccentColor | undefined;
+    if (
+      !hasStoredAccent() &&
+      config.default_accent &&
+      VALID_ACCENTS.has(config.default_accent as AccentColor)
+    ) {
+      nextAccent = config.default_accent as AccentColor;
+      applyAccentToDocument(nextAccent, false);
+    }
+
     const currentUser =
-      meRes.status === 'fulfilled' && meRes.value?.user ? meRes.value.user : null;
+      meRes.status === 'fulfilled' && meRes.value ? meRes.value : null;
 
     const activeTags =
       tagsRes.status === 'fulfilled' && Array.isArray(tagsRes.value?.tags)
@@ -486,6 +580,8 @@ export const useAppStore = create<AppState>((set, get) => ({
 
       return {
         config,
+        ...(nextTheme ? { theme: nextTheme } : {}),
+        ...(nextAccent ? { accent: nextAccent } : {}),
         currentUser: mergedUser,
         authChecked: true,
         activeTags,
@@ -579,6 +675,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       for (const user of Object.values(state.usersById)) {
         const cleaned: User = {
           ...user,
+          role: undefined,
+          suspended_at: undefined,
           is_following: undefined,
           is_followed_by: undefined,
           is_blocking: undefined,
@@ -593,6 +691,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         unreadNotifications: 0,
         pendingNewPosts: { following: 0, latest: state.pendingNewPosts.latest },
         composeModal: { open: false, replyTo: null, quoteOf: null },
+        reportModal: { open: false, targetPost: null, targetUser: null },
         posts,
         usersByHandle,
         usersById,
@@ -1124,6 +1223,26 @@ export const useAppStore = create<AppState>((set, get) => ({
   closeCompose: () =>
     set({
       composeModal: { open: false, replyTo: null, quoteOf: null },
+    }),
+
+  openReportModal: (opts) => {
+    const state = get();
+    if (!state.currentUser) {
+      state.openAuthModal('login');
+      return;
+    }
+    set({
+      reportModal: {
+        open: true,
+        targetPost: opts.targetPost ?? null,
+        targetUser: opts.targetUser ?? null,
+      },
+    });
+  },
+
+  closeReportModal: () =>
+    set({
+      reportModal: { open: false, targetPost: null, targetUser: null },
     }),
 
   setDisplayModalOpen: (v) => set({ displayModalOpen: v }),

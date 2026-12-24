@@ -1,0 +1,7 @@
+# Tersewire automatic HTTPS Caddyfile (bare domain tersewire.com or subdomain wire.example.com).
+# Set TRUST_PROXY=true and COOKIE_SECURE=true on Tersewire when running behind Caddy.
+wire.example.com {
+	reverse_proxy 127.0.0.1:8080 {
+		flush_interval -1
+	}
+}

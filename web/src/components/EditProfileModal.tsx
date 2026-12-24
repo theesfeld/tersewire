@@ -22,7 +22,7 @@ export interface EditProfileModalProps {
 }
 
 const MAX_DISPLAY_NAME = 50;
-const MAX_BIO = 160;
+const DEFAULT_MAX_BIO = 160;
 const MAX_LOCATION = 50;
 const ACCEPTED_IMAGE_TYPES = 'image/jpeg,image/png,image/gif,image/webp';
 
@@ -30,13 +30,16 @@ const ACCEPTED_IMAGE_TYPES = 'image/jpeg,image/png,image/gif,image/webp';
  * X-exact Edit Profile Modal (600px max-width, full-screen on <688px):
  * - Banner preview + camera upload overlay (api.uploadMedia) + clear button
  * - Overlapping 112px Avatar preview + camera upload overlay (api.uploadMedia)
- * - Display Name (max 50), Bio (max 160 with REAL-TIME containsBioLink validation), Location (max 50)
+ * - Display Name (max 50), Bio (dynamic config.max_bio_chars with REAL-TIME containsBioLink validation), Location (max 50)
  * - STRICTLY ZERO Website/URL input field anywhere (Anti-Bloat Invariant #4)
  */
 export function EditProfileModal({ open, user, onClose, onSaved }: EditProfileModalProps) {
+  const configMaxBio = useAppStore((s) => s.config.max_bio_chars);
   const setCurrentUser = useAppStore((s) => s.setCurrentUser);
   const upsertUsers = useAppStore((s) => s.upsertUsers);
   const addToast = useAppStore((s) => s.addToast);
+
+  const maxBio = configMaxBio > 0 ? configMaxBio : DEFAULT_MAX_BIO;
 
   const [displayName, setDisplayName] = useState(user.display_name);
   const [bio, setBio] = useState(user.bio);
@@ -104,13 +107,13 @@ export function EditProfileModal({ open, user, onClose, onSaved }: EditProfileMo
   const nameEmpty = nameLen === 0;
   const nameTooLong = nameLen > MAX_DISPLAY_NAME;
   const bioHasLink = containsBioLink(bio);
-  const bioTooLong = bioLen > MAX_BIO;
+  const bioTooLong = bioLen > maxBio;
   const locationTooLong = locationLen > MAX_LOCATION;
 
   const activeBioError = bioHasLink
     ? 'Links are not allowed in bios'
     : bioTooLong
-      ? `Bio must be ${MAX_BIO} characters or fewer`
+      ? `Bio must be ${maxBio} characters or fewer`
       : bioServerError;
 
   const canSave =
@@ -433,7 +436,7 @@ export function EditProfileModal({ open, user, onClose, onSaved }: EditProfileMo
                       bioTooLong ? 'text-[var(--danger)]' : 'text-[var(--text-secondary)]'
                     }`}
                   >
-                    {bioLen} / {MAX_BIO}
+                    {bioLen} / {maxBio}
                   </span>
                 </div>
                 <textarea

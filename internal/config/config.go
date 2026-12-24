@@ -2,10 +2,20 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+)
+
+const (
+	// DefaultPostgresURL is the default external PostgreSQL DSN for local Docker/dev setups.
+	DefaultPostgresURL = "postgres://tersewire:tersewire@localhost:5432/tersewire?sslmode=disable"
+
+	// DefaultRedisURL is the default external Redis URL for local Docker/dev setups.
+	DefaultRedisURL = "redis://localhost:6379/0"
 )
 
 // Config holds all runtime settings for the Tersewire server.
@@ -13,6 +23,13 @@ type Config struct {
 	Port                     int
 	DatabaseURL              string
 	RedisURL                 string
+	DataDir                  string
+	PublicURL                string
+	PublicDomain             string
+	BasePath                 string
+	AutoTLS                  bool
+	SetupToken               string
+	AccessLog                bool
 	PostMaxChars             int
 	MaxMediaPerPost          int
 	FanoutCelebrityThreshold int
@@ -27,11 +44,20 @@ type Config struct {
 }
 
 // Load reads configuration from environment variables with sane self-hosted defaults.
+// When DATABASE_URL or REDIS_URL is unset, it remains empty so the application can
+// launch its self-managed embedded database and in-process Redis-compatible cache.
 func Load() (*Config, error) {
 	cfg := &Config{
 		Port:                     8080,
-		DatabaseURL:              "postgres://tersewire:tersewire@localhost:5432/tersewire?sslmode=disable",
-		RedisURL:                 "redis://localhost:6379/0",
+		DatabaseURL:              "",
+		RedisURL:                 "",
+		DataDir:                  "./data",
+		PublicURL:                "",
+		PublicDomain:             "",
+		BasePath:                 "",
+		AutoTLS:                  false,
+		SetupToken:               "",
+		AccessLog:                false,
 		PostMaxChars:             256,
 		MaxMediaPerPost:          4,
 		FanoutCelebrityThreshold: 500,
@@ -58,6 +84,46 @@ func Load() (*Config, error) {
 	if v := envStr("REDIS_URL"); v != "" {
 		cfg.RedisURL = v
 	}
+	dataDirOverridden := false
+	if v := envStr("DATA_DIR"); v != "" {
+		cfg.DataDir = filepath.Clean(v)
+		dataDirOverridden = true
+	}
+	if v := envStr("PUBLIC_URL"); v != "" {
+		normalized, normErr := normalizePublicURL(v)
+		if normErr != nil {
+			return nil, fmt.Errorf("invalid PUBLIC_URL %q: %w", v, normErr)
+		}
+		cfg.PublicURL = normalized
+	}
+	if v := envStr("PUBLIC_DOMAIN"); v != "" {
+		normalized, normErr := normalizePublicDomain(v)
+		if normErr != nil {
+			return nil, fmt.Errorf("invalid PUBLIC_DOMAIN %q: %w", v, normErr)
+		}
+		cfg.PublicDomain = normalized
+	}
+	if v := envStr("BASE_PATH"); v != "" {
+		cfg.BasePath, err = NormalizeBasePath(v)
+		if err != nil {
+			return nil, fmt.Errorf("invalid BASE_PATH %q: %w", v, err)
+		}
+	}
+	if v := envStr("AUTO_TLS"); v != "" {
+		cfg.AutoTLS, err = strconv.ParseBool(v)
+		if err != nil {
+			return nil, fmt.Errorf("invalid AUTO_TLS %q: %w", v, err)
+		}
+	}
+	if v := envStr("TERSEWIRE_SETUP_TOKEN"); v != "" {
+		cfg.SetupToken = v
+	}
+	if v := envStr("ACCESS_LOG"); v != "" {
+		cfg.AccessLog, err = strconv.ParseBool(v)
+		if err != nil {
+			return nil, fmt.Errorf("invalid ACCESS_LOG %q: %w", v, err)
+		}
+	}
 	if v := envStr("POST_MAX_CHARS"); v != "" {
 		cfg.PostMaxChars, err = strconv.Atoi(v)
 		if err != nil || cfg.PostMaxChars < 1 || cfg.PostMaxChars > 4096 {
@@ -78,6 +144,8 @@ func Load() (*Config, error) {
 	}
 	if v := envStr("MEDIA_DIR"); v != "" {
 		cfg.MediaDir = v
+	} else if dataDirOverridden {
+		cfg.MediaDir = filepath.Join(cfg.DataDir, "media")
 	}
 	if v := envStr("COOKIE_SECURE"); v != "" {
 		cfg.CookieSecure, err = strconv.ParseBool(v)
@@ -125,6 +193,76 @@ func Load() (*Config, error) {
 // Addr returns the TCP listen address (":<port>").
 func (c *Config) Addr() string {
 	return fmt.Sprintf(":%d", c.Port)
+}
+
+// PostgresDir returns the private embedded PostgreSQL cluster directory inside DataDir.
+func (c *Config) PostgresDir() string {
+	return filepath.Join(c.DataDir, "postgres")
+}
+
+// CertsDir returns the local ACME TLS certificate cache directory inside DataDir.
+func (c *Config) CertsDir() string {
+	return filepath.Join(c.DataDir, "certs")
+}
+
+// UseEmbeddedPostgres reports whether Tersewire should manage a private local PostgreSQL cluster.
+func (c *Config) UseEmbeddedPostgres() bool {
+	return strings.TrimSpace(c.DatabaseURL) == ""
+}
+
+// UseEmbeddedRedis reports whether Tersewire should launch the in-process Redis-compatible cache.
+func (c *Config) UseEmbeddedRedis() bool {
+	return strings.TrimSpace(c.RedisURL) == ""
+}
+
+// NormalizeBasePath canonicalizes an optional URL path prefix such as "" or "/social".
+func NormalizeBasePath(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	if strings.ContainsAny(s, " \t\r\n?#\\") || strings.Contains(s, "://") {
+		return "", fmt.Errorf("must be a clean URL path prefix without whitespace, query, fragment, or scheme")
+	}
+	trimmed := strings.Trim(s, "/")
+	if trimmed == "" {
+		return "", nil
+	}
+	parts := strings.Split(trimmed, "/")
+	for _, p := range parts {
+		if p == "" || p == "." || p == ".." {
+			return "", fmt.Errorf("contains empty or relative path segment")
+		}
+		for _, r := range p {
+			if r < 0x20 || r == 0x7f {
+				return "", fmt.Errorf("contains control character")
+			}
+		}
+	}
+	return "/" + strings.Join(parts, "/"), nil
+}
+
+func normalizePublicURL(raw string) (string, error) {
+	s := strings.TrimRight(strings.TrimSpace(raw), "/")
+	u, err := url.Parse(s)
+	if err != nil {
+		return "", err
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("must include http:// or https:// scheme and host")
+	}
+	return s, nil
+}
+
+func normalizePublicDomain(raw string) (string, error) {
+	d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
+	if d == "" {
+		return "", nil
+	}
+	if strings.ContainsAny(d, " \t\r\n/:@?*#\\") {
+		return "", fmt.Errorf("must be a bare hostname without scheme, port, or path")
+	}
+	return d, nil
 }
 
 func envStr(key string) string {

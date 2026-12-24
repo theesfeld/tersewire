@@ -64,6 +64,13 @@ type NotifyHook interface {
 	Notify(ctx context.Context, recipientID, actorID int64, notifType string, postID *int64) error
 }
 
+// ContentPolicyChecker enforces live superadmin content policies without circular imports.
+type ContentPolicyChecker interface {
+	MaxPostChars() int
+	MaxMediaPerPost() int
+	CheckPostContent(body string, hashtags, mentions, urls []string) error
+}
+
 // CreatePostInput holds validated input fields for creating a post, reply, or quote.
 type CreatePostInput struct {
 	Body            string
@@ -82,9 +89,11 @@ type Service struct {
 	graph GraphStore
 	media MediaStore
 
-	hookMu     sync.RWMutex
-	postHook   PostHook
-	notifyHook NotifyHook
+	hookMu        sync.RWMutex
+	postHook      PostHook
+	notifyHook    NotifyHook
+	maxCharsFn    func() int
+	policyChecker ContentPolicyChecker
 }
 
 // New constructs a Tweetypie Service. Optional hooks (postHook, notifyHook),
@@ -127,6 +136,28 @@ func (s *Service) SetNotifyHook(h NotifyHook) {
 	s.hookMu.Unlock()
 }
 
+// SetMaxCharsFunc wires an optional dynamic provider for the live maximum post
+// character limit (e.g. from instance_settings). Falls back to cfg.PostMaxChars when unset.
+func (s *Service) SetMaxCharsFunc(fn func() int) {
+	s.hookMu.Lock()
+	s.maxCharsFn = fn
+	s.hookMu.Unlock()
+}
+
+// SetPolicyChecker wires an optional live content policy provider (e.g. *instance.Service).
+func (s *Service) SetPolicyChecker(p ContentPolicyChecker) {
+	s.hookMu.Lock()
+	s.policyChecker = p
+	s.hookMu.Unlock()
+}
+
+func (s *Service) getPolicyChecker() ContentPolicyChecker {
+	s.hookMu.RLock()
+	p := s.policyChecker
+	s.hookMu.RUnlock()
+	return p
+}
+
 func (s *Service) getHooks() (PostHook, NotifyHook) {
 	s.hookMu.RLock()
 	ph, nh := s.postHook, s.notifyHook
@@ -135,6 +166,20 @@ func (s *Service) getHooks() (PostHook, NotifyHook) {
 }
 
 func (s *Service) maxPostChars() int {
+	s.hookMu.RLock()
+	fn := s.maxCharsFn
+	pc := s.policyChecker
+	s.hookMu.RUnlock()
+	if fn != nil {
+		if n := fn(); n > 0 {
+			return n
+		}
+	}
+	if pc != nil {
+		if n := pc.MaxPostChars(); n > 0 {
+			return n
+		}
+	}
 	if s.cfg != nil && s.cfg.PostMaxChars > 0 {
 		return s.cfg.PostMaxChars
 	}
@@ -142,6 +187,12 @@ func (s *Service) maxPostChars() int {
 }
 
 func (s *Service) maxMediaPerPost() int {
+	if pc := s.getPolicyChecker(); pc != nil {
+		n := pc.MaxMediaPerPost()
+		if n >= 0 && n <= 4 {
+			return n
+		}
+	}
 	if s.cfg != nil && s.cfg.MaxMediaPerPost > 0 {
 		return s.cfg.MaxMediaPerPost
 	}
@@ -217,6 +268,11 @@ func (s *Service) CreatePost(ctx context.Context, authorID int64, req CreatePost
 	}
 
 	entities := ExtractEntities(body)
+	if pc := s.getPolicyChecker(); pc != nil {
+		if err := pc.CheckPostContent(body, entities.Hashtags, entities.Mentions, entities.URLs); err != nil {
+			return nil, err
+		}
+	}
 	entitiesJSON, err := json.Marshal(entities)
 	if err != nil {
 		return nil, fmt.Errorf("marshal entities: %w", err)
@@ -680,6 +736,16 @@ func (s *Service) Unrepost(ctx context.Context, userID, targetPostID int64) erro
 // DeletePost soft-deletes a post owned by userID, decrements associated counters,
 // deletes Redis cache entries, and fires PostHook.OnPostDeleted.
 func (s *Service) DeletePost(ctx context.Context, userID, postID int64) error {
+	return s.deletePostInternal(ctx, userID, postID, true)
+}
+
+// AdminDeletePost soft-deletes any post by ID for staff moderation, decrementing
+// associated counters, invalidating Redis caches, and firing PostHook.OnPostDeleted.
+func (s *Service) AdminDeletePost(ctx context.Context, postID int64) error {
+	return s.deletePostInternal(ctx, 0, postID, false)
+}
+
+func (s *Service) deletePostInternal(ctx context.Context, userID, postID int64, requireOwner bool) error {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin delete post tx: %w", err)
@@ -707,7 +773,7 @@ func (s *Service) DeletePost(ctx context.Context, userID, postID int64) error {
 		return fmt.Errorf("lookup post for delete: %w", err)
 	}
 
-	if authorID != userID {
+	if requireOwner && authorID != userID {
 		return model.ErrForbidden("You can only delete your own posts")
 	}
 

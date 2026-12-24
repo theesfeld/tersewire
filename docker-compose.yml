@@ -58,7 +58,7 @@ services:
       - "--tcp-backlog"
       - "511"
     volumes:
-      - tersewire_redisdata:/data
+      - tersewire_redis:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 3s
@@ -66,12 +66,11 @@ services:
       retries: 15
       start_period: 3s
 
-  app:
-    profiles: ["app"]
+  tersewire:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: tersewire-app
+    container_name: tersewire
     restart: unless-stopped
     depends_on:
       postgres:
@@ -82,22 +81,32 @@ services:
       - "${PORT:-8080}:8080"
     environment:
       PORT: 8080
+      DATA_DIR: /data
+      MEDIA_DIR: /data/media
       DATABASE_URL: postgres://${POSTGRES_USER:-tersewire}:${POSTGRES_PASSWORD:-tersewire}@postgres:5432/${POSTGRES_DB:-tersewire}?sslmode=disable
       REDIS_URL: redis://redis:6379/0
       POST_MAX_CHARS: ${POST_MAX_CHARS:-256}
       MAX_MEDIA_PER_POST: ${MAX_MEDIA_PER_POST:-4}
       FANOUT_CELEBRITY_THRESHOLD: ${FANOUT_CELEBRITY_THRESHOLD:-500}
-      MEDIA_DIR: /data/media
-      STATIC_DIR: /app/web/dist
+      PUBLIC_URL: ${PUBLIC_URL:-}
+      PUBLIC_DOMAIN: ${PUBLIC_DOMAIN:-}
+      BASE_PATH: ${BASE_PATH:-}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
       SESSION_TTL: ${SESSION_TTL:-720h}
       DATACENTER_ID: ${DATACENTER_ID:-0}
       WORKER_ID: ${WORKER_ID:-0}
       RATE_LIMIT_RPS: ${RATE_LIMIT_RPS:-100}
     volumes:
-      - tersewire_media:/data/media
+      - tersewire_data:/data
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:8080/api/v1/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
 
 volumes:
   tersewire_pgdata:
-  tersewire_redisdata:
-  tersewire_media:
+  tersewire_redis:
+  tersewire_data:

@@ -31,6 +31,7 @@ const RESERVED_HANDLES = new Set([
   'register',
   'logout',
   'admin',
+  'setup',
   'compose',
   'i',
   'about',
@@ -68,6 +69,15 @@ function formatBackendError(err: unknown, fallback: string): string {
     if (err.code === 'RATE_LIMITED') {
       return err.message || 'Too many attempts. Please wait a moment and try again.';
     }
+    if (err.code === 'REGISTRATION_CLOSED') {
+      return err.message || 'New sign-ups are currently closed on this instance.';
+    }
+    if (err.code === 'INVALID_INVITE') {
+      return err.message || 'Invite code is invalid, expired, or already used.';
+    }
+    if (err.code === 'ACCOUNT_SUSPENDED') {
+      return err.message || 'This account has been suspended.';
+    }
     return err.message || fallback;
   }
   if (err instanceof Error && err.message) {
@@ -76,11 +86,22 @@ function formatBackendError(err: unknown, fallback: string): string {
   return fallback;
 }
 
+function readInviteFromURL(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const params = new URLSearchParams(window.location.search);
+    return (params.get('invite') ?? '').trim();
+  } catch {
+    return '';
+  }
+}
+
 /**
  * Clean X-style Authentication Modal (600px max-width) with Log in & Create account tabs,
- * live validation, clear backend error reporting, and 1-click Demo accounts quick-sign-in.
+ * live validation, invite-only / closed registration handling, and 1-click Demo accounts sign-in.
  */
 export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp }: AuthModalProps) {
+  const config = useAppStore((s) => s.config);
   const storeAuthModal = useAppStore((s) => s.authModal);
   const storeCloseAuthModal = useAppStore((s) => s.closeAuthModal);
   const login = useAppStore((s) => s.login);
@@ -90,6 +111,9 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
   const open = openProp ?? storeAuthModal.open;
   const initialMode = modeProp ?? storeAuthModal.mode;
   const onClose = onCloseProp ?? storeCloseAuthModal;
+
+  const registrationMode = config.registration_mode ?? 'open';
+  const instanceName = config.name || 'Tersewire';
 
   const [tab, setTab] = useState<'login' | 'signup'>(initialMode);
 
@@ -103,12 +127,14 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
   const [handle, setHandle] = useState('');
   const [email, setEmail] = useState('');
   const [signupPassword, setSignupPassword] = useState('');
+  const [inviteCode, setInviteCode] = useState(() => readInviteFromURL());
   const [showSignupPassword, setShowSignupPassword] = useState(false);
   const [signupTouched, setSignupTouched] = useState({
     displayName: false,
     handle: false,
     email: false,
     password: false,
+    inviteCode: false,
   });
 
   // Shared submission state
@@ -118,12 +144,16 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
 
   const titleId = useId();
 
-  // Sync active tab and clear stale errors whenever modal opens or requested mode changes
+  // Sync active tab, URL invite param, and clear stale errors whenever modal opens
   useEffect(() => {
     if (open) {
       setTab(initialMode);
       setErrorMessage(null);
       setDemoLoadingHandle(null);
+      const urlInvite = readInviteFromURL();
+      if (urlInvite) {
+        setInviteCode(urlInvite);
+      }
     }
   }, [open, initialMode]);
 
@@ -187,16 +217,25 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
       ? 'Password must be at least 8 characters'
       : null;
 
+  const cleanInviteCode = inviteCode.trim();
+  const inviteRequired = registrationMode === 'invite_only';
+  const inviteCodeError =
+    inviteRequired && signupTouched.inviteCode && cleanInviteCode.length === 0
+      ? 'An invite code is required to register on this instance'
+      : null;
+
   const canSubmitLogin =
     identifier.trim().length > 0 && loginPassword.length > 0 && !submitting;
 
   const canSubmitSignup =
+    registrationMode !== 'closed' &&
     nameLen >= 1 &&
     nameLen <= 50 &&
     HANDLE_REGEX.test(cleanHandle) &&
     !RESERVED_HANDLES.has(cleanHandle.toLowerCase()) &&
     EMAIL_REGEX.test(cleanEmail) &&
     signupPassword.length >= 8 &&
+    (!inviteRequired || cleanInviteCode.length > 0) &&
     !submitting;
 
   async function handleLoginSubmit(event: FormEvent<HTMLFormElement>) {
@@ -248,6 +287,7 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
       handle: true,
       email: true,
       password: true,
+      inviteCode: true,
     });
     if (!canSubmitSignup) return;
 
@@ -259,8 +299,9 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
         handle: cleanHandle,
         email: cleanEmail.toLowerCase(),
         password: signupPassword,
+        invite_code: inviteRequired ? cleanInviteCode : undefined,
       });
-      addToast(`Welcome to Tersewire, @${user.handle}`);
+      addToast(`Welcome to ${instanceName}, @${user.handle}`);
       onClose();
     } catch (err) {
       setErrorMessage(formatBackendError(err, 'Could not create account. Please try again.'));
@@ -351,7 +392,7 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
             id={titleId}
             className="mb-5 mt-0 text-[26px] font-extrabold leading-8 text-[var(--text-primary)]"
           >
-            {tab === 'login' ? 'Sign in to Tersewire' : 'Create your account'}
+            {tab === 'login' ? `Sign in to ${instanceName}` : 'Create your account'}
           </h2>
 
           {errorMessage && (
@@ -482,8 +523,75 @@ export function AuthModal({ open: openProp, mode: modeProp, onClose: onCloseProp
                 </button>
               </p>
             </form>
+          ) : registrationMode === 'closed' ? (
+            <div className="flex flex-col gap-4">
+              <div
+                role="status"
+                className="flex items-start gap-3 rounded-[14px] border border-[var(--border-primary)] bg-[var(--bg-secondary)] p-4"
+              >
+                <AlertCircleIcon size={20} className="mt-0.5 shrink-0 text-[var(--text-secondary)]" />
+                <div>
+                  <p className="m-0 text-[15px] font-bold leading-5 text-[var(--text-primary)]">
+                    New sign-ups are currently closed on this instance
+                  </p>
+                  <p className="mb-0 mt-1 text-[14px] leading-5 text-[var(--text-secondary)]">
+                    Public account registration has been disabled by the instance administrator.
+                    Existing members can still log in.
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => switchTab('login')}
+                className="mt-1 h-[44px] w-full rounded-full border-0 bg-[var(--btn-inverted-bg)] text-[15px] font-bold text-[var(--btn-inverted-text)] transition-colors hover:bg-[var(--btn-inverted-hover)]"
+              >
+                Back to Log in
+              </button>
+            </div>
           ) : (
             <form onSubmit={handleSignupSubmit} noValidate className="flex flex-col gap-4">
+              {/* Invite Code (invite_only mode) */}
+              {inviteRequired && (
+                <div>
+                  <div
+                    className={`rounded-[4px] border px-3 py-2 ${
+                      inviteCodeError
+                        ? 'border-[var(--danger)]'
+                        : 'border-[var(--border-subtle)] focus-within:border-[var(--accent)]'
+                    }`}
+                  >
+                    <label
+                      htmlFor="tw-signup-invite"
+                      className={`block text-[12px] leading-4 ${
+                        inviteCodeError ? 'text-[var(--danger)]' : 'text-[var(--text-secondary)]'
+                      }`}
+                    >
+                      Invite code (required)
+                    </label>
+                    <input
+                      id="tw-signup-invite"
+                      type="text"
+                      autoComplete="off"
+                      spellCheck={false}
+                      value={inviteCode}
+                      onChange={(event) => {
+                        setInviteCode(event.target.value);
+                        if (errorMessage) setErrorMessage(null);
+                      }}
+                      onBlur={() => setSignupTouched((prev) => ({ ...prev, inviteCode: true }))}
+                      placeholder="Enter your invite code"
+                      className="mt-0.5 w-full border-0 bg-transparent font-mono text-[15px] leading-6 text-[var(--text-primary)] outline-none placeholder:font-sans placeholder:text-[var(--text-secondary)]/60"
+                    />
+                  </div>
+                  {inviteCodeError && (
+                    <p role="alert" className="mb-0 mt-1 text-[13px] text-[var(--danger)]">
+                      {inviteCodeError}
+                    </p>
+                  )}
+                </div>
+              )}
+
               {/* Display Name */}
               <div>
                 <div

@@ -99,6 +99,7 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
   const toggleMute = useAppStore((s) => s.toggleMute);
   const toggleBlock = useAppStore((s) => s.toggleBlock);
   const openLightbox = useAppStore((s) => s.openLightbox);
+  const openReportModal = useAppStore((s) => s.openReportModal);
   const addToast = useAppStore((s) => s.addToast);
 
   // Profile metadata state
@@ -808,6 +809,21 @@ export function ProfilePage({ initialView = 'profile' }: ProfilePageProps) {
                           {profileUser.is_blocking ? 'Unblock' : 'Block'} @{profileUser.handle}
                         </span>
                       </button>
+
+                      {currentUser && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setMenuOpen(false);
+                            openReportModal({ targetUser: profileUser });
+                          }}
+                          className="flex w-full items-center gap-3 border-0 bg-transparent px-4 py-3 text-left text-[15px] font-bold leading-5 text-[var(--danger)] transition-colors hover:bg-[var(--danger-tint)]"
+                        >
+                          <AlertCircleIcon size={18} className="shrink-0" />
+                          <span className="truncate">Report @{profileUser.handle}</span>
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>

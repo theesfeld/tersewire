@@ -915,3 +915,32 @@ func TestBatchHydrationLiveViewsAndFiltering(t *testing.T) {
 		t.Fatalf("expected p2 to be cached in Redis after PG fallback, exists=%d err=%v", exists, err)
 	}
 }
+
+func TestDynamicMaxCharsFunc(t *testing.T) {
+	env := setupTweetypieEnv(t)
+	alice := env.createUser(t, "alice")
+
+	limit := 80
+	env.svc.SetMaxCharsFunc(func() int { return limit })
+
+	// 80 chars succeeds; 81 chars fails with 422 POST_TOO_LONG.
+	if _, err := env.svc.CreatePost(env.ctx, alice.ID, tweetypie.CreatePostInput{Body: strings.Repeat("a", 80)}); err != nil {
+		t.Fatalf("expected 80-char post to succeed at limit=80: %v", err)
+	}
+	_, err := env.svc.CreatePost(env.ctx, alice.ID, tweetypie.CreatePostInput{Body: strings.Repeat("a", 81)})
+	assertAppErrorCode(t, err, http.StatusUnprocessableEntity, model.ErrCodePostTooLong)
+
+	// Dynamically raise limit to 320 without restarting service -> 300-char post succeeds.
+	limit = 320
+	if _, err := env.svc.CreatePost(env.ctx, alice.ID, tweetypie.CreatePostInput{Body: strings.Repeat("b", 300)}); err != nil {
+		t.Fatalf("expected 300-char post to succeed at limit=320: %v", err)
+	}
+	_, err = env.svc.CreatePost(env.ctx, alice.ID, tweetypie.CreatePostInput{Body: strings.Repeat("b", 321)})
+	assertAppErrorCode(t, err, http.StatusUnprocessableEntity, model.ErrCodePostTooLong)
+
+	// Unsetting SetMaxCharsFunc falls back to cfg.PostMaxChars (256).
+	env.svc.SetMaxCharsFunc(nil)
+	_, err = env.svc.CreatePost(env.ctx, alice.ID, tweetypie.CreatePostInput{Body: strings.Repeat("c", 257)})
+	assertAppErrorCode(t, err, http.StatusUnprocessableEntity, model.ErrCodePostTooLong)
+}
+

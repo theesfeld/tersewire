@@ -11,6 +11,7 @@ import { useAppStore } from '../store/useAppStore';
 import type { Post } from '../types/api';
 import { Avatar } from './Avatar';
 import {
+  AlertCircleIcon,
   BlockIcon,
   BookmarkIcon,
   LikeIcon,
@@ -81,7 +82,7 @@ function pluralize(count: number, singular: string, plural: string): string {
 /**
  * Pixel-accurate X.com Post Card supporting feed, ancestor, and focal thread views.
  * - Zero verification badges or checkmarks.
- * - Plain read-only view counters (never an analytics modal).
+ * - Plain read-only view counters (never an analytics modal), gated by config.enable_view_counters.
  * - Live normalized store hydration for optimistic like/repost/bookmark/mute/block updates.
  */
 export function PostCard({
@@ -122,9 +123,11 @@ export function PostCard({
   const liveQuotedPost =
     useAppStore((s) => (quotedId ? s.posts[quotedId] : undefined)) ?? displayPost.quote_of;
 
+  const enableViewCounters = useAppStore((s) => s.config.enable_view_counters);
   const currentUser = useAppStore((s) => s.currentUser);
   const focusedPostId = useAppStore((s) => s.focusedPostId);
   const openCompose = useAppStore((s) => s.openCompose);
+  const openReportModal = useAppStore((s) => s.openReportModal);
   const openLightbox = useAppStore((s) => s.openLightbox);
   const toggleLike = useAppStore((s) => s.toggleLike);
   const toggleRepost = useAppStore((s) => s.toggleRepost);
@@ -135,6 +138,8 @@ export function PostCard({
   const upsertPosts = useAppStore((s) => s.upsertPosts);
   const upsertUsers = useAppStore((s) => s.upsertUsers);
   const addToast = useAppStore((s) => s.addToast);
+
+  const showViewCounters = enableViewCounters !== false;
 
   const viewTrackerRef = useTrackPostView(displayPost.id);
 
@@ -425,6 +430,21 @@ export function PostCard({
                   {liveAuthor.is_blocking ? 'Unblock' : 'Block'} @{liveAuthor.handle}
                 </span>
               </button>
+              {currentUser && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    setMenuOpen(false);
+                    openReportModal({ targetPost: displayPost });
+                  }}
+                  className="flex w-full items-center gap-3 px-4 py-3 text-left text-[15px] font-bold leading-5 text-[var(--danger)] transition-colors hover:bg-[var(--danger-tint)]"
+                >
+                  <AlertCircleIcon size={18} className="shrink-0" />
+                  <span>Report post</span>
+                </button>
+              )}
             </>
           )}
         </div>
@@ -624,18 +644,22 @@ export function PostCard({
           <time dateTime={displayPost.created_at} className="tw-nums">
             {exactTime}
           </time>
-          <span aria-hidden="true">·</span>
-          <span
-            role="status"
-            title="Plain counter · Not used for ranking"
-            aria-label={`${formatFullCount(displayPost.view_count)} ${pluralize(displayPost.view_count, 'view', 'views')}. Plain counter, not used for ranking`}
-            className="inline-flex cursor-default select-none items-center gap-1"
-          >
-            <strong className="tw-nums font-bold text-[var(--text-primary)]">
-              {formatFullCount(displayPost.view_count)}
-            </strong>
-            <span>{pluralize(displayPost.view_count, 'View', 'Views')}</span>
-          </span>
+          {showViewCounters && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span
+                role="status"
+                title="Plain counter · Not used for ranking"
+                aria-label={`${formatFullCount(displayPost.view_count)} ${pluralize(displayPost.view_count, 'view', 'views')}. Plain counter, not used for ranking`}
+                className="inline-flex cursor-default select-none items-center gap-1"
+              >
+                <strong className="tw-nums font-bold text-[var(--text-primary)]">
+                  {formatFullCount(displayPost.view_count)}
+                </strong>
+                <span>{pluralize(displayPost.view_count, 'View', 'Views')}</span>
+              </span>
+            </>
+          )}
         </div>
 
         {/* Plain Horizontal Counter Strip (Zero Analytics Links) */}
@@ -664,16 +688,18 @@ export function PostCard({
             </strong>
             <span>{pluralize(displayPost.bookmark_count, 'Bookmark', 'Bookmarks')}</span>
           </span>
-          <span
-            role="status"
-            title="Plain counter · Not used for ranking"
-            className="inline-flex cursor-default select-none items-center gap-1"
-          >
-            <strong className="tw-nums font-bold text-[var(--text-primary)]">
-              {formatFullCount(displayPost.view_count)}
-            </strong>
-            <span>{pluralize(displayPost.view_count, 'View', 'Views')}</span>
-          </span>
+          {showViewCounters && (
+            <span
+              role="status"
+              title="Plain counter · Not used for ranking"
+              className="inline-flex cursor-default select-none items-center gap-1"
+            >
+              <strong className="tw-nums font-bold text-[var(--text-primary)]">
+                {formatFullCount(displayPost.view_count)}
+              </strong>
+              <span>{pluralize(displayPost.view_count, 'View', 'Views')}</span>
+            </span>
+          )}
         </div>
 
         {/* Full-Width Icon Action Bar */}
@@ -971,20 +997,22 @@ export function PostCard({
             </button>
 
             {/* Plain Read-Only View Counter (Strictly non-interactive, zero analytics modal) */}
-            <span
-              role="status"
-              title="Plain counter · Not used for ranking"
-              aria-label={`${formatFullCount(displayPost.view_count)} ${pluralize(displayPost.view_count, 'view', 'views')}. Plain counter, not used for ranking`}
-              onClick={(event) => event.stopPropagation()}
-              className="inline-flex cursor-default select-none items-center text-[var(--text-secondary)]"
-            >
-              <span className="flex h-[34px] w-[34px] items-center justify-center">
-                <ViewsIcon size={18.75} />
+            {showViewCounters && (
+              <span
+                role="status"
+                title="Plain counter · Not used for ranking"
+                aria-label={`${formatFullCount(displayPost.view_count)} ${pluralize(displayPost.view_count, 'view', 'views')}. Plain counter, not used for ranking`}
+                onClick={(event) => event.stopPropagation()}
+                className="inline-flex cursor-default select-none items-center text-[var(--text-secondary)]"
+              >
+                <span className="flex h-[34px] w-[34px] items-center justify-center">
+                  <ViewsIcon size={18.75} />
+                </span>
+                {viewCountText && (
+                  <span className="tw-nums pr-1 text-[13px] leading-4">{viewCountText}</span>
+                )}
               </span>
-              {viewCountText && (
-                <span className="tw-nums pr-1 text-[13px] leading-4">{viewCountText}</span>
-              )}
-            </span>
+            )}
 
             {/* Right Cluster: Bookmark + Share */}
             <div className="flex items-center gap-0.5">

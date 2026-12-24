@@ -42,11 +42,12 @@ func (g *gateway) handleGetUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	pub := user.PublicCopy()
 	if viewerID := viewerIDFromContext(r.Context()); viewerID != nil && g.svc.Flock != nil {
-		_ = g.svc.Flock.AnnotateUsers(r.Context(), viewerID, []*model.User{user})
+		_ = g.svc.Flock.AnnotateUsers(r.Context(), viewerID, []*model.User{pub})
 	}
 
-	writeJSON(w, http.StatusOK, userResponse{User: user})
+	writeJSON(w, http.StatusOK, userResponse{User: pub})
 }
 
 func (g *gateway) handleUpdateMe(w http.ResponseWriter, r *http.Request) {

@@ -218,11 +218,29 @@ func sessionMaxAge(cfg *config.Config) int {
 	return int(ttl.Seconds())
 }
 
-func cookieSecure(cfg *config.Config) bool {
-	return cfg != nil && cfg.CookieSecure
+func cookieSecure(r *http.Request, cfg *config.Config, trustProxy bool) bool {
+	if cfg != nil && cfg.CookieSecure {
+		return true
+	}
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	if trustProxy {
+		xfProto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
+		if idx := strings.IndexByte(xfProto, ','); idx >= 0 {
+			xfProto = strings.TrimSpace(xfProto[:idx])
+		}
+		if strings.EqualFold(xfProto, "https") {
+			return true
+		}
+	}
+	return false
 }
 
-func setSessionCookie(w http.ResponseWriter, cfg *config.Config, token string) {
+func setSessionCookie(w http.ResponseWriter, r *http.Request, cfg *config.Config, trustProxy bool, token string) {
 	maxAge := sessionMaxAge(cfg)
 	http.SetCookie(w, &http.Cookie{
 		Name:     SessionCookieName,
@@ -231,13 +249,13 @@ func setSessionCookie(w http.ResponseWriter, cfg *config.Config, token string) {
 		MaxAge:   maxAge,
 		Expires:  time.Now().UTC().Add(time.Duration(maxAge) * time.Second),
 		HttpOnly: true,
-		Secure:   cookieSecure(cfg),
+		Secure:   cookieSecure(r, cfg, trustProxy),
 		SameSite: http.SameSiteLaxMode,
 	})
 }
 
-func clearSessionCookie(w http.ResponseWriter, r *http.Request, cfg *config.Config) {
-	sec := cookieSecure(cfg)
+func clearSessionCookie(w http.ResponseWriter, r *http.Request, cfg *config.Config, trustProxy bool) {
+	sec := cookieSecure(r, cfg, trustProxy)
 	http.SetCookie(w, &http.Cookie{
 		Name:     SessionCookieName,
 		Value:    "",
