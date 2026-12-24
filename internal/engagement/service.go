@@ -551,12 +551,24 @@ func (s *Service) ClearBookmarks(ctx context.Context, userID int64) error {
 		break
 	}
 
-	// 2. Delete only bookmarks whose posts rows are already locked FOR NO KEY UPDATE.
+	// 2. Pre-lock matching bookmarks in strict post_id ASC FOR UPDATE order via CTE
+	// before deleting so Tier 2 bookmark lock order matches concurrent folder operations
+	// (e.g. DeleteBookmarkFolder locking bookmarks ORDER BY post_id ASC FOR NO KEY UPDATE)
+	// regardless of heap TID order.
 	rows, err := tx.Query(ctx, `
-		DELETE FROM bookmarks
-		WHERE user_id = $1
-		  AND post_id = ANY($2::bigint[])
-		RETURNING post_id
+		WITH locked AS (
+			SELECT user_id, post_id
+			FROM bookmarks
+			WHERE user_id = $1
+			  AND post_id = ANY($2::bigint[])
+			ORDER BY post_id ASC
+			FOR UPDATE
+		)
+		DELETE FROM bookmarks b
+		USING locked l
+		WHERE b.user_id = l.user_id
+		  AND b.post_id = l.post_id
+		RETURNING b.post_id
 	`, userID, lockedPostIDs)
 	if err != nil {
 		return fmt.Errorf("clear bookmarks: %w", err)

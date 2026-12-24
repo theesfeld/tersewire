@@ -3549,3 +3549,426 @@ func TestDeleteUserAccountConcurrentMutualTier6TablesZeroDeadlock(t *testing.T) 
 		}
 	}
 }
+
+// TestPruneExpiredSessionsConcurrentRevocationZeroDeadlock is a regression test for Pass 6 Finding 3:
+// Inserting expired sessions whose expires_at order strictly opposes heap/PK (token_hash) order and
+// racing PruneExpiredSessions against ForceLogoutUser, SuspendUser, and DeleteUserAccount must lock
+// matching session rows in deterministic token_hash ASC order and suffer zero 40P01 deadlocks.
+func TestPruneExpiredSessionsConcurrentRevocationZeroDeadlock(t *testing.T) {
+	iso := setupIsolatedDB(t)
+	ctx := context.Background()
+
+	svc, err := New(ctx, iso.pool, t.TempDir(), "", "external", "external", "", 256, false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	svc.SetRedis(iso.rdb)
+
+	if _, err := iso.pool.Exec(ctx, `
+		INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role)
+		VALUES
+			(6000, 'sa6000',     'sa6000',     'sa6000@local.test',     'h', 'SA',     'superadmin'),
+			(6001, 'p6f3_keep',  'p6f3_keep',  'p6f3_keep@local.test',  'h', 'Keeper', 'user')
+	`); err != nil {
+		t.Fatalf("seed superadmin and keeper: %v", err)
+	}
+
+	// Insert one active session for keeper that must survive every prune round.
+	keeperHash := make([]byte, 32)
+	keeperHash[0] = 0x80
+	keeperHash[31] = 0xff
+	if _, err := iso.pool.Exec(ctx, `
+		INSERT INTO sessions (token_hash, user_id, expires_at)
+		VALUES ($1, 6001, NOW() + INTERVAL '2 hours')
+	`, keeperHash); err != nil {
+		t.Fatalf("seed keeper active session: %v", err)
+	}
+
+	const rounds = 20
+	const sessionsPerUser = 24
+	for round := 0; round < rounds; round++ {
+		baseUID := int64(6100 + round*10)
+		uLogout := baseUID + 1
+		uSuspend := baseUID + 2
+		uDelete := baseUID + 3
+		h1 := fmt.Sprintf("p6f3_r%d_lo", round)
+		h2 := fmt.Sprintf("p6f3_r%d_su", round)
+		h3 := fmt.Sprintf("p6f3_r%d_de", round)
+
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role)
+			VALUES
+				($1, $4, $4, $7, 'h', 'Logout',  'user'),
+				($2, $5, $5, $8, 'h', 'Suspend', 'user'),
+				($3, $6, $6, $9, 'h', 'Delete',  'user')
+		`, uLogout, uSuspend, uDelete, h1, h2, h3, h1+"@local.test", h2+"@local.test", h3+"@local.test"); err != nil {
+			t.Fatalf("round %d seed users: %v", round, err)
+		}
+
+		// Insert expired sessions whose expires_at order opposes heap/PK (token_hash) order,
+		// interleaved with active sessions for each target user.
+		activeKeys := make([]string, 0, 3*4)
+		for uIdx, uid := range []int64{uLogout, uSuspend, uDelete} {
+			for i := 0; i < sessionsPerUser; i++ {
+				// Alternate heap insertion direction across rounds so both heap-vs-expires_at
+				// and heap-vs-PK inversions are exercised.
+				idx := i
+				if round%2 == 1 {
+					idx = sessionsPerUser - 1 - i
+				}
+				hash := make([]byte, 32)
+				hash[0] = byte(idx)
+				hash[1] = byte(uIdx)
+				hash[2] = byte(round)
+				hash[31] = byte(idx ^ 0x5a)
+
+				var expiresAt time.Time
+				if idx%6 == 3 {
+					// Active session interleaved in token_hash order.
+					expiresAt = time.Now().UTC().Add(time.Hour)
+					key := "sess:" + hex.EncodeToString(hash)
+					iso.rdb.Set(ctx, key, strconv.FormatInt(uid, 10), 5*time.Minute)
+					activeKeys = append(activeKeys, key)
+				} else {
+					// Strictly descending expires_at for ascending token_hash (so idx_sessions_expires_at
+					// scans in the exact reverse order of token_hash ASC / heap order).
+					expiresAt = time.Now().UTC().Add(-time.Duration(idx+1) * time.Minute)
+				}
+				if _, err := iso.pool.Exec(ctx, `
+					INSERT INTO sessions (token_hash, user_id, expires_at)
+					VALUES ($1, $2, $3)
+				`, hash, uid, expiresAt); err != nil {
+					t.Fatalf("round %d insert session u=%d i=%d: %v", round, uid, i, err)
+				}
+			}
+		}
+
+		startCh := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan error, 5)
+
+		// Two concurrent PruneExpiredSessions callers racing ForceLogoutUser, SuspendUser, and DeleteUserAccount.
+		for p := 0; p < 2; p++ {
+			pIdx := p
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-startCh
+				if _, pErr := svc.PruneExpiredSessions(ctx); pErr != nil {
+					errCh <- fmt.Errorf("PruneExpiredSessions#%d: %w", pIdx, pErr)
+				}
+			}()
+		}
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if _, fErr := svc.ForceLogoutUser(ctx, uLogout); fErr != nil {
+				errCh <- fmt.Errorf("ForceLogoutUser: %w", fErr)
+			}
+		}()
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if sErr := svc.SuspendUser(ctx, 6000, uSuspend); sErr != nil {
+				errCh <- fmt.Errorf("SuspendUser: %w", sErr)
+			}
+		}()
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if dErr := svc.DeleteUserAccount(ctx, 6000, uDelete); dErr != nil {
+				errCh <- fmt.Errorf("DeleteUserAccount: %w", dErr)
+			}
+		}()
+
+		close(startCh)
+		wg.Wait()
+		close(errCh)
+
+		for gErr := range errCh {
+			var pgErr *pgconn.PgError
+			if errors.As(gErr, &pgErr) && pgErr.Code == "40P01" {
+				t.Fatalf("round %d hit PostgreSQL 40P01 deadlock: %v", round, gErr)
+			}
+			t.Fatalf("round %d unexpected concurrent session error: %v", round, gErr)
+		}
+
+		// Verify 0 sessions remain for the 3 target users and 0 expired sessions remain globally.
+		var remaining int
+		if err := iso.pool.QueryRow(ctx, `
+			SELECT COUNT(*)
+			FROM sessions
+			WHERE user_id IN ($1, $2, $3) OR expires_at <= NOW()
+		`, uLogout, uSuspend, uDelete).Scan(&remaining); err != nil {
+			t.Fatalf("round %d check remaining sessions: %v", round, err)
+		}
+		if remaining != 0 {
+			t.Fatalf("round %d expected 0 remaining target/expired sessions, got %d", round, remaining)
+		}
+
+		// Verify keeper's active session is untouched.
+		var keeperSessions int
+		if err := iso.pool.QueryRow(ctx, `SELECT COUNT(*) FROM sessions WHERE user_id = 6001`).Scan(&keeperSessions); err != nil {
+			t.Fatalf("round %d check keeper session: %v", round, err)
+		}
+		if keeperSessions != 1 {
+			t.Fatalf("round %d expected keeper active session preserved, got %d", round, keeperSessions)
+		}
+
+		// Verify active sessions for the 3 revoked users were evicted from Redis.
+		for _, key := range activeKeys {
+			if exists := iso.rdb.Exists(ctx, key).Val(); exists != 0 {
+				t.Fatalf("round %d expected active Redis session key %s evicted", round, key)
+			}
+		}
+	}
+}
+
+// TestSetUserRoleLastSuperadminConcurrentDemotionWriteSkew is a regression test for Pass 6 Finding 4:
+// Concurrent SetUserRole calls attempting to demote the last 2 (or 3) superadmins simultaneously must
+// serialize via ORDER BY id ASC FOR UPDATE on superadmin rows so at least 1 superadmin always remains
+// (never 0) with zero 40P01 deadlocks.
+func TestSetUserRoleLastSuperadminConcurrentDemotionWriteSkew(t *testing.T) {
+	iso := setupIsolatedDB(t)
+	ctx := context.Background()
+
+	svc, err := New(ctx, iso.pool, t.TempDir(), "", "external", "external", "", 256, false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	svc.SetRedis(iso.rdb)
+
+	const (
+		sa1ID int64 = 7001
+		sa2ID int64 = 7002
+		sa3ID int64 = 7003
+	)
+	if _, err := iso.pool.Exec(ctx, `
+		INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role)
+		VALUES
+			($1, 'p6f4_sa1', 'p6f4_sa1', 'p6f4_sa1@local.test', 'h', 'SA1', 'superadmin'),
+			($2, 'p6f4_sa2', 'p6f4_sa2', 'p6f4_sa2@local.test', 'h', 'SA2', 'superadmin'),
+			($3, 'p6f4_sa3', 'p6f4_sa3', 'p6f4_sa3@local.test', 'h', 'SA3', 'user')
+	`, sa1ID, sa2ID, sa3ID); err != nil {
+		t.Fatalf("seed superadmins: %v", err)
+	}
+
+	// Phase 1: 15 rounds racing 2 concurrent SetUserRole calls demoting the last 2 superadmins (U1 < U2).
+	const rounds = 15
+	for round := 0; round < rounds; round++ {
+		if _, err := iso.pool.Exec(ctx, `
+			UPDATE users
+			SET role = CASE WHEN id IN ($1, $2) THEN 'superadmin' ELSE 'user' END
+		`, sa1ID, sa2ID); err != nil {
+			t.Fatalf("round %d reset roles: %v", round, err)
+		}
+
+		targetRole := model.RoleUser
+		if round%2 == 1 {
+			targetRole = model.RoleModerator
+		}
+
+		startCh := make(chan struct{})
+		var wg sync.WaitGroup
+		results := make([]error, 2)
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			results[0] = svc.SetUserRole(ctx, sa2ID, sa1ID, targetRole)
+		}()
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			results[1] = svc.SetUserRole(ctx, sa1ID, sa2ID, targetRole)
+		}()
+
+		close(startCh)
+		wg.Wait()
+
+		var succeeded, rejected int
+		for idx, rErr := range results {
+			switch {
+			case rErr == nil:
+				succeeded++
+			case isAppErr(rErr, http.StatusUnprocessableEntity, model.ErrCodeValidationError):
+				rejected++
+			default:
+				t.Fatalf("round %d worker %d unexpected error (deadlock or wrong code): %v", round, idx, rErr)
+			}
+		}
+		if succeeded != 1 || rejected != 1 {
+			t.Fatalf("round %d expected exactly 1 success and 1 last-superadmin rejection, got succeeded=%d rejected=%d (errs=%v)",
+				round, succeeded, rejected, results)
+		}
+
+		var remainingSuperadmins int
+		if err := iso.pool.QueryRow(ctx, `SELECT COUNT(*) FROM users WHERE role = 'superadmin'`).Scan(&remainingSuperadmins); err != nil {
+			t.Fatalf("round %d count superadmins: %v", round, err)
+		}
+		if remainingSuperadmins != 1 {
+			t.Fatalf("round %d write-skew detected: expected remaining superadmins=1, got %d", round, remainingSuperadmins)
+		}
+	}
+
+	// Phase 2: 5 rounds racing 3 concurrent SetUserRole calls demoting all 3 superadmins simultaneously.
+	for round := 0; round < 5; round++ {
+		if _, err := iso.pool.Exec(ctx, `
+			UPDATE users SET role = 'superadmin' WHERE id IN ($1, $2, $3)
+		`, sa1ID, sa2ID, sa3ID); err != nil {
+			t.Fatalf("3-way round %d reset roles: %v", round, err)
+		}
+
+		startCh := make(chan struct{})
+		var wg sync.WaitGroup
+		results := make([]error, 3)
+		ids := []int64{sa1ID, sa2ID, sa3ID}
+		for i, uid := range ids {
+			idx, target := i, uid
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-startCh
+				results[idx] = svc.SetUserRole(ctx, sa1ID, target, model.RoleUser)
+			}()
+		}
+		close(startCh)
+		wg.Wait()
+
+		var succeeded, rejected int
+		for idx, rErr := range results {
+			switch {
+			case rErr == nil:
+				succeeded++
+			case isAppErr(rErr, http.StatusUnprocessableEntity, model.ErrCodeValidationError):
+				rejected++
+			default:
+				t.Fatalf("3-way round %d worker %d unexpected error: %v", round, idx, rErr)
+			}
+		}
+		if succeeded != 2 || rejected != 1 {
+			t.Fatalf("3-way round %d expected 2 successes and 1 rejection, got succeeded=%d rejected=%d (errs=%v)",
+				round, succeeded, rejected, results)
+		}
+
+		var remainingSuperadmins int
+		if err := iso.pool.QueryRow(ctx, `SELECT COUNT(*) FROM users WHERE role = 'superadmin'`).Scan(&remainingSuperadmins); err != nil {
+			t.Fatalf("3-way round %d count superadmins: %v", round, err)
+		}
+		if remainingSuperadmins != 1 {
+			t.Fatalf("3-way round %d expected remaining superadmins=1, got %d", round, remainingSuperadmins)
+		}
+	}
+}
+
+// TestSetUserRoleConcurrentWithDeleteUserAccountZeroDeadlock is a regression test for Pass 6 Finding 4:
+// Racing SetUserRole(U1, "user") against DeleteUserAccount(U2) (with only 2 superadmins U1, U2)
+// and against DeleteUserAccount of a regular user who follows both U1 and U2 must suffer zero 40P01
+// deadlocks and always preserve remaining superadmins == 1.
+func TestSetUserRoleConcurrentWithDeleteUserAccountZeroDeadlock(t *testing.T) {
+	iso := setupIsolatedDB(t)
+	ctx := context.Background()
+
+	svc, err := New(ctx, iso.pool, t.TempDir(), "", "external", "external", "", 256, false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	svc.SetRedis(iso.rdb)
+
+	const rounds = 12
+	for round := 0; round < rounds; round++ {
+		// Clean prior round's users so only this round's 2 superadmins exist.
+		if _, err := iso.pool.Exec(ctx, `DELETE FROM users`); err != nil {
+			t.Fatalf("round %d clean users: %v", round, err)
+		}
+
+		baseUID := int64(7500 + round*10)
+		u1ID := baseUID + 1
+		u2ID := baseUID + 2
+		followerID := baseUID + 3
+		h1 := fmt.Sprintf("p6f4d_r%d_u1", round)
+		h2 := fmt.Sprintf("p6f4d_r%d_u2", round)
+		h3 := fmt.Sprintf("p6f4d_r%d_fl", round)
+
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role, follower_count, following_count)
+			VALUES
+				($1, $4, $4, $7, 'h', 'SA1',      'superadmin', 1, 0),
+				($2, $5, $5, $8, 'h', 'SA2',      'superadmin', 1, 0),
+				($3, $6, $6, $9, 'h', 'Follower', 'user',       0, 2)
+		`, u1ID, u2ID, followerID, h1, h2, h3, h1+"@local.test", h2+"@local.test", h3+"@local.test"); err != nil {
+			t.Fatalf("round %d seed users: %v", round, err)
+		}
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO flock_edges (source_id, destination_id, edge_type, state, position)
+			VALUES
+				($1, $2, 'FOLLOW', 1, 1),
+				($1, $3, 'FOLLOW', 1, 2)
+		`, followerID, u1ID, u2ID); err != nil {
+			t.Fatalf("round %d seed follow edges: %v", round, err)
+		}
+
+		startCh := make(chan struct{})
+		var wg sync.WaitGroup
+		var (
+			demoteU1Err error
+			deleteU2Err error
+			deleteFlErr error
+		)
+
+		// 1. Demote U1 to 'user' (locks Tier 5 {U1, U2} in id ASC order).
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			demoteU1Err = svc.SetUserRole(ctx, u2ID, u1ID, model.RoleUser)
+		}()
+
+		// 2. Attempt DeleteUserAccount(U2) (must reject with 403 FORBIDDEN because U2 is superadmin).
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			deleteU2Err = svc.DeleteUserAccount(ctx, u1ID, u2ID)
+		}()
+
+		// 3. Delete followerID (locks Tier 5 {U1, U2, followerID} in id ASC order simultaneously with SetUserRole).
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			deleteFlErr = svc.DeleteUserAccount(ctx, u2ID, followerID)
+		}()
+
+		close(startCh)
+		wg.Wait()
+
+		if demoteU1Err != nil {
+			t.Fatalf("round %d SetUserRole(U1, user) unexpected error: %v", round, demoteU1Err)
+		}
+		if !isAppErr(deleteU2Err, http.StatusForbidden, model.ErrCodeForbidden) {
+			t.Fatalf("round %d expected 403 FORBIDDEN on DeleteUserAccount(U2), got %v", round, deleteU2Err)
+		}
+		if deleteFlErr != nil {
+			t.Fatalf("round %d DeleteUserAccount(follower) unexpected error (deadlock or failure): %v", round, deleteFlErr)
+		}
+
+		var remainingSuperadmins int
+		if err := iso.pool.QueryRow(ctx, `SELECT COUNT(*) FROM users WHERE role = 'superadmin'`).Scan(&remainingSuperadmins); err != nil {
+			t.Fatalf("round %d count superadmins: %v", round, err)
+		}
+		if remainingSuperadmins != 1 {
+			t.Fatalf("round %d expected remaining superadmins=1, got %d", round, remainingSuperadmins)
+		}
+	}
+}
+

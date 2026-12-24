@@ -404,12 +404,23 @@ func (s *Service) UnreadCount(ctx context.Context, recipientID int64) (int64, er
 }
 
 // MarkAllRead marks every unread notification for recipientID as read.
+// Pre-locks unread rows in strict id ASC order to match concurrent cleanup
+// transactions (cleanNotificationsTx) and avoid 40P01 deadlocks from descending
+// index scans on idx_notifications_recipient_unread.
 func (s *Service) MarkAllRead(ctx context.Context, recipientID int64) error {
 	_, err := s.db.Exec(ctx, `
-		UPDATE notifications
+		WITH locked AS (
+			SELECT id
+			FROM notifications
+			WHERE recipient_id = $1
+			  AND read_at IS NULL
+			ORDER BY id ASC
+			FOR NO KEY UPDATE
+		)
+		UPDATE notifications n
 		SET read_at = NOW()
-		WHERE recipient_id = $1
-		  AND read_at IS NULL
+		FROM locked l
+		WHERE n.id = l.id
 	`, recipientID)
 	if err != nil {
 		return fmt.Errorf("mark all notifications read: %w", err)
@@ -418,16 +429,27 @@ func (s *Service) MarkAllRead(ctx context.Context, recipientID int64) error {
 }
 
 // MarkReadUpTo marks all unread notifications for recipientID with id <= maxID as read.
+// Pre-locks unread rows in strict id ASC order to match concurrent cleanup
+// transactions (cleanNotificationsTx) and avoid 40P01 deadlocks from descending
+// index scans on idx_notifications_recipient_unread.
 func (s *Service) MarkReadUpTo(ctx context.Context, recipientID, maxID int64) error {
 	if maxID <= 0 {
 		return model.ErrValidation("up_to_id must be a positive snowflake ID")
 	}
 	_, err := s.db.Exec(ctx, `
-		UPDATE notifications
+		WITH locked AS (
+			SELECT id
+			FROM notifications
+			WHERE recipient_id = $1
+			  AND read_at IS NULL
+			  AND id <= $2
+			ORDER BY id ASC
+			FOR NO KEY UPDATE
+		)
+		UPDATE notifications n
 		SET read_at = NOW()
-		WHERE recipient_id = $1
-		  AND read_at IS NULL
-		  AND id <= $2
+		FROM locked l
+		WHERE n.id = l.id
 	`, recipientID, maxID)
 	if err != nil {
 		return fmt.Errorf("mark notifications read up to %d: %w", maxID, err)

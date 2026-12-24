@@ -740,20 +740,52 @@ func (s *Service) SetUserRole(ctx context.Context, actorID, targetID int64, role
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var currentRole string
-	err = tx.QueryRow(ctx, `SELECT role FROM users WHERE id = $1 FOR UPDATE`, targetID).Scan(&currentRole)
+	// Lock all current superadmins plus targetID in one strictly ascending Tier 5
+	// (users.id ASC FOR UPDATE) pass so concurrent demotions of the last superadmins
+	// serialize cleanly without deadlocks or write-skew.
+	rows, err := tx.Query(ctx, `
+		SELECT id, role
+		FROM users
+		WHERE role = 'superadmin' OR id = $1
+		ORDER BY id ASC
+		FOR UPDATE
+	`, targetID)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return model.ErrNotFound("User not found")
+		return fmt.Errorf("lock users for role change: %w", err)
+	}
+	var (
+		targetFound     bool
+		currentRole     string
+		superadminCount int64
+	)
+	for rows.Next() {
+		var (
+			uid   int64
+			uRole string
+		)
+		if scanErr := rows.Scan(&uid, &uRole); scanErr != nil {
+			rows.Close()
+			return fmt.Errorf("scan locked user for role change: %w", scanErr)
 		}
-		return fmt.Errorf("lookup user for role change: %w", err)
+		if uRole == model.RoleSuperadmin {
+			superadminCount++
+		}
+		if uid == targetID {
+			targetFound = true
+			currentRole = uRole
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("iterate locked users for role change: %w", err)
+	}
+	rows.Close()
+
+	if !targetFound {
+		return model.ErrNotFound("User not found")
 	}
 
 	if currentRole == model.RoleSuperadmin && role != model.RoleSuperadmin {
-		var superadminCount int64
-		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM users WHERE role = 'superadmin'`).Scan(&superadminCount); err != nil {
-			return fmt.Errorf("count superadmins: %w", err)
-		}
 		if superadminCount <= 1 {
 			return model.ErrValidation("Cannot demote the last superadmin on the instance")
 		}
@@ -1182,8 +1214,21 @@ func (s *Service) deleteUserAccountAttempt(ctx context.Context, targetID int64) 
 }
 
 // PruneExpiredSessions removes all expired rows from the sessions table and returns the deleted count.
+// Rows are pre-locked in deterministic PK order (token_hash ASC) before deletion so concurrent
+// per-user session revocations (deleteUserSessionsTx) never deadlock (40P01).
 func (s *Service) PruneExpiredSessions(ctx context.Context) (int64, error) {
-	tag, err := s.db.Exec(ctx, `DELETE FROM sessions WHERE expires_at <= NOW()`)
+	tag, err := s.db.Exec(ctx, `
+		WITH locked AS MATERIALIZED (
+			SELECT token_hash
+			FROM sessions
+			WHERE expires_at <= NOW()
+			ORDER BY token_hash ASC
+			FOR UPDATE
+		)
+		DELETE FROM sessions s
+		USING locked l
+		WHERE s.token_hash = l.token_hash
+	`)
 	if err != nil {
 		return 0, fmt.Errorf("prune expired sessions: %w", err)
 	}
@@ -2587,7 +2632,19 @@ func queryInt64ListTx(ctx context.Context, tx pgx.Tx, query string, args ...any)
 }
 
 func deleteUserSessionsTx(ctx context.Context, tx pgx.Tx, userID int64) ([][]byte, error) {
-	rows, err := tx.Query(ctx, `DELETE FROM sessions WHERE user_id = $1 RETURNING token_hash`, userID)
+	rows, err := tx.Query(ctx, `
+		WITH locked AS MATERIALIZED (
+			SELECT token_hash
+			FROM sessions
+			WHERE user_id = $1
+			ORDER BY token_hash ASC
+			FOR UPDATE
+		)
+		DELETE FROM sessions s
+		USING locked l
+		WHERE s.token_hash = l.token_hash
+		RETURNING s.token_hash
+	`, userID)
 	if err != nil {
 		return nil, err
 	}

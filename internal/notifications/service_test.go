@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
@@ -716,6 +717,367 @@ func TestNotifyLockOrder_PostsBeforeUsersAndUsersAsc(t *testing.T) {
 		}
 		if unread != 0 {
 			t.Fatalf("UnreadCount = %d, want 0", unread)
+		}
+	})
+}
+
+func isDeadlockErr(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "40P01"
+}
+
+func seedUnreadNotifications(t *testing.T, ctx context.Context, pool *pgxpool.Pool, sf *snowflake.Generator, recipientID, actorID int64, n int) []int64 {
+	t.Helper()
+	ids := make([]int64, n)
+	for i := 0; i < n; i++ {
+		ids[i] = sf.MustNextID()
+	}
+	_, err := pool.Exec(ctx, `
+		INSERT INTO notifications (id, recipient_id, actor_id, type)
+		SELECT id, $2, $3, 'FOLLOW'
+		FROM unnest($1::bigint[]) AS id
+	`, ids, recipientID, actorID)
+	if err != nil {
+		t.Fatalf("seed %d unread notifications: %v", n, err)
+	}
+	return ids
+}
+
+func TestMarkReadAscendingLockOrderNoDeadlock(t *testing.T) {
+	svc, pool, _, sf := setupNotifTest(t)
+	ctx := context.Background()
+
+	// Seed noise notifications for a separate user and ANALYZE notifications so the
+	// planner selects idx_notifications_recipient_unread (recipient_id, id DESC) rather
+	// than a sequential scan.
+	noiseRecipient := insertNotifTestUser(t, ctx, pool, sf)
+	noiseActor := insertNotifTestUser(t, ctx, pool, sf)
+	seedUnreadNotifications(t, ctx, pool, sf, noiseRecipient.ID, noiseActor.ID, 250)
+	if _, err := pool.Exec(ctx, `ANALYZE notifications`); err != nil {
+		t.Fatalf("ANALYZE notifications: %v", err)
+	}
+
+	t.Run("MarkAllRead_deterministic_ascending_lock_order", func(t *testing.T) {
+		recipient := insertNotifTestUser(t, ctx, pool, sf)
+		actor := insertNotifTestUser(t, ctx, pool, sf)
+
+		const total = 50
+		ids := seedUnreadNotifications(t, ctx, pool, sf, recipient.ID, actor.ID, total)
+		if _, err := pool.Exec(ctx, `ANALYZE notifications`); err != nil {
+			t.Fatalf("ANALYZE notifications: %v", err)
+		}
+
+		tx1, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin tx1: %v", err)
+		}
+		defer func() { _ = tx1.Rollback(ctx) }()
+
+		var tx1PID int32
+		if err := tx1.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&tx1PID); err != nil {
+			t.Fatalf("get tx1 pid: %v", err)
+		}
+
+		// tx1 holds the lowest-ID unread notification FOR UPDATE first (ascending order start).
+		var lockedLow int64
+		if err := tx1.QueryRow(ctx, `
+			SELECT id FROM notifications
+			WHERE id = $1
+			ORDER BY id ASC
+			FOR UPDATE
+		`, ids[0]).Scan(&lockedLow); err != nil {
+			t.Fatalf("tx1 lock lowest notification: %v", err)
+		}
+
+		doneCh := make(chan error, 1)
+		go func() {
+			doneCh <- svc.MarkAllRead(ctx, recipient.ID)
+		}()
+
+		// Wait until MarkAllRead blocks on tx1's lock on ids[0].
+		// Without the ascending PK CTE fix, scanning idx_notifications_recipient_unread DESC
+		// locks ids[49..1] BEFORE blocking on ids[0], causing a deterministic 40P01 deadlock below.
+		waitForBlockingPeer(t, ctx, pool, tx1PID, doneCh)
+
+		// Delete ids[0] and ids[25..49] (26 rows) in ascending PK order, matching cleanNotificationsTx.
+		toDelete := make([]int64, 0, 1+(total-25))
+		toDelete = append(toDelete, ids[0])
+		toDelete = append(toDelete, ids[25:]...)
+
+		lockCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		if _, err := tx1.Exec(lockCtx, `
+			SELECT id
+			FROM notifications
+			WHERE recipient_id = $1
+			  AND id = ANY($2::bigint[])
+			ORDER BY id ASC
+			FOR UPDATE
+		`, recipient.ID, toDelete); err != nil {
+			if isDeadlockErr(err) {
+				t.Fatalf("tx1 hit SQLSTATE 40P01 deadlock against MarkAllRead: %v", err)
+			}
+			t.Fatalf("tx1 ascending lock notifications: %v", err)
+		}
+		if _, err := tx1.Exec(lockCtx, `
+			DELETE FROM notifications
+			WHERE recipient_id = $1
+			  AND id = ANY($2::bigint[])
+		`, recipient.ID, toDelete); err != nil {
+			t.Fatalf("tx1 delete notifications: %v", err)
+		}
+		if err := tx1.Commit(ctx); err != nil {
+			t.Fatalf("commit tx1: %v", err)
+		}
+
+		select {
+		case err := <-doneCh:
+			if err != nil {
+				if isDeadlockErr(err) {
+					t.Fatalf("MarkAllRead hit SQLSTATE 40P01 deadlock: %v", err)
+				}
+				t.Fatalf("MarkAllRead failed: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for MarkAllRead after tx1 commit")
+		}
+
+		unread, err := svc.UnreadCount(ctx, recipient.ID)
+		if err != nil {
+			t.Fatalf("UnreadCount: %v", err)
+		}
+		if unread != 0 {
+			t.Fatalf("UnreadCount = %d, want 0", unread)
+		}
+
+		var remaining int
+		if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM notifications WHERE recipient_id = $1`, recipient.ID).Scan(&remaining); err != nil {
+			t.Fatalf("count remaining notifications: %v", err)
+		}
+		wantRemaining := total - len(toDelete)
+		if remaining != wantRemaining {
+			t.Fatalf("remaining notifications = %d, want %d", remaining, wantRemaining)
+		}
+	})
+
+	t.Run("MarkReadUpTo_deterministic_ascending_lock_order", func(t *testing.T) {
+		recipient := insertNotifTestUser(t, ctx, pool, sf)
+		actor := insertNotifTestUser(t, ctx, pool, sf)
+
+		const total = 50
+		ids := seedUnreadNotifications(t, ctx, pool, sf, recipient.ID, actor.ID, total)
+		if _, err := pool.Exec(ctx, `ANALYZE notifications`); err != nil {
+			t.Fatalf("ANALYZE notifications: %v", err)
+		}
+
+		// MarkReadUpTo covers ids[0..39]; ids[40..49] must remain unread (10 unread).
+		upToID := ids[39]
+
+		tx1, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin tx1: %v", err)
+		}
+		defer func() { _ = tx1.Rollback(ctx) }()
+
+		var tx1PID int32
+		if err := tx1.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&tx1PID); err != nil {
+			t.Fatalf("get tx1 pid: %v", err)
+		}
+
+		var lockedLow int64
+		if err := tx1.QueryRow(ctx, `
+			SELECT id FROM notifications
+			WHERE id = $1
+			ORDER BY id ASC
+			FOR UPDATE
+		`, ids[0]).Scan(&lockedLow); err != nil {
+			t.Fatalf("tx1 lock lowest notification: %v", err)
+		}
+
+		doneCh := make(chan error, 1)
+		go func() {
+			doneCh <- svc.MarkReadUpTo(ctx, recipient.ID, upToID)
+		}()
+
+		waitForBlockingPeer(t, ctx, pool, tx1PID, doneCh)
+
+		// Lock and delete ids[0] and ids[20..39] (21 rows) in ascending PK order.
+		toDelete := make([]int64, 0, 21)
+		toDelete = append(toDelete, ids[0])
+		toDelete = append(toDelete, ids[20:40]...)
+
+		lockCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		if _, err := tx1.Exec(lockCtx, `
+			SELECT id
+			FROM notifications
+			WHERE recipient_id = $1
+			  AND id = ANY($2::bigint[])
+			ORDER BY id ASC
+			FOR UPDATE
+		`, recipient.ID, toDelete); err != nil {
+			if isDeadlockErr(err) {
+				t.Fatalf("tx1 hit SQLSTATE 40P01 deadlock against MarkReadUpTo: %v", err)
+			}
+			t.Fatalf("tx1 ascending lock notifications: %v", err)
+		}
+		if _, err := tx1.Exec(lockCtx, `
+			DELETE FROM notifications
+			WHERE recipient_id = $1
+			  AND id = ANY($2::bigint[])
+		`, recipient.ID, toDelete); err != nil {
+			t.Fatalf("tx1 delete notifications: %v", err)
+		}
+		if err := tx1.Commit(ctx); err != nil {
+			t.Fatalf("commit tx1: %v", err)
+		}
+
+		select {
+		case err := <-doneCh:
+			if err != nil {
+				if isDeadlockErr(err) {
+					t.Fatalf("MarkReadUpTo hit SQLSTATE 40P01 deadlock: %v", err)
+				}
+				t.Fatalf("MarkReadUpTo failed: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for MarkReadUpTo after tx1 commit")
+		}
+
+		unread, err := svc.UnreadCount(ctx, recipient.ID)
+		if err != nil {
+			t.Fatalf("UnreadCount: %v", err)
+		}
+		if unread != 10 {
+			t.Fatalf("UnreadCount = %d, want 10", unread)
+		}
+
+		var remaining, readCount int
+		if err := pool.QueryRow(ctx, `
+			SELECT COUNT(*), COUNT(*) FILTER (WHERE read_at IS NOT NULL)
+			FROM notifications
+			WHERE recipient_id = $1
+		`, recipient.ID).Scan(&remaining, &readCount); err != nil {
+			t.Fatalf("count remaining/read notifications: %v", err)
+		}
+		if remaining != total-len(toDelete) || readCount != 19 {
+			t.Fatalf("remaining=%d read=%d, want remaining=%d read=19", remaining, readCount, total-len(toDelete))
+		}
+	})
+
+	t.Run("concurrent_race_cleanNotificationsTx_vs_MarkAllRead_and_MarkReadUpTo", func(t *testing.T) {
+		recipient := insertNotifTestUser(t, ctx, pool, sf)
+		actorDelete := insertNotifTestUser(t, ctx, pool, sf)
+		actorKeep := insertNotifTestUser(t, ctx, pool, sf)
+
+		const iterations = 10
+		const perIter = 40
+		for iter := 0; iter < iterations; iter++ {
+			if _, err := pool.Exec(ctx, `DELETE FROM notifications WHERE recipient_id = $1`, recipient.ID); err != nil {
+				t.Fatalf("iter %d clear notifications: %v", iter, err)
+			}
+
+			ids := make([]int64, perIter)
+			actors := make([]int64, perIter)
+			for i := 0; i < perIter; i++ {
+				ids[i] = sf.MustNextID()
+				if i%2 == 0 {
+					actors[i] = actorDelete.ID
+				} else {
+					actors[i] = actorKeep.ID
+				}
+			}
+			if _, err := pool.Exec(ctx, `
+				INSERT INTO notifications (id, recipient_id, actor_id, type)
+				SELECT u.id, $2, u.actor_id, 'FOLLOW'
+				FROM unnest($1::bigint[], $3::bigint[]) AS u(id, actor_id)
+			`, ids, recipient.ID, actors); err != nil {
+				t.Fatalf("iter %d seed notifications: %v", iter, err)
+			}
+			if iter == 0 {
+				if _, err := pool.Exec(ctx, `ANALYZE notifications`); err != nil {
+					t.Fatalf("ANALYZE notifications: %v", err)
+				}
+			}
+
+			useUpTo := iter%2 == 1
+			upToID := ids[29] // ids[30..39] have 5 actorKeep rows (odd indices 31,33,35,37,39)
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			errCh := make(chan error, 2)
+
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				tx, err := pool.Begin(ctx)
+				if err != nil {
+					errCh <- fmt.Errorf("begin clean tx: %w", err)
+					return
+				}
+				defer func() { _ = tx.Rollback(ctx) }()
+
+				if _, err := tx.Exec(ctx, `
+					SELECT id
+					FROM notifications
+					WHERE recipient_id = $1
+					  AND actor_id = $2
+					ORDER BY id ASC
+					FOR UPDATE
+				`, recipient.ID, actorDelete.ID); err != nil {
+					errCh <- fmt.Errorf("clean lock: %w", err)
+					return
+				}
+				if _, err := tx.Exec(ctx, `
+					DELETE FROM notifications
+					WHERE recipient_id = $1
+					  AND actor_id = $2
+				`, recipient.ID, actorDelete.ID); err != nil {
+					errCh <- fmt.Errorf("clean delete: %w", err)
+					return
+				}
+				if err := tx.Commit(ctx); err != nil {
+					errCh <- fmt.Errorf("clean commit: %w", err)
+				}
+			}()
+
+			go func() {
+				defer wg.Done()
+				<-start
+				var err error
+				if useUpTo {
+					err = svc.MarkReadUpTo(ctx, recipient.ID, upToID)
+				} else {
+					err = svc.MarkAllRead(ctx, recipient.ID)
+				}
+				if err != nil {
+					errCh <- fmt.Errorf("mark read (upTo=%v): %w", useUpTo, err)
+				}
+			}()
+
+			close(start)
+			wg.Wait()
+			close(errCh)
+
+			for err := range errCh {
+				if isDeadlockErr(err) {
+					t.Fatalf("iter %d hit SQLSTATE 40P01 deadlock: %v", iter, err)
+				}
+				t.Fatalf("iter %d failed: %v", iter, err)
+			}
+
+			unread, err := svc.UnreadCount(ctx, recipient.ID)
+			if err != nil {
+				t.Fatalf("iter %d UnreadCount: %v", iter, err)
+			}
+			wantUnread := int64(0)
+			if useUpTo {
+				wantUnread = 5
+			}
+			if unread != wantUnread {
+				t.Fatalf("iter %d (upTo=%v) UnreadCount = %d, want %d", iter, useUpTo, unread, wantUnread)
+			}
 		}
 	})
 }
