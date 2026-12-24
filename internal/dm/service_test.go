@@ -561,3 +561,164 @@ func TestSendMessageBlockedWhenPeerOrSenderSuspended(t *testing.T) {
 	assertAppError(t, err, http.StatusForbidden, model.ErrCodeForbidden)
 }
 
+func waitForDMBlockingPeer(t *testing.T, ctx context.Context, pool *pgxpool.Pool, holderPID int32, doneCh <-chan error) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case err := <-doneCh:
+			t.Fatalf("expected concurrent SendMessage to block on tx1 lock (pid=%d), but it exited early with err=%v", holderPID, err)
+		default:
+		}
+
+		var blocking bool
+		err := pool.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1
+				FROM pg_stat_activity
+				WHERE pid <> $1
+				  AND $1 = ANY(pg_blocking_pids(pid))
+			)
+		`, holderPID).Scan(&blocking)
+		if err != nil {
+			t.Fatalf("query pg_blocking_pids: %v", err)
+		}
+		if blocking {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for concurrent SendMessage to block on tx1 (pid=%d)", holderPID)
+}
+
+func TestSendMessageLockOrder_UsersBeforeConversations(t *testing.T) {
+	env := setupDMTest(t)
+	ctx := context.Background()
+
+	u1 := env.insertUser(t, model.DMPolicyEveryone)
+	u2 := env.insertUser(t, model.DMPolicyEveryone)
+	lowUser, highUser := u1, u2
+	if lowUser.ID > highUser.ID {
+		lowUser, highUser = highUser, lowUser
+	}
+
+	conv, err := env.svc.GetOrCreateConversation(ctx, lowUser.ID, highUser.ID)
+	if err != nil {
+		t.Fatalf("GetOrCreateConversation: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		senderID int64
+	}{
+		{name: "sender_is_low_user", senderID: lowUser.ID},
+		{name: "sender_is_high_user", senderID: highUser.ID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx1, err := env.pool.Begin(ctx)
+			if err != nil {
+				t.Fatalf("begin tx1: %v", err)
+			}
+			defer func() { _ = tx1.Rollback(ctx) }()
+
+			var tx1PID int32
+			if err := tx1.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&tx1PID); err != nil {
+				t.Fatalf("get tx1 pid: %v", err)
+			}
+
+			// Tier 5: tx1 holds users(senderID) FOR UPDATE (matching DeleteUserAccount).
+			var lockedUserID int64
+			if err := tx1.QueryRow(ctx, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, tc.senderID).Scan(&lockedUserID); err != nil {
+				t.Fatalf("tx1 lock sender FOR UPDATE: %v", err)
+			}
+
+			// Without the fix, SendMessage's INSERT INTO dm_messages locks dm_conversations(conv.ID)
+			// FOR KEY SHARE BEFORE waiting on users(senderID) FOR KEY SHARE, causing an immediate
+			// deadlock when tx1 subsequently locks dm_conversations(conv.ID) FOR UPDATE.
+			doneCh := make(chan error, 1)
+			var sentMsg *model.DMMessage
+			go func() {
+				var sendErr error
+				sentMsg, sendErr = env.svc.SendMessage(ctx, tc.senderID, conv.ID, "dag check "+tc.name)
+				doneCh <- sendErr
+			}()
+
+			waitForDMBlockingPeer(t, ctx, env.pool, tx1PID, doneCh)
+
+			// Tier 6: tx1 locks dm_conversations(conv.ID) FOR UPDATE while SendMessage waits on Tier 5 (users).
+			lockCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			var lockedConvID int64
+			if err := tx1.QueryRow(lockCtx, `SELECT id FROM dm_conversations WHERE id = $1 FOR UPDATE`, conv.ID).Scan(&lockedConvID); err != nil {
+				t.Fatalf("tx1 lock dm_conversations FOR UPDATE deadlocked/failed: %v", err)
+			}
+
+			if err := tx1.Commit(ctx); err != nil {
+				t.Fatalf("commit tx1: %v", err)
+			}
+
+			select {
+			case err := <-doneCh:
+				if err != nil {
+					t.Fatalf("SendMessage failed after tx1 commit: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for SendMessage to finish after tx1 commit")
+			}
+
+			if sentMsg == nil || sentMsg.Body != "dag check "+tc.name {
+				t.Fatalf("unexpected sent message: %+v", sentMsg)
+			}
+		})
+	}
+
+	t.Run("users_id_asc_when_sender_is_higher_id", func(t *testing.T) {
+		tx1, err := env.pool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin tx1: %v", err)
+		}
+		defer func() { _ = tx1.Rollback(ctx) }()
+
+		var tx1PID int32
+		if err := tx1.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&tx1PID); err != nil {
+			t.Fatalf("get tx1 pid: %v", err)
+		}
+
+		// Hold lower user ID first; SendMessage from highUser must block on lowUser before locking highUser or conv.
+		var lockedID int64
+		if err := tx1.QueryRow(ctx, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, lowUser.ID).Scan(&lockedID); err != nil {
+			t.Fatalf("tx1 lock lowUser FOR UPDATE: %v", err)
+		}
+
+		doneCh := make(chan error, 1)
+		go func() {
+			_, sendErr := env.svc.SendMessage(ctx, highUser.ID, conv.ID, "ascending user lock check")
+			doneCh <- sendErr
+		}()
+
+		waitForDMBlockingPeer(t, ctx, env.pool, tx1PID, doneCh)
+
+		lockCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		if err := tx1.QueryRow(lockCtx, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, highUser.ID).Scan(&lockedID); err != nil {
+			t.Fatalf("tx1 lock highUser FOR UPDATE deadlocked/failed: %v", err)
+		}
+		if err := tx1.QueryRow(lockCtx, `SELECT id FROM dm_conversations WHERE id = $1 FOR UPDATE`, conv.ID).Scan(&lockedID); err != nil {
+			t.Fatalf("tx1 lock dm_conversations FOR UPDATE deadlocked/failed: %v", err)
+		}
+
+		if err := tx1.Commit(ctx); err != nil {
+			t.Fatalf("commit tx1: %v", err)
+		}
+
+		select {
+		case err := <-doneCh:
+			if err != nil {
+				t.Fatalf("SendMessage failed after tx1 commit: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for SendMessage to finish after tx1 commit")
+		}
+	})
+}
+

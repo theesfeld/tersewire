@@ -2340,3 +2340,583 @@ func TestDeleteUserAccountConcurrentTargetActivityZeroDrift(t *testing.T) {
 		}
 	}
 }
+
+// TestDeleteUserAccountPostMentionsCompletenessAndEditRace is a regression test for Pass 4 Finding 1:
+// 1. hasUnreconciledUserRowsTx must detect lingering post_mentions rows (both mentions OF targetID
+//    and mentions ON targetID's owned posts) so no Tier 1 -> Tier 5 micro-window exists.
+// 2. reconcileAndCascadePostsTx clears post_mentions on owned posts as well as mentions of targetID,
+//    so DeleteUserAccount succeeds without false-positive retries.
+// 3. Concurrent EditPost adding @targetID vs DeleteUserAccount(targetID) never deadlocks (40P01).
+func TestDeleteUserAccountPostMentionsCompletenessAndEditRace(t *testing.T) {
+	iso := setupIsolatedDB(t)
+	ctx := context.Background()
+
+	svc, err := New(ctx, iso.pool, t.TempDir(), "", "external", "external", "", 256, false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	svc.SetRedis(iso.rdb)
+
+	sf, err := snowflake.New(6, 26)
+	if err != nil {
+		t.Fatalf("snowflake.New: %v", err)
+	}
+	cfg := &config.Config{PostMaxChars: 256, MaxMediaPerPost: 4}
+	userSvc := gizmoduck.New(iso.pool, iso.rdb, sf, cfg)
+	tpSvc := tweetypie.New(iso.pool, iso.rdb, sf, cfg, userSvc, nil, nil, nil, nil)
+
+	if _, err := iso.pool.Exec(ctx, `
+		INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role)
+		VALUES
+			(1700, 'sa1700',  'sa1700',  'sa1700@local.test',  'h', 'SA',      'superadmin'),
+			(1701, 'u_bob',   'u_bob',   'u_bob@local.test',   'h', 'Bob',     'user'),
+			(1702, 'u_carol', 'u_carol', 'u_carol@local.test', 'h', 'Carol',   'user'),
+			(1703, 'u_targ',  'u_targ',  'u_targ@local.test',  'h', 'Target',  'user')
+	`); err != nil {
+		t.Fatalf("seed unit users: %v", err)
+	}
+
+	const (
+		bobPostID    int64 = 2500001
+		targetPostID int64 = 2500002
+	)
+	if _, err := iso.pool.Exec(ctx, `
+		INSERT INTO posts (id, author_id, body, conversation_id, deleted_at)
+		VALUES
+			($1, 1701, 'bob post',            $1, NULL),
+			($2, 1703, 'target mentions bob', $2, NOW())
+	`, bobPostID, targetPostID); err != nil {
+		t.Fatalf("seed unit posts: %v", err)
+	}
+
+	// Unit check A: incoming post_mentions(targetID, bobPostID) must mark hasUnreconciledUserRowsTx dirty.
+	if _, err := iso.pool.Exec(ctx, `
+		INSERT INTO post_mentions (mentioned_user_id, post_id) VALUES (1703, $1)
+	`, bobPostID); err != nil {
+		t.Fatalf("seed incoming mention: %v", err)
+	}
+	txA, err := iso.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin txA: %v", err)
+	}
+	dirty, err := hasUnreconciledUserRowsTx(ctx, txA, 1703, []int64{targetPostID}, nil)
+	_ = txA.Rollback(ctx)
+	if err != nil {
+		t.Fatalf("hasUnreconciledUserRowsTx incoming mention: %v", err)
+	}
+	if !dirty {
+		t.Fatal("expected hasUnreconciledUserRowsTx=true when post_mentions(mentioned_user_id=targetID) exists")
+	}
+
+	// Clear incoming mention and insert outgoing mention on target's owned post.
+	if _, err := iso.pool.Exec(ctx, `DELETE FROM post_mentions WHERE mentioned_user_id = 1703`); err != nil {
+		t.Fatalf("clear incoming mention: %v", err)
+	}
+	if _, err := iso.pool.Exec(ctx, `
+		INSERT INTO post_mentions (mentioned_user_id, post_id) VALUES (1701, $1)
+	`, targetPostID); err != nil {
+		t.Fatalf("seed owned-post mention: %v", err)
+	}
+
+	// Unit check B: post_mentions(otherUser, ownedPostID) must also mark hasUnreconciledUserRowsTx dirty.
+	txB, err := iso.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin txB: %v", err)
+	}
+	dirty, err = hasUnreconciledUserRowsTx(ctx, txB, 1703, []int64{targetPostID}, nil)
+	_ = txB.Rollback(ctx)
+	if err != nil {
+		t.Fatalf("hasUnreconciledUserRowsTx owned-post mention: %v", err)
+	}
+	if !dirty {
+		t.Fatal("expected hasUnreconciledUserRowsTx=true when post_mentions(post_id=ownedPostID) exists")
+	}
+
+	// Unit check C: full DeleteUserAccount succeeds cleanly when target has BOTH incoming and owned-post mentions.
+	if _, err := iso.pool.Exec(ctx, `
+		INSERT INTO post_mentions (mentioned_user_id, post_id) VALUES (1703, $1)
+	`, bobPostID); err != nil {
+		t.Fatalf("re-seed incoming mention: %v", err)
+	}
+	if err := svc.DeleteUserAccount(ctx, 1700, 1703); err != nil {
+		t.Fatalf("DeleteUserAccount with incoming + owned-post mentions failed: %v", err)
+	}
+
+	// Concurrent stress test: EditPost adding @targetID (from a post that previously did NOT mention targetID)
+	// raced against DeleteUserAccount(targetID) and a second EditPost on the same post.
+	const rounds = 15
+	for round := 0; round < rounds; round++ {
+		baseUID := int64(1710 + round*10)
+		bobID := baseUID + 1
+		doomedID := baseUID + 5
+
+		basePID := int64(2510000 + round*100)
+		bobPost := basePID + 10
+		doomedPost := basePID + 20
+
+		hBob := fmt.Sprintf("p4f1_bob_%d", round)
+		hDoomed := fmt.Sprintf("p4f1_dm_%d", round)
+
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role, post_count)
+			VALUES
+				($1, $3, $3, $5, 'h', 'Bob',    'user', 1),
+				($2, $4, $4, $6, 'h', 'Doomed', 'user', 1)
+		`, bobID, doomedID, hBob, hDoomed, hBob+"@local.test", hDoomed+"@local.test"); err != nil {
+			t.Fatalf("round %d seed users: %v", round, err)
+		}
+
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO posts (id, author_id, body, conversation_id)
+			VALUES
+				($1, $3, 'plain post without mention yet', $1),
+				($2, $4, 'doomed post mentioning bob',     $2)
+		`, bobPost, doomedPost, bobID, doomedID); err != nil {
+			t.Fatalf("round %d seed posts: %v", round, err)
+		}
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO post_mentions (mentioned_user_id, post_id) VALUES ($1, $2)
+		`, bobID, doomedPost); err != nil {
+			t.Fatalf("round %d seed doomed post mention: %v", round, err)
+		}
+
+		startCh := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan error, 4)
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if dErr := svc.DeleteUserAccount(ctx, 1700, doomedID); dErr != nil {
+				errCh <- fmt.Errorf("DeleteUserAccount: %w", dErr)
+			}
+		}()
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if _, eErr := tpSvc.EditPost(ctx, bobID, bobPost, fmt.Sprintf("pinging @%s round %d", hDoomed, round), 15); eErr != nil {
+				if !isPGCode(eErr, "23503") {
+					errCh <- fmt.Errorf("EditPost #1: %w", eErr)
+				}
+			}
+		}()
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if _, eErr := tpSvc.EditPost(ctx, bobID, bobPost, fmt.Sprintf("followup @%s round %d", hDoomed, round), 15); eErr != nil {
+				if !isPGCode(eErr, "23503") {
+					errCh <- fmt.Errorf("EditPost #2: %w", eErr)
+				}
+			}
+		}()
+
+		close(startCh)
+		wg.Wait()
+		close(errCh)
+
+		for gErr := range errCh {
+			t.Fatalf("round %d unexpected concurrent error: %v", round, gErr)
+		}
+
+		var leftoverMentions int
+		if err := iso.pool.QueryRow(ctx, `
+			SELECT COUNT(*) FROM post_mentions WHERE mentioned_user_id = $1 OR post_id = $2
+		`, doomedID, doomedPost).Scan(&leftoverMentions); err != nil {
+			t.Fatalf("round %d query leftover mentions: %v", round, err)
+		}
+		if leftoverMentions != 0 {
+			t.Fatalf("round %d expected 0 leftover post_mentions, got %d", round, leftoverMentions)
+		}
+	}
+}
+
+// TestDeleteUserAccountSecondHopBareRepostReferencesAndCacheEviction is a regression test for Pass 4 Finding 2:
+// When surviving posts C_reply / C_quote reference another user's bare repost R of doomed user's post P
+// with ordering P < R < C_reply < C_quote < P_later, DeleteUserAccount must:
+// 1. Lock C_reply and C_quote in Tier 1 ascending order alongside P, R, and P_later (never deadlocking
+//    against concurrent FlushViews locking [C_reply, C_quote, P_later] in id ASC order).
+// 2. Explicitly NULL out C_reply.in_reply_to_post_id and C_quote.quote_of_id BEFORE deleting R, preserving
+//    C_reply.in_reply_to_user_id (the surviving reposter) and evicting post:{C_reply} and post:{C_quote} from Redis.
+func TestDeleteUserAccountSecondHopBareRepostReferencesAndCacheEviction(t *testing.T) {
+	iso := setupIsolatedDB(t)
+	ctx := context.Background()
+
+	// Dedicated Redis DB index so views:dirty never collides with other tests.
+	rdbOpts := *iso.rdb.Options()
+	rdbOpts.DB = 15
+	testRDB := redis.NewClient(&rdbOpts)
+	if err := testRDB.FlushDB(ctx).Err(); err != nil {
+		t.Fatalf("flush isolated test redis db: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = testRDB.FlushDB(context.Background()).Err()
+		_ = testRDB.Close()
+	})
+
+	svc, err := New(ctx, iso.pool, t.TempDir(), "", "external", "external", "", 256, false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	svc.SetRedis(testRDB)
+	engSvc := engagement.New(iso.pool, testRDB, nil, nil)
+
+	if _, err := iso.pool.Exec(ctx, `
+		INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role)
+		VALUES (1900, 'sa1900', 'sa1900', 'sa1900@local.test', 'h', 'SA', 'superadmin')
+	`); err != nil {
+		t.Fatalf("seed superadmin: %v", err)
+	}
+
+	const rounds = 12
+	for round := 0; round < rounds; round++ {
+		baseUID := int64(1910 + round*10)
+		reposterID := baseUID + 1
+		replierID := baseUID + 2
+		doomedID := baseUID + 5
+
+		// Strict ID ordering: P < R < C_reply < C_quote < R2 < C_reply2 < P_later
+		basePID := int64(2600000 + round*1000)
+		doomedRootPID := basePID + 100  // P
+		bareRepostPID := basePID + 200  // R (repost of P)
+		replyToRPID := basePID + 300    // C_reply (in_reply_to_post_id = R, in_reply_to_user_id = reposterID)
+		quoteOfRPID := basePID + 400    // C_quote (quote_of_id = R)
+		nestedRepostID := basePID + 500 // R2 (transitive bare repost of R)
+		replyToR2PID := basePID + 600   // C_reply2 (in_reply_to_post_id = R2)
+		doomedLaterPID := basePID + 800 // P_later (doomed's higher-ID post)
+
+		hRep := fmt.Sprintf("p4f2_rp_%d", round)
+		hC := fmt.Sprintf("p4f2_c_%d", round)
+		hDoom := fmt.Sprintf("p4f2_dm_%d", round)
+
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role, post_count)
+			VALUES
+				($1, $4, $4, $7, 'h', 'Reposter', 'user', 2),
+				($2, $5, $5, $8, 'h', 'Replier',  'user', 4),
+				($3, $6, $6, $9, 'h', 'Doomed',   'user', 2)
+		`, reposterID, replierID, doomedID, hRep, hC, hDoom,
+			hRep+"@local.test", hC+"@local.test", hDoom+"@local.test"); err != nil {
+			t.Fatalf("round %d seed users: %v", round, err)
+		}
+
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO posts (id, author_id, body, conversation_id, in_reply_to_post_id, in_reply_to_user_id, repost_of_id, quote_of_id)
+			VALUES
+				($1, $8,  'doomed root P',     $1, NULL, NULL, NULL, NULL),
+				($2, $9,  '',                  $2, NULL, NULL, $1,   NULL),
+				($3, $10, 'reply to repost R', $2, $2,   $9,   NULL, NULL),
+				($4, $10, 'quote of repost R', $4, NULL, NULL, NULL, $2),
+				($5, $10, '',                  $5, NULL, NULL, $2,   NULL),
+				($6, $9,  'reply to R2',       $5, $5,   $10,  NULL, NULL),
+				($7, $8,  'doomed later post', $7, NULL, NULL, NULL, NULL)
+		`, doomedRootPID, bareRepostPID, replyToRPID, quoteOfRPID, nestedRepostID, replyToR2PID, doomedLaterPID,
+			doomedID, reposterID, replierID); err != nil {
+			t.Fatalf("round %d seed posts: %v", round, err)
+		}
+
+		// Populate Redis caches for surviving 2nd-hop posts and deleted posts, plus views:dirty for [C_reply, C_quote, C_reply2, P_later].
+		pipe := testRDB.Pipeline()
+		for _, pid := range []int64{doomedRootPID, bareRepostPID, replyToRPID, quoteOfRPID, nestedRepostID, replyToR2PID, doomedLaterPID} {
+			pipe.Set(ctx, "post:"+strconv.FormatInt(pid, 10), `{"cached":true}`, time.Minute)
+		}
+		for _, pid := range []int64{replyToRPID, quoteOfRPID, replyToR2PID, doomedLaterPID} {
+			pipe.HIncrBy(ctx, tweetypie.ViewsDirtyKey, strconv.FormatInt(pid, 10), 7)
+		}
+		if _, err := pipe.Exec(ctx); err != nil {
+			t.Fatalf("round %d seed redis: %v", round, err)
+		}
+
+		startCh := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan error, 3)
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if dErr := svc.DeleteUserAccount(ctx, 1900, doomedID); dErr != nil {
+				errCh <- fmt.Errorf("DeleteUserAccount: %w", dErr)
+			}
+		}()
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if _, fErr := engSvc.FlushViews(ctx); fErr != nil {
+				errCh <- fmt.Errorf("FlushViews: %w", fErr)
+			}
+		}()
+
+		close(startCh)
+		wg.Wait()
+		close(errCh)
+
+		for gErr := range errCh {
+			t.Fatalf("round %d unexpected concurrent error (deadlock or failure): %v", round, gErr)
+		}
+
+		// Verify P, R, R2, and P_later are all hard-deleted.
+		var deletedRemain int
+		if err := iso.pool.QueryRow(ctx, `
+			SELECT COUNT(*) FROM posts WHERE id = ANY($1::bigint[])
+		`, []int64{doomedRootPID, bareRepostPID, nestedRepostID, doomedLaterPID}).Scan(&deletedRemain); err != nil {
+			t.Fatalf("round %d query deleted posts: %v", round, err)
+		}
+		if deletedRemain != 0 {
+			t.Fatalf("round %d expected 0 doomed/cascaded posts remaining, got %d", round, deletedRemain)
+		}
+
+		// Verify C_reply has in_reply_to_post_id = NULL, in_reply_to_user_id preserved as reposterID, and view_count = 7.
+		var replyToPost *int64
+		var replyToUser *int64
+		var replyViews int64
+		if err := iso.pool.QueryRow(ctx, `
+			SELECT in_reply_to_post_id, in_reply_to_user_id, view_count FROM posts WHERE id = $1
+		`, replyToRPID).Scan(&replyToPost, &replyToUser, &replyViews); err != nil {
+			t.Fatalf("round %d query C_reply: %v", round, err)
+		}
+		if replyToPost != nil {
+			t.Fatalf("round %d expected C_reply.in_reply_to_post_id=NULL, got %d", round, *replyToPost)
+		}
+		if replyToUser == nil || *replyToUser != reposterID {
+			t.Fatalf("round %d expected C_reply.in_reply_to_user_id=%d preserved, got %v", round, reposterID, replyToUser)
+		}
+		if replyViews != 7 {
+			t.Fatalf("round %d expected C_reply.view_count=7, got %d", round, replyViews)
+		}
+
+		// Verify C_quote has quote_of_id = NULL and view_count = 7.
+		var quoteOf *int64
+		var quoteViews int64
+		if err := iso.pool.QueryRow(ctx, `
+			SELECT quote_of_id, view_count FROM posts WHERE id = $1
+		`, quoteOfRPID).Scan(&quoteOf, &quoteViews); err != nil {
+			t.Fatalf("round %d query C_quote: %v", round, err)
+		}
+		if quoteOf != nil {
+			t.Fatalf("round %d expected C_quote.quote_of_id=NULL, got %d", round, *quoteOf)
+		}
+		if quoteViews != 7 {
+			t.Fatalf("round %d expected C_quote.view_count=7, got %d", round, quoteViews)
+		}
+
+		// Verify C_reply2 (replying to transitive repost R2) has in_reply_to_post_id = NULL and view_count = 7.
+		var reply2ToPost *int64
+		var reply2Views int64
+		if err := iso.pool.QueryRow(ctx, `
+			SELECT in_reply_to_post_id, view_count FROM posts WHERE id = $1
+		`, replyToR2PID).Scan(&reply2ToPost, &reply2Views); err != nil {
+			t.Fatalf("round %d query C_reply2: %v", round, err)
+		}
+		if reply2ToPost != nil || reply2Views != 7 {
+			t.Fatalf("round %d C_reply2 mismatch: in_reply_to_post_id=%v view_count=%d", round, reply2ToPost, reply2Views)
+		}
+
+		// Verify Redis post:{id} caches for ALL surviving 2nd-hop posts were evicted!
+		for _, pid := range []int64{replyToRPID, quoteOfRPID, replyToR2PID} {
+			key := "post:" + strconv.FormatInt(pid, 10)
+			if exists := testRDB.Exists(ctx, key).Val(); exists != 0 {
+				t.Fatalf("round %d expected surviving 2nd-hop Redis cache key %s to be evicted", round, key)
+			}
+		}
+
+		// Verify reposterID and replierID post_counts decremented by 1 each (for live cascaded R and R2).
+		var repPosts, replierPosts int
+		if err := iso.pool.QueryRow(ctx, `SELECT post_count FROM users WHERE id = $1`, reposterID).Scan(&repPosts); err != nil {
+			t.Fatalf("round %d query reposter post_count: %v", round, err)
+		}
+		if err := iso.pool.QueryRow(ctx, `SELECT post_count FROM users WHERE id = $1`, replierID).Scan(&replierPosts); err != nil {
+			t.Fatalf("round %d query replier post_count: %v", round, err)
+		}
+		if repPosts != 1 || replierPosts != 3 {
+			t.Fatalf("round %d post_counts = (reposter=%d replier=%d), want (1, 3)", round, repPosts, replierPosts)
+		}
+	}
+}
+
+// TestCreateAndResolveReportGlobalLockOrder is a regression test for Pass 4 Finding 4b:
+// 1. CreateReport locks Tier 1 posts(targetPostID) FOR KEY SHARE -> Tier 5 users(ORDER BY id ASC) FOR KEY SHARE
+//    BEFORE INSERT INTO reports so racing against DeleteUserAccount and Flock-style ascending user locks
+//    (with reporterID > targetUserID!) never AB-BA deadlocks (40P01).
+// 2. ResolveReport locks Tier 5 users(actorID) FOR KEY SHARE BEFORE UPDATE reports SET resolved_by = actorID
+//    so racing against DeleteUserAccount(actorID) never AB-BA deadlocks (40P01).
+func TestCreateAndResolveReportGlobalLockOrder(t *testing.T) {
+	iso := setupIsolatedDB(t)
+	ctx := context.Background()
+
+	svc, err := New(ctx, iso.pool, t.TempDir(), "", "external", "external", "", 256, false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	svc.SetRedis(iso.rdb)
+	sf, err := snowflake.New(7, 27)
+	if err != nil {
+		t.Fatalf("snowflake.New: %v", err)
+	}
+	svc.SetSnowflake(sf)
+
+	if _, err := iso.pool.Exec(ctx, `
+		INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role)
+		VALUES (2100, 'sa2100', 'sa2100', 'sa2100@local.test', 'h', 'SA', 'superadmin')
+	`); err != nil {
+		t.Fatalf("seed superadmin: %v", err)
+	}
+
+	const rounds = 15
+	for round := 0; round < rounds; round++ {
+		baseUID := int64(2110 + round*10)
+		// Deliberately place doomedID < reporterID so reporter_id > target_user_id!
+		// Previously INSERT INTO reports locked users(reporterID) -> users(doomedID) -> posts(postID),
+		// inverting BOTH Tier 1 -> Tier 5 AND users(id ASC)!
+		doomedID := baseUID + 1
+		moderatorID := baseUID + 2
+		reporterID := baseUID + 5
+
+		doomedPostID := int64(2700000 + round*100 + 1)
+		existingReportID := int64(2700000 + round*100 + 50)
+
+		hDoom := fmt.Sprintf("p4f4_dm_%d", round)
+		hMod := fmt.Sprintf("p4f4_md_%d", round)
+		hRep := fmt.Sprintf("p4f4_rp_%d", round)
+
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO users (id, handle, handle_lower, email, password_hash, display_name, role, follower_count, following_count, post_count)
+			VALUES
+				($1, $4, $4, $7, 'h', 'Doomed',    'user',      1, 0, 1),
+				($2, $5, $5, $8, 'h', 'Moderator', 'moderator', 0, 0, 0),
+				($3, $6, $6, $9, 'h', 'Reporter',  'user',      0, 1, 0)
+		`, doomedID, moderatorID, reporterID, hDoom, hMod, hRep,
+			hDoom+"@local.test", hMod+"@local.test", hRep+"@local.test"); err != nil {
+			t.Fatalf("round %d seed users: %v", round, err)
+		}
+
+		// Reporter follows Doomed so DeleteUserAccount(doomedID) locks BOTH users(doomedID) and users(reporterID) in id ASC order.
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO flock_edges (source_id, destination_id, edge_type, state, position)
+			VALUES ($1, $2, 'FOLLOW', 1, 1)
+		`, reporterID, doomedID); err != nil {
+			t.Fatalf("round %d seed follow: %v", round, err)
+		}
+
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO posts (id, author_id, body, conversation_id)
+			VALUES ($1, $2, 'reportable post', $1)
+		`, doomedPostID, doomedID); err != nil {
+			t.Fatalf("round %d seed post: %v", round, err)
+		}
+
+		// Seed an existing report targeting reporterID (surviving) so ResolveReport vs DeleteUserAccount(moderatorID)
+		// stresses users(actorID) -> reports lock order directly.
+		if _, err := iso.pool.Exec(ctx, `
+			INSERT INTO reports (id, reporter_id, target_user_id, reason, details)
+			VALUES ($1, 2100, $2, 'spam', 'existing report for resolve race')
+		`, existingReportID, reporterID); err != nil {
+			t.Fatalf("round %d seed existing report: %v", round, err)
+		}
+
+		startCh := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan error, 6)
+
+		// 1. DeleteUserAccount(doomedID): Tier 1 posts(doomedPostID) -> Tier 5 users(doomedID, reporterID) ASC
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if dErr := svc.DeleteUserAccount(ctx, 2100, doomedID); dErr != nil {
+				errCh <- fmt.Errorf("DeleteUserAccount(doomed): %w", dErr)
+			}
+		}()
+
+		// 2. CreateReport on doomedPostID (with reporterID > doomedID)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			pid := doomedPostID
+			if _, cErr := svc.CreateReport(ctx, reporterID, model.CreateReportRequest{
+				TargetPostID: &pid,
+				Reason:       "spam",
+				Details:      "concurrent post report",
+			}); cErr != nil && !isAppErr(cErr, http.StatusNotFound, model.ErrCodeNotFound) {
+				errCh <- fmt.Errorf("CreateReport(post): %w", cErr)
+			}
+		}()
+
+		// 3. CreateReport on doomedID (user-only report, with reporterID > doomedID)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			uid := doomedID
+			if _, cErr := svc.CreateReport(ctx, reporterID, model.CreateReportRequest{
+				TargetUserID: &uid,
+				Reason:       "harassment",
+				Details:      "concurrent user report",
+			}); cErr != nil && !isAppErr(cErr, http.StatusNotFound, model.ErrCodeNotFound) {
+				errCh <- fmt.Errorf("CreateReport(user): %w", cErr)
+			}
+		}()
+
+		// 4. Flock-style ascending user lock holder on {doomedID, reporterID}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			tx, txErr := iso.pool.Begin(ctx)
+			if txErr != nil {
+				errCh <- fmt.Errorf("flock begin: %w", txErr)
+				return
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			if _, qErr := queryInt64ListTx(ctx, tx, `
+				SELECT id FROM users WHERE id = ANY($1::bigint[]) ORDER BY id ASC FOR UPDATE
+			`, []int64{doomedID, reporterID}); qErr != nil {
+				errCh <- fmt.Errorf("flock lock users: %w", qErr)
+				return
+			}
+			time.Sleep(time.Millisecond)
+			if cErr := tx.Commit(ctx); cErr != nil {
+				errCh <- fmt.Errorf("flock commit: %w", cErr)
+			}
+		}()
+
+		// 5. DeleteUserAccount(moderatorID) racing with ResolveReport(existingReportID, moderatorID)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if dErr := svc.DeleteUserAccount(ctx, 2100, moderatorID); dErr != nil {
+				errCh <- fmt.Errorf("DeleteUserAccount(moderator): %w", dErr)
+			}
+		}()
+
+		// 6. ResolveReport(existingReportID, moderatorID)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if _, rErr := svc.ResolveReport(ctx, existingReportID, moderatorID, model.ResolveReportRequest{
+				Action:         "dismiss",
+				ResolutionNote: "concurrent dismiss",
+			}, nil); rErr != nil && !isAppErr(rErr, http.StatusUnauthorized, model.ErrCodeUnauthorized) && !isAppErr(rErr, http.StatusNotFound, model.ErrCodeNotFound) {
+				errCh <- fmt.Errorf("ResolveReport: %w", rErr)
+			}
+		}()
+
+		close(startCh)
+		wg.Wait()
+		close(errCh)
+
+		for gErr := range errCh {
+			t.Fatalf("round %d unexpected concurrent error (deadlock or FK violation): %v", round, gErr)
+		}
+	}
+}
+

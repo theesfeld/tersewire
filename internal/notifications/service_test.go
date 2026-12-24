@@ -470,3 +470,252 @@ func TestNotifyFollowRequestType(t *testing.T) {
 		t.Fatalf("expected 1 FOLLOW_REQUEST notification, got %+v", page.Items)
 	}
 }
+
+func waitForBlockingPeer(t *testing.T, ctx context.Context, pool *pgxpool.Pool, holderPID int32, doneCh <-chan error) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case err := <-doneCh:
+			t.Fatalf("expected concurrent Notify to block on tx1 lock (pid=%d), but it exited early with err=%v", holderPID, err)
+		default:
+		}
+
+		var blocking bool
+		err := pool.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1
+				FROM pg_stat_activity
+				WHERE pid <> $1
+				  AND $1 = ANY(pg_blocking_pids(pid))
+			)
+		`, holderPID).Scan(&blocking)
+		if err != nil {
+			t.Fatalf("query pg_blocking_pids: %v", err)
+		}
+		if blocking {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for concurrent Notify to block on tx1 (pid=%d)", holderPID)
+}
+
+func TestNotifyLockOrder_PostsBeforeUsersAndUsersAsc(t *testing.T) {
+	svc, pool, _, sf := setupNotifTest(t)
+	ctx := context.Background()
+
+	t.Run("posts_before_users_id_asc", func(t *testing.T) {
+		u1 := insertNotifTestUser(t, ctx, pool, sf)
+		u2 := insertNotifTestUser(t, ctx, pool, sf)
+		lowUser, highUser := u1, u2
+		if lowUser.ID > highUser.ID {
+			lowUser, highUser = highUser, lowUser
+		}
+		post := insertNotifTestPost(t, ctx, pool, sf, lowUser.ID, "lock order test post")
+
+		tx1, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin tx1: %v", err)
+		}
+		defer func() { _ = tx1.Rollback(ctx) }()
+
+		var tx1PID int32
+		if err := tx1.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&tx1PID); err != nil {
+			t.Fatalf("get tx1 pid: %v", err)
+		}
+
+		// Tier 1: tx1 holds posts(post.ID) FOR UPDATE first.
+		var lockedPostID int64
+		if err := tx1.QueryRow(ctx, `SELECT id FROM posts WHERE id = $1 FOR UPDATE`, post.ID).Scan(&lockedPostID); err != nil {
+			t.Fatalf("tx1 lock post FOR UPDATE: %v", err)
+		}
+
+		// Launch Notify with recipientID (highUser) > actorID (lowUser) and non-nil postID.
+		// Without the fix, PG FK triggers would lock users(high) -> users(low) BEFORE blocking on posts(post.ID),
+		// causing an immediate deadlock when tx1 subsequently locks users FOR UPDATE.
+		notifyDone := make(chan error, 1)
+		go func() {
+			notifyDone <- svc.Notify(ctx, highUser.ID, lowUser.ID, string(model.NotificationLike), &post.ID)
+		}()
+
+		waitForBlockingPeer(t, ctx, pool, tx1PID, notifyDone)
+
+		// Tier 5: tx1 acquires users (id ASC) FOR UPDATE while Notify is blocked on Tier 1 (posts).
+		lockCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		rows, err := tx1.Query(lockCtx, `
+			SELECT id FROM users
+			WHERE id = ANY($1::bigint[])
+			ORDER BY id ASC
+			FOR UPDATE
+		`, []int64{lowUser.ID, highUser.ID})
+		if err != nil {
+			t.Fatalf("tx1 lock users FOR UPDATE deadlocked/failed: %v", err)
+		}
+		lockedCount := 0
+		for rows.Next() {
+			var id int64
+			if scanErr := rows.Scan(&id); scanErr != nil {
+				rows.Close()
+				t.Fatalf("scan locked user: %v", scanErr)
+			}
+			lockedCount++
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			t.Fatalf("iterate locked users: %v", err)
+		}
+		if lockedCount != 2 {
+			t.Fatalf("expected 2 locked users, got %d", lockedCount)
+		}
+
+		if err := tx1.Commit(ctx); err != nil {
+			t.Fatalf("commit tx1: %v", err)
+		}
+
+		select {
+		case err := <-notifyDone:
+			if err != nil {
+				t.Fatalf("Notify failed after tx1 commit: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for Notify to finish after tx1 commit")
+		}
+
+		unread, err := svc.UnreadCount(ctx, highUser.ID)
+		if err != nil {
+			t.Fatalf("UnreadCount: %v", err)
+		}
+		if unread != 1 {
+			t.Fatalf("UnreadCount = %d, want 1", unread)
+		}
+	})
+
+	t.Run("users_id_asc_without_post", func(t *testing.T) {
+		u1 := insertNotifTestUser(t, ctx, pool, sf)
+		u2 := insertNotifTestUser(t, ctx, pool, sf)
+		lowUser, highUser := u1, u2
+		if lowUser.ID > highUser.ID {
+			lowUser, highUser = highUser, lowUser
+		}
+
+		tx1, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin tx1: %v", err)
+		}
+		defer func() { _ = tx1.Rollback(ctx) }()
+
+		var tx1PID int32
+		if err := tx1.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&tx1PID); err != nil {
+			t.Fatalf("get tx1 pid: %v", err)
+		}
+
+		// tx1 holds users(lowUser.ID) FOR UPDATE first.
+		var lockedID int64
+		if err := tx1.QueryRow(ctx, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, lowUser.ID).Scan(&lockedID); err != nil {
+			t.Fatalf("tx1 lock lowUser FOR UPDATE: %v", err)
+		}
+
+		// Notify with recipientID=highUser > actorID=lowUser and postID=nil must lock lowUser before highUser.
+		notifyDone := make(chan error, 1)
+		go func() {
+			notifyDone <- svc.Notify(ctx, highUser.ID, lowUser.ID, string(model.NotificationFollow), nil)
+		}()
+
+		waitForBlockingPeer(t, ctx, pool, tx1PID, notifyDone)
+
+		// Now tx1 locks users(highUser.ID) FOR UPDATE; this deadlocks if Notify locked highUser first.
+		lockCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		if err := tx1.QueryRow(lockCtx, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, highUser.ID).Scan(&lockedID); err != nil {
+			t.Fatalf("tx1 lock highUser FOR UPDATE deadlocked/failed: %v", err)
+		}
+
+		if err := tx1.Commit(ctx); err != nil {
+			t.Fatalf("commit tx1: %v", err)
+		}
+
+		select {
+		case err := <-notifyDone:
+			if err != nil {
+				t.Fatalf("Notify failed after tx1 commit: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for Notify to finish after tx1 commit")
+		}
+
+		unread, err := svc.UnreadCount(ctx, highUser.ID)
+		if err != nil {
+			t.Fatalf("UnreadCount: %v", err)
+		}
+		if unread != 1 {
+			t.Fatalf("UnreadCount = %d, want 1", unread)
+		}
+	})
+
+	t.Run("deleted_post_or_user_returns_nil_cleanly", func(t *testing.T) {
+		recipient := insertNotifTestUser(t, ctx, pool, sf)
+		actor := insertNotifTestUser(t, ctx, pool, sf)
+		missingPostID := sf.MustNextID()
+		missingUserID := sf.MustNextID()
+
+		if err := svc.Notify(ctx, recipient.ID, actor.ID, string(model.NotificationLike), &missingPostID); err != nil {
+			t.Fatalf("Notify for missing post returned err: %v", err)
+		}
+		if err := svc.Notify(ctx, missingUserID, actor.ID, string(model.NotificationFollow), nil); err != nil {
+			t.Fatalf("Notify for missing recipient returned err: %v", err)
+		}
+		if err := svc.Notify(ctx, recipient.ID, missingUserID, string(model.NotificationFollow), nil); err != nil {
+			t.Fatalf("Notify for missing actor returned err: %v", err)
+		}
+
+		// Concurrent deletion of the target post while Notify waits on posts FOR KEY SHARE.
+		post := insertNotifTestPost(t, ctx, pool, sf, actor.ID, "ephemeral post")
+		tx1, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin tx1: %v", err)
+		}
+		defer func() { _ = tx1.Rollback(ctx) }()
+
+		var tx1PID int32
+		if err := tx1.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&tx1PID); err != nil {
+			t.Fatalf("get tx1 pid: %v", err)
+		}
+		var lockedPostID int64
+		if err := tx1.QueryRow(ctx, `SELECT id FROM posts WHERE id = $1 FOR UPDATE`, post.ID).Scan(&lockedPostID); err != nil {
+			t.Fatalf("tx1 lock post: %v", err)
+		}
+
+		notifyDone := make(chan error, 1)
+		go func() {
+			notifyDone <- svc.Notify(ctx, recipient.ID, actor.ID, string(model.NotificationLike), &post.ID)
+		}()
+
+		waitForBlockingPeer(t, ctx, pool, tx1PID, notifyDone)
+
+		if _, err := tx1.Exec(ctx, `DELETE FROM posts WHERE id = $1`, post.ID); err != nil {
+			t.Fatalf("delete post in tx1: %v", err)
+		}
+		if err := tx1.Commit(ctx); err != nil {
+			t.Fatalf("commit delete post tx1: %v", err)
+		}
+
+		select {
+		case err := <-notifyDone:
+			if err != nil {
+				t.Fatalf("Notify on concurrently deleted post returned err: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for Notify after post deletion")
+		}
+
+		unread, err := svc.UnreadCount(ctx, recipient.ID)
+		if err != nil {
+			t.Fatalf("UnreadCount: %v", err)
+		}
+		if unread != 0 {
+			t.Fatalf("UnreadCount = %d, want 0", unread)
+		}
+	})
+}

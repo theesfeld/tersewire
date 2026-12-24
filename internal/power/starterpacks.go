@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -55,6 +56,51 @@ func (s *Service) CreateStarterPack(ctx context.Context, ownerID int64, name, de
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Pre-lock owner and all member users in strict global users.id ASC FOR KEY SHARE
+	// order BEFORE INSERT INTO starter_packs / starter_pack_members so FK locks never
+	// invert against DeleteUserAccount or Flock (users id ASC FOR UPDATE).
+	userLockIDs := make([]int64, 0, 1+len(uniqueMembers))
+	userLockIDs = append(userLockIDs, ownerID)
+	userLockIDs = append(userLockIDs, uniqueMembers...)
+	slices.Sort(userLockIDs)
+	userLockIDs = slices.Compact(userLockIDs)
+
+	userLockRows, err := tx.Query(ctx, `
+		SELECT id
+		FROM users
+		WHERE id = ANY($1::bigint[])
+		ORDER BY id ASC
+		FOR KEY SHARE
+	`, userLockIDs)
+	if err != nil {
+		return nil, fmt.Errorf("lock starter pack users: %w", err)
+	}
+	lockedUsers := make(map[int64]bool, len(userLockIDs))
+	for userLockRows.Next() {
+		var uid int64
+		if scanErr := userLockRows.Scan(&uid); scanErr != nil {
+			userLockRows.Close()
+			return nil, fmt.Errorf("scan locked starter pack user id: %w", scanErr)
+		}
+		lockedUsers[uid] = true
+	}
+	if err := userLockRows.Err(); err != nil {
+		userLockRows.Close()
+		return nil, fmt.Errorf("iterate locked starter pack user ids: %w", err)
+	}
+	userLockRows.Close()
+
+	if !lockedUsers[ownerID] {
+		return nil, model.ErrNotFound("Owner user not found")
+	}
+
+	survivingMembers := make([]int64, 0, len(uniqueMembers))
+	for _, uid := range uniqueMembers {
+		if lockedUsers[uid] {
+			survivingMembers = append(survivingMembers, uid)
+		}
+	}
+
 	var pack model.StarterPack
 	var inserted bool
 	for attempt := 0; attempt < 5; attempt++ {
@@ -91,14 +137,14 @@ func (s *Service) CreateStarterPack(ctx context.Context, ownerID int64, name, de
 		return nil, model.ErrConflict("Could not allocate a unique slug for starter pack")
 	}
 
-	if len(uniqueMembers) > 0 {
+	if len(survivingMembers) > 0 {
 		tag, err := tx.Exec(ctx, `
 			INSERT INTO starter_pack_members (pack_id, user_id)
 			SELECT $1, u.uid
 			FROM unnest($2::bigint[]) WITH ORDINALITY AS u(uid, ord)
 			ORDER BY u.ord ASC
 			ON CONFLICT (pack_id, user_id) DO NOTHING
-		`, pack.ID, uniqueMembers)
+		`, pack.ID, survivingMembers)
 		if err != nil {
 			if isPgErrCode(err, pgForeignKeyViolation) {
 				return nil, model.ErrNotFound("One or more member users were not found")
@@ -261,6 +307,9 @@ func (s *Service) AddStarterPackMember(ctx context.Context, ownerID, packID, mem
 		ON CONFLICT (pack_id, user_id) DO NOTHING
 	`, packID, memberID)
 	if err != nil {
+		if isPgErrCode(err, pgForeignKeyViolation) {
+			return model.ErrNotFound("Member user not found")
+		}
 		return fmt.Errorf("insert starter pack member: %w", err)
 	}
 

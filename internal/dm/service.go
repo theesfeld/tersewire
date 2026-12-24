@@ -139,8 +139,19 @@ func (s *Service) GetOrCreateConversation(ctx context.Context, userID, targetID 
 		return nil, fmt.Errorf("generate conversation snowflake id: %w", err)
 	}
 
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin create dm conversation tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Enforce global PostgreSQL lock DAG: Tier 5 (users id ASC) -> Tier 6 (dm_conversations).
+	if err := lockUserPairKeyShare(ctx, tx, userA, userB); err != nil {
+		return nil, err
+	}
+
 	var conv model.DMConversation
-	err = s.db.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		INSERT INTO dm_conversations (id, user_a_id, user_b_id)
 		VALUES ($1, $2, $3)
 		ON CONFLICT (user_a_id, user_b_id) DO NOTHING
@@ -155,6 +166,7 @@ func (s *Service) GetOrCreateConversation(ctx context.Context, userID, targetID 
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
+			_ = tx.Rollback(ctx)
 			// Concurrent creation race: load the winning row.
 			existing, found, fetchErr := s.fetchConversationByPair(ctx, userID, userA, userB)
 			if fetchErr != nil {
@@ -170,6 +182,10 @@ func (s *Service) GetOrCreateConversation(ctx context.Context, userID, targetID 
 			return nil, model.ErrNotFound("User not found")
 		}
 		return nil, fmt.Errorf("insert dm conversation: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit create dm conversation tx: %w", err)
 	}
 
 	if err := s.hydrateSingleConversation(ctx, userID, &conv); err != nil {
@@ -225,38 +241,6 @@ func (s *Service) SendMessage(ctx context.Context, senderID, convID int64, body 
 		return nil, model.ErrBlocked("You cannot message this account")
 	}
 
-	var peerSuspendedAt *time.Time
-	err = s.db.QueryRow(ctx, `
-		SELECT suspended_at
-		FROM users
-		WHERE id = $1
-	`, peerID).Scan(&peerSuspendedAt)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, model.ErrDMDisabled("Cannot send direct messages to this account")
-		}
-		return nil, fmt.Errorf("check dm recipient status: %w", err)
-	}
-	if peerSuspendedAt != nil {
-		return nil, model.ErrDMDisabled("Cannot send direct messages to this account")
-	}
-
-	var senderSuspendedAt *time.Time
-	err = s.db.QueryRow(ctx, `
-		SELECT suspended_at
-		FROM users
-		WHERE id = $1
-	`, senderID).Scan(&senderSuspendedAt)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, model.ErrForbidden("Account is suspended")
-		}
-		return nil, fmt.Errorf("check dm sender status: %w", err)
-	}
-	if senderSuspendedAt != nil {
-		return nil, model.ErrForbidden("Account is suspended")
-	}
-
 	msgID, err := s.sf.NextID()
 	if err != nil {
 		return nil, fmt.Errorf("generate message snowflake id: %w", err)
@@ -267,6 +251,69 @@ func (s *Service) SendMessage(ctx context.Context, senderID, convID int64, body 
 		return nil, fmt.Errorf("begin send message tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Enforce global PostgreSQL lock DAG: Tier 5 (users id ASC) -> Tier 6 (dm_conversations -> dm_messages).
+	// Pre-locking sorted participants FOR KEY SHARE before touching dm_conversations/dm_messages
+	// prevents dm_messages_conversation_id_fkey from locking dm_conversations before users(sender_id),
+	// which would otherwise invert DeleteUserAccount (users FOR UPDATE -> cascade dm_conversations).
+	loUser, hiUser := orderPair(senderID, peerID)
+	rows, err := tx.Query(ctx, `
+		SELECT id, suspended_at
+		FROM users
+		WHERE id = ANY($1::bigint[])
+		ORDER BY id ASC
+		FOR KEY SHARE
+	`, []int64{loUser, hiUser})
+	if err != nil {
+		return nil, fmt.Errorf("lock dm participants: %w", err)
+	}
+	var (
+		peerFound         bool
+		peerSuspendedAt   *time.Time
+		senderFound       bool
+		senderSuspendedAt *time.Time
+	)
+	for rows.Next() {
+		var uid int64
+		var suspendedAt *time.Time
+		if scanErr := rows.Scan(&uid, &suspendedAt); scanErr != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan locked dm participant: %w", scanErr)
+		}
+		if uid == peerID {
+			peerFound = true
+			peerSuspendedAt = suspendedAt
+		}
+		if uid == senderID {
+			senderFound = true
+			senderSuspendedAt = suspendedAt
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate locked dm participants: %w", err)
+	}
+	if !peerFound || peerSuspendedAt != nil {
+		return nil, model.ErrDMDisabled("Cannot send direct messages to this account")
+	}
+	if !senderFound || senderSuspendedAt != nil {
+		return nil, model.ErrForbidden("Account is suspended")
+	}
+
+	// Lock the conversation row (Tier 6) after users (Tier 5) and before inserting into dm_messages.
+	var lockedConvID int64
+	err = tx.QueryRow(ctx, `
+		SELECT id
+		FROM dm_conversations
+		WHERE id = $1
+		FOR NO KEY UPDATE
+	`, convID).Scan(&lockedConvID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, model.ErrNotFound("Conversation not found")
+		}
+		return nil, fmt.Errorf("lock dm conversation: %w", err)
+	}
 
 	var createdAt time.Time
 	err = tx.QueryRow(ctx, `
@@ -817,4 +864,37 @@ func peerIDFor(viewerID, userA, userB int64) int64 {
 		return userB
 	}
 	return userA
+}
+
+// lockUserPairKeyShare locks two distinct user rows in ascending ID order with FOR KEY SHARE
+// so FK triggers never acquire user locks in descending order or after Tier 6 tables.
+func lockUserPairKeyShare(ctx context.Context, tx pgx.Tx, userA, userB int64) error {
+	lo, hi := orderPair(userA, userB)
+	rows, err := tx.Query(ctx, `
+		SELECT id
+		FROM users
+		WHERE id = ANY($1::bigint[])
+		ORDER BY id ASC
+		FOR KEY SHARE
+	`, []int64{lo, hi})
+	if err != nil {
+		return fmt.Errorf("lock dm users: %w", err)
+	}
+	count := 0
+	for rows.Next() {
+		var id int64
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			rows.Close()
+			return fmt.Errorf("scan locked dm user: %w", scanErr)
+		}
+		count++
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate locked dm users: %w", err)
+	}
+	if count < 2 {
+		return model.ErrNotFound("User not found")
+	}
+	return nil
 }

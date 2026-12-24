@@ -500,3 +500,149 @@ func ptrBool(b *bool) string {
 	}
 	return "false"
 }
+
+func waitForFlockBlockingPeer(t *testing.T, ctx context.Context, pool *pgxpool.Pool, holderPID int32, doneCh <-chan error) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case err := <-doneCh:
+			t.Fatalf("expected concurrent Mute to block on tx1 lock (pid=%d), but it exited early with err=%v", holderPID, err)
+		default:
+		}
+
+		var blocking bool
+		err := pool.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1
+				FROM pg_stat_activity
+				WHERE pid <> $1
+				  AND $1 = ANY(pg_blocking_pids(pid))
+			)
+		`, holderPID).Scan(&blocking)
+		if err != nil {
+			t.Fatalf("query pg_blocking_pids: %v", err)
+		}
+		if blocking {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for concurrent Mute to block on tx1 (pid=%d)", holderPID)
+}
+
+func TestMuteLockOrder_UsersAscNoDeadlock(t *testing.T) {
+	env := setupFlockEnv(t)
+	ctx := context.Background()
+
+	users := env.createTestUsers(t, 2)
+	lowUser, highUser := users[0], users[1]
+	if lowUser.ID > highUser.ID {
+		lowUser, highUser = highUser, lowUser
+	}
+
+	t.Run("deterministic_mute_higher_to_lower_vs_users_asc_for_update", func(t *testing.T) {
+		tx1, err := env.pool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin tx1: %v", err)
+		}
+		defer func() { _ = tx1.Rollback(ctx) }()
+
+		var tx1PID int32
+		if err := tx1.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&tx1PID); err != nil {
+			t.Fatalf("get tx1 pid: %v", err)
+		}
+
+		// tx1 holds users(lowUser.ID) FOR UPDATE first (matching Follow/Block/DeleteUserAccount).
+		var lockedID int64
+		if err := tx1.QueryRow(ctx, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, lowUser.ID).Scan(&lockedID); err != nil {
+			t.Fatalf("tx1 lock lowUser FOR UPDATE: %v", err)
+		}
+
+		// Launch Mute(highUser.ID, lowUser.ID). Without pre-locking users in id ASC order,
+		// PG FK triggers on flock_edges acquire users(highUser.ID) BEFORE users(lowUser.ID),
+		// causing an immediate deadlock when tx1 subsequently locks users(highUser.ID) FOR UPDATE.
+		muteDone := make(chan error, 1)
+		go func() {
+			muteDone <- env.flock.Mute(ctx, highUser.ID, lowUser.ID)
+		}()
+
+		waitForFlockBlockingPeer(t, ctx, env.pool, tx1PID, muteDone)
+
+		lockCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		if err := tx1.QueryRow(lockCtx, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, highUser.ID).Scan(&lockedID); err != nil {
+			t.Fatalf("tx1 lock highUser FOR UPDATE deadlocked/failed: %v", err)
+		}
+
+		if err := tx1.Commit(ctx); err != nil {
+			t.Fatalf("commit tx1: %v", err)
+		}
+
+		select {
+		case err := <-muteDone:
+			if err != nil {
+				t.Fatalf("Mute failed after tx1 commit: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for Mute to finish after tx1 commit")
+		}
+
+		muted, err := env.flock.ListMutedIDs(ctx, highUser.ID)
+		if err != nil {
+			t.Fatalf("ListMutedIDs: %v", err)
+		}
+		if len(muted) != 1 || muted[0] != lowUser.ID {
+			t.Fatalf("expected muted=[%d], got %v", lowUser.ID, muted)
+		}
+	})
+
+	t.Run("concurrent_mute_higher_to_lower_vs_follow_and_block", func(t *testing.T) {
+		var wg sync.WaitGroup
+		errCh := make(chan error, 40)
+
+		for i := 0; i < 10; i++ {
+			wg.Add(4)
+			go func() {
+				defer wg.Done()
+				if err := env.flock.Mute(ctx, highUser.ID, lowUser.ID); err != nil {
+					errCh <- err
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				if err := env.flock.Unmute(ctx, highUser.ID, lowUser.ID); err != nil {
+					errCh <- err
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				if _, err := env.flock.Follow(ctx, lowUser.ID, highUser.ID); err != nil && !isAppErr(err, model.ErrCodeBlocked) {
+					errCh <- err
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				if err := env.flock.Block(ctx, lowUser.ID, highUser.ID); err != nil {
+					errCh <- err
+				}
+				if err := env.flock.Unblock(ctx, lowUser.ID, highUser.ID); err != nil {
+					errCh <- err
+				}
+			}()
+		}
+
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("concurrent Mute/Follow/Block error: %v", err)
+		}
+	})
+
+	t.Run("mute_missing_user_returns_not_found", func(t *testing.T) {
+		missingID := env.sf.MustNextID()
+		if err := env.flock.Mute(ctx, highUser.ID, missingID); !isAppErr(err, model.ErrCodeNotFound) {
+			t.Fatalf("expected NOT_FOUND muting missing user, got %v", err)
+		}
+	})
+}

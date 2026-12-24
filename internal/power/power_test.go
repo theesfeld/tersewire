@@ -2140,5 +2140,124 @@ func TestPinListLocksListBeforeUserNoDeadlock(t *testing.T) {
 	}
 }
 
+func TestCreateStarterPackUsersAscendingLockOrderNoDeadlock(t *testing.T) {
+	env := setupPowerEnv(t)
+	u1 := env.createUser(t, "sp_order_u1")
+	u2 := env.createUser(t, "sp_order_u2")
+	u3 := env.createUser(t, "sp_order_u3")
+	if !(u1 < u2 && u2 < u3) {
+		t.Fatalf("expected strict user ID ordering u1 < u2 < u3, got %d, %d, %d", u1, u2, u3)
+	}
+
+	// 1. Deterministic lock-order proof against Flock / DeleteUserAccount (users id ASC FOR UPDATE):
+	//    txA locks users(u1) FOR UPDATE FIRST, lets CreateStarterPack(owner=u2, members=[u3, u1]) start,
+	//    and THEN locks users(u2) and users(u3) FOR UPDATE before committing.
+	//    If CreateStarterPack acquired FK FOR KEY SHARE on users(u2) or users(u3) before users(u1),
+	//    PostgreSQL would abort with a 40P01 deadlock!
+	txA, err := env.pool.Begin(env.ctx)
+	if err != nil {
+		t.Fatalf("begin txA: %v", err)
+	}
+	defer func() { _ = txA.Rollback(env.ctx) }()
+
+	var lockedID int64
+	if err := txA.QueryRow(env.ctx, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, u1).Scan(&lockedID); err != nil {
+		t.Fatalf("txA lock u1: %v", err)
+	}
+
+	type packRes struct {
+		pack *model.StarterPack
+		err  error
+	}
+	packCh := make(chan packRes, 1)
+	go func() {
+		p, cErr := env.svc.CreateStarterPack(env.ctx, u2, "Ascending Lock Order Pack", "owner=u2 members=[u3,u1]", []int64{u3, u1})
+		packCh <- packRes{pack: p, err: cErr}
+	}()
+
+	// Give CreateStarterPack time to enter its ORDER BY id ASC FOR KEY SHARE pass and block on u1.
+	time.Sleep(60 * time.Millisecond)
+
+	// Now txA locks u2 and u3 in ascending users.id order and commits.
+	if err := txA.QueryRow(env.ctx, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, u2).Scan(&lockedID); err != nil {
+		t.Fatalf("txA lock u2 (deadlock indicates CreateStarterPack inverted users.id ASC lock order!): %v", err)
+	}
+	if err := txA.QueryRow(env.ctx, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, u3).Scan(&lockedID); err != nil {
+		t.Fatalf("txA lock u3 (deadlock indicates CreateStarterPack inverted users.id ASC lock order!): %v", err)
+	}
+	if err := txA.Commit(env.ctx); err != nil {
+		t.Fatalf("commit txA: %v", err)
+	}
+
+	res := <-packCh
+	if res.err != nil {
+		t.Fatalf("CreateStarterPack failed under users.id ASC contention: %v", res.err)
+	}
+	if res.pack.OwnerID != u2 || res.pack.MemberCount != 2 {
+		t.Fatalf("unexpected created pack: %+v", res.pack)
+	}
+	gotPack, memberIDs, err := env.svc.GetStarterPack(env.ctx, res.pack.Slug)
+	if err != nil {
+		t.Fatalf("GetStarterPack: %v", err)
+	}
+	if gotPack.MemberCount != 2 || len(memberIDs) != 2 {
+		t.Fatalf("expected 2 members, got pack=%+v members=%v", gotPack, memberIDs)
+	}
+	memberSet := map[int64]bool{}
+	for _, id := range memberIDs {
+		memberSet[id] = true
+	}
+	if !memberSet[u1] || !memberSet[u3] {
+		t.Fatalf("expected members {%d, %d}, got %v", u1, u3, memberIDs)
+	}
+
+	// 2. Non-existent owner must return 404 NotFound.
+	if _, err := env.svc.CreateStarterPack(env.ctx, 999999999, "Ghost Owner Pack", "", []int64{u3}); !isAppErr(err, http.StatusNotFound, model.ErrCodeNotFound) {
+		t.Fatalf("expected 404 NotFound for missing owner, got %v", err)
+	}
+
+	// 3. Concurrent deletion of a member (u1) while CreateStarterPack waits on users(u1) FOR KEY SHARE:
+	//    CreateStarterPack filters to surviving locked users without deadlocking or throwing FK errors.
+	txB, err := env.pool.Begin(env.ctx)
+	if err != nil {
+		t.Fatalf("begin txB: %v", err)
+	}
+	defer func() { _ = txB.Rollback(env.ctx) }()
+
+	if err := txB.QueryRow(env.ctx, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, u1).Scan(&lockedID); err != nil {
+		t.Fatalf("txB lock u1: %v", err)
+	}
+
+	packCh2 := make(chan packRes, 1)
+	go func() {
+		p, cErr := env.svc.CreateStarterPack(env.ctx, u2, "Surviving Members Pack", "u1 deleted mid-wait", []int64{u3, u1})
+		packCh2 <- packRes{pack: p, err: cErr}
+	}()
+
+	time.Sleep(60 * time.Millisecond)
+
+	if _, err := txB.Exec(env.ctx, `DELETE FROM users WHERE id = $1`, u1); err != nil {
+		t.Fatalf("txB delete u1: %v", err)
+	}
+	if err := txB.Commit(env.ctx); err != nil {
+		t.Fatalf("commit txB: %v", err)
+	}
+
+	res2 := <-packCh2
+	if res2.err != nil {
+		t.Fatalf("CreateStarterPack failed when member u1 was deleted concurrently: %v", res2.err)
+	}
+	if res2.pack.MemberCount != 1 {
+		t.Fatalf("expected surviving member_count=1, got %+v", res2.pack)
+	}
+	_, survivingIDs, err := env.svc.GetStarterPack(env.ctx, res2.pack.Slug)
+	if err != nil {
+		t.Fatalf("GetStarterPack surviving: %v", err)
+	}
+	if !equalInt64Slice(survivingIDs, []int64{u3}) {
+		t.Fatalf("expected surviving members [%d], got %v", u3, survivingIDs)
+	}
+}
+
 
 

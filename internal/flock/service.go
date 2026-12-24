@@ -106,6 +106,41 @@ func lockUserPair(ctx context.Context, tx pgx.Tx, userA, userB int64) error {
 	return nil
 }
 
+// lockUserPairKeyShare locks both user rows in deterministic ID ascending order with
+// FOR KEY SHARE so FK triggers on flock_edges never acquire user locks in descending order.
+func lockUserPairKeyShare(ctx context.Context, tx pgx.Tx, userA, userB int64) error {
+	lo, hi := userA, userB
+	if lo > hi {
+		lo, hi = hi, lo
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT id FROM users
+		WHERE id = ANY($1::bigint[])
+		ORDER BY id ASC
+		FOR KEY SHARE
+	`, []int64{lo, hi})
+	if err != nil {
+		return fmt.Errorf("lock users for key share: %w", err)
+	}
+	defer rows.Close()
+
+	count := 0
+	for rows.Next() {
+		var id int64
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			return fmt.Errorf("scan locked user: %w", scanErr)
+		}
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate locked users: %w", err)
+	}
+	if count < 2 {
+		return model.ErrNotFound("User not found")
+	}
+	return nil
+}
+
 // followLockedTx performs the transactional follow edge upsert and counter maintenance
 // after lockUserPair has already locked both users. It verifies targetID exists and is not
 // suspended, rejects bidirectional blocks, upserts the FOLLOW edge, updates counters,
@@ -426,8 +461,21 @@ func (s *Service) Mute(ctx context.Context, sourceID, targetID int64) error {
 		return model.ErrValidation("Cannot mute yourself")
 	}
 
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin mute tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Enforce global PostgreSQL lock DAG: Tier 5 (users id ASC) -> Tier 6 (flock_edges).
+	// Without pre-locking users in ascending ID order, Mute(highID, lowID) fires PG FK triggers
+	// in source_id -> destination_id order (descending), deadlocking against Follow/Block/DeleteUserAccount.
+	if err := lockUserPairKeyShare(ctx, tx, sourceID, targetID); err != nil {
+		return err
+	}
+
 	pos := s.nextPosition()
-	_, err := s.db.Exec(ctx, `
+	_, err = tx.Exec(ctx, `
 		INSERT INTO flock_edges (source_id, destination_id, edge_type, state, position, updated_at)
 		VALUES ($1, $2, $3, $4, $5, NOW())
 		ON CONFLICT (source_id, edge_type, destination_id)
@@ -439,6 +487,10 @@ func (s *Service) Mute(ctx context.Context, sourceID, targetID int64) error {
 			return model.ErrNotFound("User not found")
 		}
 		return fmt.Errorf("upsert mute edge: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit mute tx: %w", err)
 	}
 
 	s.invalidateKeys(ctx, excludedSetKey(sourceID))

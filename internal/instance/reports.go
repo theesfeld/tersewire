@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -58,9 +59,21 @@ func (s *Service) CreateReport(ctx context.Context, reporterID int64, req model.
 	}
 
 	handleLookup := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(req.TargetUserHandle), "@"))
+
+	reportID, err := s.nextID()
+	if err != nil {
+		return nil, fmt.Errorf("generate report id: %w", err)
+	}
+
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin create report tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
 	if targetUserID == nil && handleLookup != "" {
 		var uid int64
-		err := s.db.QueryRow(ctx, `SELECT id FROM users WHERE handle_lower = $1`, handleLookup).Scan(&uid)
+		err := tx.QueryRow(ctx, `SELECT id FROM users WHERE handle_lower = $1`, handleLookup).Scan(&uid)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil, model.ErrNotFound("Reported user not found")
@@ -70,30 +83,44 @@ func (s *Service) CreateReport(ctx context.Context, reporterID int64, req model.
 		targetUserID = &uid
 	}
 
+	// Global lock DAG: acquire Tier 1 posts(targetPostID) FOR KEY SHARE BEFORE Tier 5 users
+	// (ORDER BY id ASC FOR KEY SHARE) so INSERT INTO reports FK triggers never invert lock order.
 	if targetPostID != nil {
-		var (
-			postAuthorID      int64
-			authorIsProtected bool
-			authorSuspendedAt *time.Time
-		)
-		err := s.db.QueryRow(ctx, `
-			SELECT p.author_id, u.is_protected, u.suspended_at
-			FROM posts p
-			INNER JOIN users u ON u.id = p.author_id
-			WHERE p.id = $1 AND p.deleted_at IS NULL
-		`, *targetPostID).Scan(&postAuthorID, &authorIsProtected, &authorSuspendedAt)
+		var postAuthorID int64
+		err := tx.QueryRow(ctx, `
+			SELECT author_id
+			FROM posts
+			WHERE id = $1 AND deleted_at IS NULL
+			FOR KEY SHARE
+		`, *targetPostID).Scan(&postAuthorID)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil, model.ErrNotFound("Post not found")
 			}
-			return nil, fmt.Errorf("lookup reported post: %w", err)
+			return nil, fmt.Errorf("lock reported post: %w", err)
+		}
+
+		var (
+			authorIsProtected bool
+			authorSuspendedAt *time.Time
+		)
+		err = tx.QueryRow(ctx, `
+			SELECT is_protected, suspended_at
+			FROM users
+			WHERE id = $1
+		`, postAuthorID).Scan(&authorIsProtected, &authorSuspendedAt)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, model.ErrNotFound("Post not found")
+			}
+			return nil, fmt.Errorf("lookup reported post author: %w", err)
 		}
 		if authorSuspendedAt != nil {
 			return nil, model.ErrNotFound("Post not found")
 		}
 		if reporterID != postAuthorID {
 			var blocked bool
-			if err := s.db.QueryRow(ctx, `
+			if err := tx.QueryRow(ctx, `
 				SELECT EXISTS (
 					SELECT 1
 					FROM flock_edges
@@ -111,7 +138,7 @@ func (s *Service) CreateReport(ctx context.Context, reporterID int64, req model.
 
 			if authorIsProtected {
 				var following bool
-				if err := s.db.QueryRow(ctx, `
+				if err := tx.QueryRow(ctx, `
 					SELECT EXISTS (
 						SELECT 1
 						FROM flock_edges
@@ -140,26 +167,48 @@ func (s *Service) CreateReport(ctx context.Context, reporterID int64, req model.
 		return nil, model.ErrValidation("Must specify target_post_id, target_user_id, or target_user_handle")
 	}
 
+	// Tier 5: lock unique non-nil {reporterID, targetUserID} in strictly ascending id ASC order
+	// BEFORE INSERT INTO reports so FK triggers on reporter_id / target_user_id never invert against
+	// DeleteUserAccount or Flock.
+	userLockIDs := make([]int64, 0, 2)
+	userLockIDs = append(userLockIDs, reporterID)
+	if targetUserID != nil && *targetUserID != reporterID {
+		userLockIDs = append(userLockIDs, *targetUserID)
+	}
+	slices.Sort(userLockIDs)
+
+	lockedUserIDs, err := queryInt64ListTx(ctx, tx, `
+		SELECT id
+		FROM users
+		WHERE id = ANY($1::bigint[])
+		ORDER BY id ASC
+		FOR KEY SHARE
+	`, userLockIDs)
+	if err != nil {
+		return nil, fmt.Errorf("lock report users: %w", err)
+	}
+	lockedUsers := make(map[int64]struct{}, len(lockedUserIDs))
+	for _, uid := range lockedUserIDs {
+		lockedUsers[uid] = struct{}{}
+	}
 	if targetUserID != nil {
-		var exists bool
-		if err := s.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)`, *targetUserID).Scan(&exists); err != nil {
-			return nil, fmt.Errorf("verify reported user: %w", err)
-		}
-		if !exists {
+		if _, ok := lockedUsers[*targetUserID]; !ok {
 			return nil, model.ErrNotFound("Reported user not found")
 		}
 	}
-
-	reportID, err := s.nextID()
-	if err != nil {
-		return nil, fmt.Errorf("generate report id: %w", err)
+	if _, ok := lockedUsers[reporterID]; !ok {
+		return nil, model.ErrUnauthorized("Authentication required")
 	}
 
-	if _, err := s.db.Exec(ctx, `
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO reports (id, reporter_id, target_user_id, target_post_id, reason, details)
 		VALUES ($1, $2, $3, $4, $5, $6)
 	`, reportID, reporterID, targetUserID, targetPostID, reason, details); err != nil {
 		return nil, fmt.Errorf("insert report: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit create report tx: %w", err)
 	}
 
 	return s.GetReport(ctx, reportID)
@@ -343,15 +392,39 @@ func (s *Service) ResolveReport(
 		newStatus = "dismissed"
 	}
 
-	if _, err := s.db.Exec(ctx, `
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin resolve report tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Global lock DAG: acquire Tier 5 users(actorID) FOR KEY SHARE BEFORE updating reports
+	// so reports_resolved_by_fkey never locks reports -> users in reverse order.
+	var lockedActorID int64
+	if err := tx.QueryRow(ctx, `SELECT id FROM users WHERE id = $1 FOR KEY SHARE`, actorID).Scan(&lockedActorID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, model.ErrUnauthorized("Authentication required")
+		}
+		return nil, fmt.Errorf("lock resolving actor: %w", err)
+	}
+
+	tag, err := tx.Exec(ctx, `
 		UPDATE reports
 		SET status = $1,
 		    resolved_by = $2,
 		    resolution_note = $3,
 		    resolved_at = NOW()
 		WHERE id = $4
-	`, newStatus, actorID, note, reportID); err != nil {
+	`, newStatus, actorID, note, reportID)
+	if err != nil {
 		return nil, fmt.Errorf("update report resolution: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return nil, model.ErrNotFound("Report not found")
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit resolve report tx: %w", err)
 	}
 
 	return s.GetReport(ctx, reportID)

@@ -3,6 +3,7 @@ package notifications
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -119,12 +120,67 @@ func (s *Service) Notify(ctx context.Context, recipientID, actorID int64, notifT
 		return fmt.Errorf("generate notification snowflake id: %w", err)
 	}
 
-	_, err = s.db.Exec(ctx, `
+	// Enforce global PostgreSQL lock DAG: Tier 1 (posts) -> Tier 5 (users id ASC) -> Tier 6 (notifications).
+	// Without explicit pre-locking, PG16 FK triggers on notifications acquire users(recipient_id) ->
+	// users(actor_id) -> posts(post_id), inverting both posts->users and users(id ASC).
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin notify tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if postID != nil {
+		var lockedPostID int64
+		err = tx.QueryRow(ctx, `
+			SELECT id FROM posts
+			WHERE id = $1
+			FOR KEY SHARE
+		`, *postID).Scan(&lockedPostID)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			return fmt.Errorf("lock notification post: %w", err)
+		}
+	}
+
+	userIDs := sortedUniqueIDs(recipientID, actorID)
+	rows, err := tx.Query(ctx, `
+		SELECT id FROM users
+		WHERE id = ANY($1::bigint[])
+		ORDER BY id ASC
+		FOR KEY SHARE
+	`, userIDs)
+	if err != nil {
+		return fmt.Errorf("lock notification users: %w", err)
+	}
+	lockedUsers := 0
+	for rows.Next() {
+		var uid int64
+		if scanErr := rows.Scan(&uid); scanErr != nil {
+			rows.Close()
+			return fmt.Errorf("scan locked notification user: %w", scanErr)
+		}
+		lockedUsers++
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate locked notification users: %w", err)
+	}
+	if lockedUsers < len(userIDs) {
+		return nil
+	}
+
+	_, err = tx.Exec(ctx, `
 		INSERT INTO notifications (id, recipient_id, actor_id, type, post_id)
 		VALUES ($1, $2, $3, $4, $5)
 	`, id, recipientID, actorID, notifType, postID)
 	if err != nil {
 		return fmt.Errorf("insert notification: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit notify tx: %w", err)
 	}
 
 	if s.rdb != nil {
@@ -407,4 +463,14 @@ func isValidNotificationType(t string) bool {
 	default:
 		return false
 	}
+}
+
+func sortedUniqueIDs(a, b int64) []int64 {
+	if a == b {
+		return []int64{a}
+	}
+	if a < b {
+		return []int64{a, b}
+	}
+	return []int64{b, a}
 }
